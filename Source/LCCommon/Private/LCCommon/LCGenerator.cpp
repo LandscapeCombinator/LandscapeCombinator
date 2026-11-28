@@ -115,7 +115,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 		ULCPositionBasedGeneration* PBG = Self.IsValid() ? Self->FindComponentByClass<ULCPositionBasedGeneration>() : nullptr;
 		if (!IsValid(PBG) || !PBG->bEnablePositionBasedGeneration) return false;
 		WeakPBG = PBG;
-		bGroupFirstTiles = PBG->bGroupFirstTiles && PBG->MaxTiles <= 0;
+		bGroupFirstTiles = PBG->bGroupFirstTiles;
 		bUsePlayerPosition = PBG->bUsePlayerPosition;
 		bUseRegisteredSources = PBG->bUseRegisteredSources;
 		Zoom = PBG->ZoomLevel;
@@ -187,7 +187,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 		}
 
 		int MinX = MAX_int32, MaxX = MIN_int32, MinY = MAX_int32, MaxY = MIN_int32;
-		for (const FTile& Tile : WantedTiles)
+		for (const FTile& Tile : MissingTiles.IsEmpty() ? WantedTiles.Array() : MissingTiles)
 		{
 			MinX = FMath::Min(MinX, Tile.X); MaxX = FMath::Max(MaxX, Tile.X);
 			MinY = FMath::Min(MinY, Tile.Y); MaxY = FMath::Max(MaxY, Tile.Y);
@@ -244,7 +244,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			return bSuccess;
 		};
 
-		// if all tiles are missing, we regenerate the whole rectangle
+		// if the missing tiles fill their bounding rectangle, we generate them together
 		if (bGroupFirstTiles && MissingTiles.Num() == (MaxX - MinX + 1) * (MaxY - MinY + 1))
 		{
 			if (!ConfigureForTiles(Zoom, MinX, MaxX, MinY, MaxY))

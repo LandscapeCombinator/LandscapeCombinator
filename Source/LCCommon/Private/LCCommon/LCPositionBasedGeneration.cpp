@@ -35,9 +35,10 @@ TArray<UObject*> ULCPositionBasedGeneration::EvictTiles(const TSet<FTile>& Wante
 	TArray<TSoftObjectPtr<UObject>> Destroyed;
 	for (int I = 0; I < NumToEvict; ++I)
 	{
-		Destroyed.Append(GeneratedTiles[Candidates[I]].Objects);
+		for (const TSoftObjectPtr<UObject>& Object : GeneratedTiles[Candidates[I]].Objects) Destroyed.AddUnique(Object);
 		GeneratedTiles.Remove(Candidates[I]);
 	}
+	for (const TPair<FTile, FTileRecord>& Pair : GeneratedTiles) Destroyed.RemoveAll([&Pair](const TSoftObjectPtr<UObject>& Object) { return Pair.Value.Objects.Contains(Object); });
 	for (const TSoftObjectPtr<UObject>& Object : Destroyed)
 	{
 		if (UObject* Resolved = Object.Get()) Objects.Add(Resolved);
