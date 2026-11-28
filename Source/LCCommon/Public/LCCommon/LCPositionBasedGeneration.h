@@ -81,7 +81,7 @@ public:
 	bool bShowGenerationState = true;
 
 	UPROPERTY(AdvancedDisplay, EditAnywhere, Category = "PositionBasedGeneration", meta=(DisplayPriority=7))
-	// group the first group of tiles as a single rectangle
+	// group the missing tiles as a single rectangle when they fill one
 	bool bGroupFirstTiles = true;
 
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ToolTip = "Use a longitude/latitude tile grid that reaches the poles, instead of Web Mercator. Supported for WMS, and for XYZ sources with Georeference Slippy Tiles enabled."))
