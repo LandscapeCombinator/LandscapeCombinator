@@ -8,37 +8,21 @@ void ULCPositionBasedGeneration::ClearGeneratedTilesCache()
 	PendingTiles.Empty();
 }
 
-TArray<UObject*> ULCPositionBasedGeneration::EvictTiles(const TSet<FTile>& WantedTiles, int NumNewTiles)
+TArray<UObject*> ULCPositionBasedGeneration::EvictTiles(const TSet<FTile>& WantedTiles)
 {
-	CurrentPass++;
-	for (const FTile& Tile : WantedTiles)
+	if (MaxTiles <= 0 || GeneratedTiles.Num() <= MaxTiles) return {};
+
+	Modify();
+	TSet<TSoftObjectPtr<UObject>> Kept, Evicted;
+	for (auto It = GeneratedTiles.CreateIterator(); It; ++It)
 	{
-		if (FTileRecord* Record = GeneratedTiles.Find(Tile)) Record->LastUsedPass = CurrentPass;
+		const bool bWanted = WantedTiles.Contains(It->Key);
+		(bWanted ? Kept : Evicted).Append(It->Value.Objects);
+		if (!bWanted) It.RemoveCurrent();
 	}
 
 	TArray<UObject*> Objects;
-	if (MaxTiles <= 0) return Objects;
-
-	TArray<FTile> Candidates;
-	for (const TPair<FTile, FTileRecord>& Pair : GeneratedTiles)
-	{
-		if (!WantedTiles.Contains(Pair.Key)) Candidates.Add(Pair.Key);
-	}
-	Candidates.Sort([this](const FTile& A, const FTile& B) {
-		return GeneratedTiles[A].LastUsedPass < GeneratedTiles[B].LastUsedPass;
-	});
-
-	const int NumToEvict = FMath::Min(Candidates.Num(), GeneratedTiles.Num() + NumNewTiles - MaxTiles);
-	if (NumToEvict <= 0) return Objects;
-
-	Modify();
-	TArray<TSoftObjectPtr<UObject>> Destroyed;
-	for (int I = 0; I < NumToEvict; ++I)
-	{
-		for (const TSoftObjectPtr<UObject>& Object : GeneratedTiles[Candidates[I]].Objects) Destroyed.AddUnique(Object);
-		GeneratedTiles.Remove(Candidates[I]);
-	}
-	for (const TPair<FTile, FTileRecord>& Pair : GeneratedTiles) Destroyed.RemoveAll([&Pair](const TSoftObjectPtr<UObject>& Object) { return Pair.Value.Objects.Contains(Object); });
+	const TArray<TSoftObjectPtr<UObject>> Destroyed = Evicted.Difference(Kept).Array();
 	for (const TSoftObjectPtr<UObject>& Object : Destroyed)
 	{
 		if (UObject* Resolved = Object.Get()) Objects.Add(Resolved);

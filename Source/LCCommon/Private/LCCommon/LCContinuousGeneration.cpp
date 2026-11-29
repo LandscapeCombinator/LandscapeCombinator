@@ -34,6 +34,12 @@ void ULCContinuousGeneration::GenerateAndRearm()
 	ILCGenerator *Generator = Cast<ILCGenerator>(GetOwner());
 	if (!bRunning || !Generator) return;
 
+	if (!Generator->NeedsGeneration())
+	{
+		Rearm();
+		return;
+	}
+
 	UE_LOG(LogLCCommon, Log, TEXT("Continuous Generation Calling Generate"));
 	TWeakObjectPtr<ULCContinuousGeneration> WeakThis(this);
 	Generator->GenerateFromGameThread(FName(), false, [WeakThis](bool bSuccess) {
@@ -47,13 +53,18 @@ void ULCContinuousGeneration::GenerateAndRearm()
 				return;
 			}
 
-			WeakThis->GetWorld()->GetTimerManager().SetTimer(
-				WeakThis->ContinuousGenerationTimer,
-				FTimerDelegate::CreateUObject(WeakThis.Get(), &ULCContinuousGeneration::GenerateAndRearm),
-				FMath::Max(WeakThis->PauseBetweenGenerationsSeconds, 0.001), false
-			);
+			WeakThis->Rearm();
 		});
 	});
+}
+
+void ULCContinuousGeneration::Rearm()
+{
+	GetWorld()->GetTimerManager().SetTimer(
+		ContinuousGenerationTimer,
+		FTimerDelegate::CreateUObject(this, &ULCContinuousGeneration::GenerateAndRearm),
+		FMath::Max(PauseBetweenGenerationsSeconds, 0.001), false
+	);
 }
 
 void ULCContinuousGeneration::StopContinuousGeneration()

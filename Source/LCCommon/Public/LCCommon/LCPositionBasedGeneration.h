@@ -53,9 +53,6 @@ struct LCCOMMON_API FTileRecord
 
 	UPROPERTY()
 	TArray<TSoftObjectPtr<UObject>> Objects;
-
-	UPROPERTY(Transient)
-	int LastUsedPass = 0;
 };
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FLCOnTilesGenerated, const TArray<TSoftObjectPtr<UObject>>&);
@@ -93,7 +90,7 @@ public:
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Skip the generation while the player is higher than this altitude, in km."))
 	double MaxGenerationAltitudeKm = 0;
 
-	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Maximum number of tiles kept generated, 0 for no limit. Above it, the least recently used tiles outside the generation range are destroyed. Tiles are generated one by one when this is set."))
+	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Maximum number of tiles kept generated, 0 for no limit. Above it, the tiles outside the generation range are destroyed."))
 	int MaxTiles = 0;
 
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ToolTip = "Also generate around the player (or the editor viewport), in addition to the registered generation sources."))
@@ -108,14 +105,11 @@ public:
 	UPROPERTY(Transient)
 	TSet<FTile> PendingTiles;
 
-	UPROPERTY(Transient)
-	int CurrentPass = 0;
-
 	FLCOnTilesGenerated OnTilesGenerated;
 	FLCOnTilesDestroyed OnTilesDestroyed;
 
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "PositionBasedGeneration")
 	void ClearGeneratedTilesCache();
 
-	TArray<UObject*> EvictTiles(const TSet<FTile>& WantedTiles, int NumNewTiles);
+	TArray<UObject*> EvictTiles(const TSet<FTile>& WantedTiles);
 };
