@@ -222,19 +222,30 @@ bool ALevelCoordinates::GetCRSCoordinatesFromOriginExtent(UWorld* World, FVector
 	return GlobalCoordinates->GetCRSCoordinatesFromOriginExtent(Origin, Extent, ToCRS, OutCoordinates);
 }
 
-void ALevelCoordinates::MatchSunToTime()
+void ALevelCoordinates::ComputeSubsolarPoint(const FDateTime& TimeUtc, double& OutLongitude, double& OutLatitude)
 {
-	UWorld* World = GetWorld();
-	if (!IsValid(World) || !IsValid(GlobalCoordinates) || !GlobalCoordinates->IsSphere()) return;
-
-	const double N = SunTimeUtc.GetJulianDay() - 2451545.0;
+	const double N = TimeUtc.GetJulianDay() - 2451545.0;
 	const double G = FMath::DegreesToRadians(357.528 + 0.9856003 * N);
 	const double Lambda = FMath::DegreesToRadians(280.460 + 0.9856474 * N + 1.915 * FMath::Sin(G));
 	const double Epsilon = FMath::DegreesToRadians(23.439);
-	const double Latitude = FMath::RadiansToDegrees(FMath::Asin(FMath::Sin(Epsilon) * FMath::Sin(Lambda)));
 	const double RightAscension = FMath::RadiansToDegrees(FMath::Atan2(FMath::Cos(Epsilon) * FMath::Sin(Lambda), FMath::Cos(Lambda)));
-	const double Longitude = FRotator::NormalizeAxis(RightAscension - (280.46061837 + 360.98564736629 * N));
-	const FVector Direction = (GlobalCoordinates->ToWorld(Longitude, Latitude) - GlobalCoordinates->SphereCenter()).GetSafeNormal();
+	OutLatitude = FMath::RadiansToDegrees(FMath::Asin(FMath::Sin(Epsilon) * FMath::Sin(Lambda)));
+	OutLongitude = FRotator::NormalizeAxis(RightAscension - (280.46061837 + 360.98564736629 * N));
+}
+
+void ALevelCoordinates::MatchSunToTime()
+{
+	if (!IsValid(GlobalCoordinates) || !GlobalCoordinates->IsSphere()) return;
+
+	double Longitude, Latitude;
+	ComputeSubsolarPoint(SunTimeUtc, Longitude, Latitude);
+	ApplySunDirection(GlobalCoordinates->SurfaceNormal(Longitude, Latitude));
+}
+
+void ALevelCoordinates::ApplySunDirection(const FVector& DirectionToSun)
+{
+	UWorld* World = GetWorld();
+	if (!IsValid(World)) return;
 
 	for (TActorIterator<ADirectionalLight> It(World); It; ++It)
 	{
@@ -244,8 +255,9 @@ void ALevelCoordinates::MatchSunToTime()
 		ALevelCoordinates* LightBody = GetBoundBody(*It);
 		if (LightBody && LightBody != this) continue;
 
-		It->Modify();
-		It->SetActorRotation((-Direction).Rotation());
+		// In the editor the change is recorded; the running game updates the sun every frame
+		if (!World->IsGameWorld()) It->Modify();
+		It->SetActorRotation((-DirectionToSun).Rotation());
 	}
 }
 

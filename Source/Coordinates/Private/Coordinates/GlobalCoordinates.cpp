@@ -346,6 +346,23 @@ void UGlobalCoordinates::ComputeSphereDecalPlacement(const UGlobalCoordinates* G
 	OutSize = FVector(G->BodyRadiusCm, HalfSize.X, HalfSize.Y);
 }
 
+FVector UGlobalCoordinates::SurfaceNormal(double Long, double Lat) const
+{
+	return (ToWorld(Long, Lat) - SphereCenter()).GetSafeNormal();
+}
+
+void UGlobalCoordinates::GetLocalFrame(double Long, double Lat, FVector& OutEast, FVector& OutNorth, FVector& OutUp) const
+{
+	const double P = FMath::DegreesToRadians(Lat), P0 = FMath::DegreesToRadians(WorldOriginLat);
+	const double DL = FMath::DegreesToRadians(Long - WorldOriginLong);
+	const double sP = FMath::Sin(P), cP = FMath::Cos(P), sP0 = FMath::Sin(P0), cP0 = FMath::Cos(P0);
+	const double sD = FMath::Sin(DL), cD = FMath::Cos(DL);
+
+	OutEast = BodyRotation.RotateVector(FVector(cD, -sP0 * sD, -cP0 * sD));
+	OutNorth = BodyRotation.RotateVector(FVector(-sP * sD, -(cP0 * cP + sP0 * sP * cD), sP0 * cP - cP0 * sP * cD));
+	OutUp = BodyRotation.RotateVector(FVector(cP * sD, -(cP0 * sP - sP0 * cP * cD), sP0 * sP + cP0 * cP * cD));
+}
+
 void UGlobalCoordinates::SetSphereMappingParameters(UMaterialInstanceDynamic* MID, const FVector2D& BoundsMin, const FVector2D& BoundsMax) const
 {
 	if (!IsValid(MID) || !IsSphere()) return;
@@ -353,15 +370,9 @@ void UGlobalCoordinates::SetSphereMappingParameters(UMaterialInstanceDynamic* MI
 	const double RefLong = 0.5 * (BoundsMin.X + BoundsMax.X);
 	const double RefLat = 0.5 * (BoundsMin.Y + BoundsMax.Y);
 
-	const double P = FMath::DegreesToRadians(RefLat), P0 = FMath::DegreesToRadians(WorldOriginLat);
-	const double DL = FMath::DegreesToRadians(RefLong - WorldOriginLong);
-	const double sP = FMath::Sin(P), cP = FMath::Cos(P), sP0 = FMath::Sin(P0), cP0 = FMath::Cos(P0);
-	const double sD = FMath::Sin(DL), cD = FMath::Cos(DL);
-
-	const FVector East(cD, -sP0 * sD, -cP0 * sD);
-	const FVector North(-sP * sD, -(cP0 * cP + sP0 * sP * cD), sP0 * cP - cP0 * sP * cD);
-	const FVector Up(cP * sD, -(cP0 * sP - sP0 * cP * cD), sP0 * sP + cP0 * cP * cD);
-	auto Color = [this](const FVector& V) { const FVector W = BodyRotation.RotateVector(V); return FLinearColor((float) W.X, (float) W.Y, (float) W.Z); };
+	FVector East, North, Up;
+	GetLocalFrame(RefLong, RefLat, East, North, Up);
+	auto Color = [](const FVector& V) { return FLinearColor((float) V.X, (float) V.Y, (float) V.Z); };
 
 	MID->SetDoubleVectorParameterValue(FName("RefOrigin"), ToWorld(RefLong, RefLat));
 	MID->SetVectorParameterValue(FName("East"), Color(East));

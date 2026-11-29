@@ -145,6 +145,12 @@ public:
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "LevelCoordinates")
 	void MatchSunToTime();
 
+	/** Subsolar point (longitude, latitude in degrees) at a UTC time. */
+	static void ComputeSubsolarPoint(const FDateTime& TimeUtc, double& OutLongitude, double& OutLatitude);
+
+	/** Points the atmosphere sun lights of this body along DirectionToSun (unit vector from the planet toward the sun). */
+	void ApplySunDirection(const FVector& DirectionToSun);
+
 protected:
 	FTSTicker::FDelegateHandle ViewportTickHandle;
 	TMap<void*, FVector> ViewportLastLocations;
