@@ -117,11 +117,11 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 		return false;
 	}
 	TArray<ADecalActor*> NewDecals = UDecalCoordinates::CreateDecals(GetWorld(), DecalMaterial, DownloadedImages, Body);
-	DecalActors.Append(NewDecals);
 
 	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &NewDecals, SpawnedActorsPathOverride](){
 		ALandscapeTexturer* Self = WeakThis.Get();
 		if (!IsValid(Self)) return false;
+		Self->DecalActors.Append(NewDecals);
 		for (auto &DecalActor : NewDecals)
 		{
 			ALevelCoordinates::InheritBody(DecalActor, Self);

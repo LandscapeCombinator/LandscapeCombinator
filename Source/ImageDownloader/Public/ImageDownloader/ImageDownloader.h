@@ -91,6 +91,7 @@ public:
 	bool IsTileOutsideCoverage() const { return bTileOutsideCoverage; }
 	bool bTileOutsideCoverage = false;
 	bool bCropToGeodeticTile = false;
+	FString TileSuffix;
 
 	/**********************
 	 *  Heightmap Source  *

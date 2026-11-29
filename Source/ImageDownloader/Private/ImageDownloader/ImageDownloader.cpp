@@ -87,6 +87,8 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 {
 	bTileOutsideCoverage = false;
 	bCropToGeodeticTile = false;
+	TileSuffix = FString::Printf(TEXT("-%d-%d-%d"), Zoom, MinX, MinY);
+	if (MinX != MaxX || MinY != MaxY) TileSuffix += FString::Printf(TEXT("-%d-%d"), MaxX, MaxY);
 	if (IsXYZ())
 	{
 		if (bGeodetic)
@@ -512,6 +514,7 @@ HMFetcher* UImageDownloader::CreateFetcher(
 	TFunction<bool(HMFetcher*)> RunBeforePNG, TObjectPtr<UGlobalCoordinates> GlobalCoordinates
 )
 {
+	Name += TileSuffix;
 	HMFetcher *Result = CreateInitialFetcher(bIsUserInitiated, Name);
 	if (!Result) return nullptr;
 	Result->SetIsUserInitiated(bIsUserInitiated);
