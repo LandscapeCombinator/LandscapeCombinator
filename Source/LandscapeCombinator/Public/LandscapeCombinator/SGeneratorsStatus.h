@@ -25,6 +25,8 @@ public:
 
 	void Construct(const FArguments& InArgs);
 
+	void CycleTab();
+
 	static FLinearColor GetStatusColor(AActor* Actor);
 
 	static float GetUIScale();
@@ -41,6 +43,7 @@ private:
 	{
 		FString Label;
 		TWeakObjectPtr<AActor> TabActor;
+		bool bAll = false;
 		TArray<FRow> Generators;
 	};
 
@@ -68,8 +71,8 @@ private:
 	void PickActor(AActor* Actor);
 	void AddGenerator(UClass* Class);
 	void AddLevelCoordinates();
-	void MoveGenerator(int32 From, int32 To);
-	void RemoveGenerator(int32 Index);
+	void MoveGenerator(ALandscapeCombination* Combination, int32 From, int32 To);
+	void RemoveGenerator(ALandscapeCombination* Combination, int32 Index);
 
 	TSharedRef<SWidget> MakeRow(AActor* Actor, ALandscapeCombination* Combination, int32 Index);
 	TSharedRef<SWidget> MakeAddMenu();

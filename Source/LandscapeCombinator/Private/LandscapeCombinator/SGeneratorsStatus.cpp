@@ -230,7 +230,7 @@ namespace
 	public:
 		DRAG_DROP_OPERATOR_TYPE(FGeneratorDragOp, FDragDropOperation)
 
-		FGeneratorDragOp(int32 InFrom, const FText& InLabel) : From(InFrom), Label(InLabel) {}
+		FGeneratorDragOp(int32 InFrom, const FText& InLabel, const void* InOwner) : From(InFrom), Label(InLabel), Owner(InOwner) {}
 
 		virtual TSharedPtr<SWidget> GetDefaultDecorator() const override
 		{
@@ -244,6 +244,7 @@ namespace
 
 		int32 From;
 		FText Label;
+		const void* Owner;
 	};
 
 	class SGeneratorRow : public SCompoundWidget
@@ -252,6 +253,7 @@ namespace
 		SLATE_BEGIN_ARGS(SGeneratorRow) {}
 			SLATE_ARGUMENT(int32, Index)
 			SLATE_ARGUMENT(FText, Label)
+			SLATE_ARGUMENT(const void*, Owner)
 			SLATE_EVENT(FOnMoveGenerator, OnMove)
 			SLATE_DEFAULT_SLOT(FArguments, Content)
 		SLATE_END_ARGS()
@@ -261,6 +263,7 @@ namespace
 			Index = InArgs._Index;
 			Label = InArgs._Label;
 			OnMove = InArgs._OnMove;
+			Owner = InArgs._Owner;
 
 			ChildSlot
 			[
@@ -282,12 +285,13 @@ namespace
 
 		virtual FReply OnDragDetected(const FGeometry& MyGeometry, const FPointerEvent& MouseEvent) override
 		{
-			return FReply::Handled().BeginDragDrop(MakeShared<FGeneratorDragOp>(Index, Label));
+			return FReply::Handled().BeginDragDrop(MakeShared<FGeneratorDragOp>(Index, Label, Owner));
 		}
 
 		virtual void OnDragEnter(const FGeometry& MyGeometry, const FDragDropEvent& DragDropEvent) override
 		{
-			bDragOver = Index != INDEX_NONE && DragDropEvent.GetOperationAs<FGeneratorDragOp>().IsValid();
+			TSharedPtr<FGeneratorDragOp> Op = DragDropEvent.GetOperationAs<FGeneratorDragOp>();
+			bDragOver = Index != INDEX_NONE && Op.IsValid() && Op->Owner == Owner;
 		}
 
 		virtual void OnDragLeave(const FDragDropEvent& DragDropEvent) override
@@ -304,7 +308,7 @@ namespace
 		{
 			bDragOver = false;
 			TSharedPtr<FGeneratorDragOp> Op = DragDropEvent.GetOperationAs<FGeneratorDragOp>();
-			if (!Op.IsValid() || Index == INDEX_NONE) return FReply::Unhandled();
+			if (!Op.IsValid() || Index == INDEX_NONE || Op->Owner != Owner) return FReply::Unhandled();
 
 			OnMove.ExecuteIfBound(Op->From, Index);
 			return FReply::Handled();
@@ -314,6 +318,7 @@ namespace
 		int32 Index = INDEX_NONE;
 		FText Label;
 		FOnMoveGenerator OnMove;
+		const void* Owner = nullptr;
 		bool bDragOver = false;
 	};
 }
@@ -338,7 +343,7 @@ void SGeneratorsStatus::Construct(const FArguments& InArgs)
 				[
 					SAssignNew(TabCombo, SComboBox<TSharedPtr<FString>>)
 					.OptionsSource(&TabLabels)
-					.Visibility_Lambda([this]() { return Tabs.Num() > 0 ? EVisibility::Visible : EVisibility::Collapsed; })
+					.Visibility_Lambda([this]() { return Tabs.Num() > 1 ? EVisibility::Visible : EVisibility::Collapsed; })
 					.OnGenerateWidget_Lambda([](TSharedPtr<FString> Item) -> TSharedRef<SWidget>
 					{
 						return SNew(STextBlock).Text(FText::FromString(*Item));
@@ -514,6 +519,10 @@ void SGeneratorsStatus::Rebuild()
 			return A.GetActorNameOrLabel() < B.GetActorNameOrLabel();
 		});
 
+		FTab& AllTab = Tabs.AddDefaulted_GetRef();
+		AllTab.Label = TEXT("All");
+		AllTab.bAll = true;
+
 		TSet<AActor*> UsedGenerators;
 		for (ALandscapeCombination* Combination : Combinations)
 		{
@@ -553,7 +562,7 @@ void SGeneratorsStatus::Rebuild()
 	FString SavedCombination;
 	if (GConfig && GConfig->GetString(ScaleSection, SelectedCombinationKey, SavedCombination, ScaleIni()))
 	{
-		const int32 SavedTab = Tabs.IndexOfByPredicate([&](const FTab& Tab) { return Tab.TabActor.IsValid() && Tab.TabActor->GetPathName() == SavedCombination; });
+		const int32 SavedTab = Tabs.IndexOfByPredicate([&](const FTab& Tab) { return Tab.TabActor.IsValid() ? Tab.TabActor->GetPathName() == SavedCombination : Tab.Label == SavedCombination; });
 		if (SavedTab != INDEX_NONE) ActiveTab = SavedTab;
 	}
 
@@ -573,16 +582,44 @@ void SGeneratorsStatus::RebuildRows()
 	RowsBox->ClearChildren();
 	if (!Tabs.IsValidIndex(ActiveTab)) return;
 
-	ALandscapeCombination* Combination = GetActiveCombination();
-	for (const FRow& Row : Tabs[ActiveTab].Generators)
+	auto AddRows = [this](const FTab& Tab)
 	{
-		if (AActor* Actor = Row.Actor.Get())
+		ALandscapeCombination* Combination = Cast<ALandscapeCombination>(Tab.TabActor.Get());
+		for (const FRow& Row : Tab.Generators)
 		{
-			RowsBox->AddSlot().AutoHeight().Padding(0, 1)
-			[
-				MakeRow(Actor, Combination, Row.Index)
-			];
+			if (AActor* Actor = Row.Actor.Get())
+			{
+				RowsBox->AddSlot().AutoHeight().Padding(0, 1)
+				[
+					MakeRow(Actor, Combination, Row.Index)
+				];
+			}
 		}
+	};
+
+	if (!Tabs[ActiveTab].bAll)
+	{
+		AddRows(Tabs[ActiveTab]);
+		return;
+	}
+
+	for (const FTab& Tab : Tabs)
+	{
+		if (Tab.bAll) continue;
+
+		RowsBox->AddSlot().AutoHeight().Padding(0, 6, 0, 2)
+		[
+			SNew(SBorder)
+			.BorderImage(FCoreStyle::Get().GetBrush("GenericWhiteBox"))
+			.BorderBackgroundColor(FLinearColor::FromSRGBColor(FColor(40, 40, 48)))
+			.Padding(FMargin(6.f, 2.f))
+			[
+				SNew(STextBlock)
+				.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+				.Text(FText::FromString(Tab.Label))
+			]
+		];
+		AddRows(Tab);
 	}
 }
 
@@ -591,13 +628,22 @@ void SGeneratorsStatus::SelectTab(int32 Index)
 	if (!Tabs.IsValidIndex(Index)) return;
 
 	ActiveTab = Index;
-	if (GConfig && Tabs[Index].TabActor.IsValid())
+	if (GConfig)
 	{
-		GConfig->SetString(ScaleSection, SelectedCombinationKey, *Tabs[Index].TabActor->GetPathName(), ScaleIni());
+		GConfig->SetString(ScaleSection, SelectedCombinationKey, Tabs[Index].TabActor.IsValid() ? *Tabs[Index].TabActor->GetPathName() : *Tabs[Index].Label, ScaleIni());
 		GConfig->Flush(false, ScaleIni());
 	}
 	RebuildRows();
 	OnGeneratorPicked.ExecuteIfBound(Tabs[Index].TabActor.Get());
+}
+
+void SGeneratorsStatus::CycleTab()
+{
+	if (Tabs.Num() < 2) return;
+
+	const int32 Index = (ActiveTab + 1) % Tabs.Num();
+	SelectTab(Index);
+	if (TabCombo.IsValid() && TabLabels.IsValidIndex(Index)) TabCombo->SetSelectedItem(TabLabels[Index]);
 }
 
 void SGeneratorsStatus::PickActor(AActor* Actor)
@@ -615,9 +661,8 @@ void SGeneratorsStatus::PickActor(AActor* Actor)
 	OnGeneratorPicked.ExecuteIfBound(Actor);
 }
 
-void SGeneratorsStatus::MoveGenerator(int32 From, int32 To)
+void SGeneratorsStatus::MoveGenerator(ALandscapeCombination* Combination, int32 From, int32 To)
 {
-	ALandscapeCombination* Combination = GetActiveCombination();
 	if (!Combination || From == To || !Combination->Generators.IsValidIndex(From) || !Combination->Generators.IsValidIndex(To)) return;
 
 	Combination->Modify();
@@ -627,9 +672,8 @@ void SGeneratorsStatus::MoveGenerator(int32 From, int32 To)
 	Rebuild();
 }
 
-void SGeneratorsStatus::RemoveGenerator(int32 Index)
+void SGeneratorsStatus::RemoveGenerator(ALandscapeCombination* Combination, int32 Index)
 {
-	ALandscapeCombination* Combination = GetActiveCombination();
 	if (!Combination || !Combination->Generators.IsValidIndex(Index)) return;
 
 	Combination->Modify();
@@ -649,8 +693,9 @@ TSharedRef<SWidget> SGeneratorsStatus::MakeRow(AActor* Actor, ALandscapeCombinat
 
 	return SNew(SGeneratorRow)
 	.Index(Index)
+	.Owner(Combination)
 	.Label(FText::FromString(Actor->GetActorNameOrLabel()))
-	.OnMove(FOnMoveGenerator::CreateSP(this, &SGeneratorsStatus::MoveGenerator))
+	.OnMove(FOnMoveGenerator::CreateSPLambda(this, [this, WeakCombination](int32 From, int32 To) { MoveGenerator(WeakCombination.Get(), From, To); }))
 	[
 		SNew(SHorizontalBox)
 		+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
@@ -719,7 +764,7 @@ TSharedRef<SWidget> SGeneratorsStatus::MakeRow(AActor* Actor, ALandscapeCombinat
 					MakeIconButton(LCIcons::Unlink(), INVTEXT("Remove from the combination"),
 						[CombinationVisibility]() { return CombinationVisibility; },
 						[]() { return false; },
-						[this, Index]() { RemoveGenerator(Index); })
+						[this, WeakCombination, Index]() { RemoveGenerator(WeakCombination.Get(), Index); })
 				]
 			]
 		]
