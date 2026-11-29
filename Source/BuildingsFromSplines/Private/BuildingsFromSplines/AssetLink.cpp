@@ -36,7 +36,7 @@ const TArray<FName>& AssetLink::TypeNames()
 
 bool AssetLink::IsLinked(const UObject* Obj)
 {
-	if (!Obj || Obj->GetClass()->HasAnyClassFlags(CLASS_Native)) return false;
+	if (!Obj || LinkableClasses().Contains(Obj->GetClass())) return false;
 	const FBoolProperty* Flag = FindFProperty<FBoolProperty>(Obj->GetClass(), LinkFlagName);
 	return Flag && Flag->GetPropertyValue_InContainer(Obj);
 }
