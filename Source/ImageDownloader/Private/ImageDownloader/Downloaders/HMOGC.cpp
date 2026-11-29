@@ -150,7 +150,7 @@ bool HMOGC::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 	OutputCRS = OGC_CRS;
 
 	
-	TQueue<FString> OutputFilesQueue; // thread-safe
+	TQueue<FString, EQueueMode::Mpsc> OutputFilesQueue; // thread-safe
 
 	bool bSuccess = Concurrency::RunManyAndWait(
 		bEnableParallelDownload,

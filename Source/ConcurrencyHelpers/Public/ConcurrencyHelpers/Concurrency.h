@@ -115,7 +115,7 @@ public:
 			);
 		}
 
-		if (!WaitForEvent(SyncEvent)) return false;
+		SyncEvent->Wait();
 		FPlatformProcess::ReturnSynchEventToPool(SyncEvent);
 
 		OutResults = *SharedResults;

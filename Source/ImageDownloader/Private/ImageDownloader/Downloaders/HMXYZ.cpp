@@ -88,7 +88,7 @@ bool HMXYZ::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 	}
 
 	bool *bShowedDialog = new bool(false);
-	TQueue<FString> OutputFilesQueue; // thread-safe
+	TQueue<FString, EQueueMode::Mpsc> OutputFilesQueue; // thread-safe
 
 	UE_LOG(LogImageDownloader, Log, TEXT("Downloading and Georeferencing %d tiles"), NumTiles);
 	bool bSuccess = Concurrency::RunManyAndWait(
