@@ -27,10 +27,34 @@
 
 #define LOCTEXT_NAMESPACE "FBuildingsFromSplinesModule"
 
-TObjectPtr<UBuildingConfiguration> FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(TArray<FWeightedBuildingConfiguration>& BuildingConfigurations)
+bool FWeightedBuildingConfiguration::MatchesTag(const UOSMUserData* OSMUserData) const
 {
-	int Index = ULCBlueprintLibrary::GetRandomIndex<FWeightedBuildingConfiguration>(BuildingConfigurations);
-	if (0 <= Index && Index < BuildingConfigurations.Num()) return BuildingConfigurations[Index].BuildingConfiguration;
+	const FString* Value = IsValid(OSMUserData) ? OSMUserData->Fields.Find(Tag) : nullptr;
+	return Value && TagValues.Contains(*Value);
+}
+
+bool FWeightedBuildingConfiguration::MatchesArea(double Area) const
+{
+	return Area >= MinArea && (MaxArea <= 0 || Area <= MaxArea);
+}
+
+TObjectPtr<UBuildingConfiguration> FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(const TArray<FWeightedBuildingConfiguration>& BuildingConfigurations, const UOSMUserData* OSMUserData, double Area)
+{
+	TArray<FWeightedBuildingConfiguration> Candidates = BuildingConfigurations.FilterByPredicate(
+		[OSMUserData, Area](const FWeightedBuildingConfiguration& Configuration) { return Configuration.MatchesTag(OSMUserData) && Configuration.MatchesArea(Area); }
+	);
+
+	if (Candidates.IsEmpty())
+	{
+		Candidates = BuildingConfigurations.FilterByPredicate(
+			[Area](const FWeightedBuildingConfiguration& Configuration) { return Configuration.TagValues.IsEmpty() && Configuration.MatchesArea(Area); }
+		);
+	}
+
+	if (Candidates.IsEmpty()) Candidates = BuildingConfigurations;
+
+	int Index = ULCBlueprintLibrary::GetRandomIndex<FWeightedBuildingConfiguration>(Candidates);
+	if (0 <= Index && Index < Candidates.Num()) return Candidates[Index].BuildingConfiguration;
 	else return nullptr;
 }
 
@@ -137,10 +161,15 @@ bool ABuildingsFromSplines::GenerateBuilding(USplineComponent* SplineComponent, 
 	double MaxDistance = 0;
 	FRotator RotatorForLargestSegment = FRotator();
 	int MaxDistanceIndex = 0;
+	double SignedArea = 0;
 	for (int i = 0; i < NumPoints; i++)
 	{
 		FVector Point1 = SplineComponent->GetWorldLocationAtSplinePoint(i);
 		FVector Point2 = SplineComponent->GetWorldLocationAtSplinePoint((i + 1) % NumPoints);
+		SignedArea += FVector2D::CrossProduct(
+			FVector2D(Alignment.UnrotateVector(Point1 - Location)),
+			FVector2D(Alignment.UnrotateVector(Point2 - Location))
+		) / 2;
 		FVector Direction = Alignment.UnrotateVector(Point2 - Point1);
 		Direction.Z = 0;
 		double Distance = Direction.Size();
@@ -153,9 +182,10 @@ bool ABuildingsFromSplines::GenerateBuilding(USplineComponent* SplineComponent, 
 	}
 
 	const FRotator SpawnRotator = (Alignment * RotatorForLargestSegment.Quaternion()).Rotator();
+	const double AreaInSquareMeters = FMath::Abs(SignedArea) / 10000;
 	ABuilding* Building = nullptr;
 	
-	return Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, &Building, &Location, &SpawnRotator, &SpawnedActorsPathOverride, NumPoints, SplineComponent]() -> bool
+	return Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, &Building, &Location, &SpawnRotator, &SpawnedActorsPathOverride, NumPoints, SplineComponent, AreaInSquareMeters]() -> bool
 	{
 		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false; // fail silently, the game has probably ended
 		Building = WeakThis->GetWorld()->SpawnActor<ABuilding>(Location, SpawnRotator);
@@ -174,7 +204,9 @@ bool ABuildingsFromSplines::GenerateBuilding(USplineComponent* SplineComponent, 
 #endif
 
 		WeakThis->Buildings.Add(Building);
-		Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(WeakThis->BuildingConfigurations);
+
+		UOSMUserData *SplineOSMUserData = Cast<UOSMUserData>(SplineComponent->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
+		Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(WeakThis->BuildingConfigurations, SplineOSMUserData, AreaInSquareMeters);
 
 		Building->SplineComponent->ClearSplinePoints();
 		for (int i = 0; i < NumPoints; i++)
@@ -184,8 +216,6 @@ bool ABuildingsFromSplines::GenerateBuilding(USplineComponent* SplineComponent, 
 		}
 		Building->SplineComponent->UpdateSpline();
 		
-		UOSMUserData *SplineOSMUserData = Cast<UOSMUserData>(SplineComponent->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
-
 		if (IsValid(SplineOSMUserData) && Building->GetRootComponent())
 		{
 			UOSMUserData *BuildingOSMUserData = NewObject<UOSMUserData>(Building->GetRootComponent());

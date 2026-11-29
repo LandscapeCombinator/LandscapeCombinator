@@ -141,6 +141,19 @@ function Get-UnixGdalArgs {
     $off + $noBindings + (DepArgs 'EXPAT' 'libexpat.a') + (DepArgs 'WEBP' 'libwebp.a') + (DepArgs 'PROJ' 'libproj.a') + (DepArgs 'SQLite3' 'libsqlite3.a')
 }
 
+function Add-OsmAttributes([string]$GdalShare) {
+  $ini = Join-Path $GdalShare 'osmconf.ini'
+  $text = [IO.File]::ReadAllText($ini)
+  foreach ($section in 'lines','multipolygons','multilinestrings','other_relations') {
+    $m = [regex]::Match($text, "(?ms)^\[$section\](?:(?!^\[).)*?^attributes=([^\r\n]*)")
+    if (-not $m.Success) { throw "no attributes in section [$section] of $ini" }
+    $old = $m.Groups[1]
+    $new = (($old.Value -split ',') + 'height' + 'building:levels' | Select-Object -Unique) -join ','
+    $text = $text.Remove($old.Index, $old.Length).Insert($old.Index, $new)
+  }
+  [IO.File]::WriteAllText($ini, $text)
+}
+
 # replaces <Dest>\bin, lib, include, share with <Out>\bin, include, share
 function Install-UnixTree($Out, $Dest) {
   foreach ($s in 'bin','lib','include','share') { Remove-Item (Join-Path $Dest $s) -Recurse -Force -ErrorAction SilentlyContinue }

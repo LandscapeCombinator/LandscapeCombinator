@@ -36,5 +36,6 @@ Copy-Item "$winStage\include" "$win\include" -Recurse
 Copy-Item "$winStage\share\gdal" "$win\share\gdal" -Recurse
 Copy-Item "$lib\share\proj" "$win\share\proj" -Recurse
 foreach ($dest in $unix.Keys) { Install-UnixTree $unix[$dest] $dest }
+foreach ($dest in @($win) + $unix.Keys) { Add-OsmAttributes "$dest\share\gdal" }
 
 "done: $($cl.Copy.Count) Windows DLLs, Linux $([math]::Round((Get-Item (Join-Path $LinuxWork 'out\bin\libgdal.so')).Length / 1MB, 1)) MB" + $(if ($MacOut) { ', Mac updated' } else { '' })
