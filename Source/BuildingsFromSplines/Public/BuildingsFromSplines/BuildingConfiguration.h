@@ -161,7 +161,7 @@ enum class EWallSegmentKind : uint8
 };
 
 UCLASS(BlueprintType, Blueprintable, EditInlineNew, DefaultToInstanced)
-class UWallSegment : public UObject
+class BUILDINGSFROMSPLINES_API UWallSegment : public UObject
 {
 	GENERATED_BODY()
 
@@ -266,7 +266,7 @@ struct FWallOpening
 };
 
 UCLASS(BlueprintType, Blueprintable, EditInlineNew, DefaultToInstanced)
-class ULevelDescription : public UObject
+class BUILDINGSFROMSPLINES_API ULevelDescription : public UObject
 {
 	GENERATED_BODY()
 
