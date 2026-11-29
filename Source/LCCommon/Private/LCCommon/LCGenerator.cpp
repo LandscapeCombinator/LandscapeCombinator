@@ -89,6 +89,101 @@ static TArray<FTile> EnumerateTiles(double Longitude, double Latitude, int Zoom,
 	return Tiles;
 }
 
+static void GetTileBounds(const TArray<FTile>& Tiles, FIntPoint& OutMin, FIntPoint& OutMax)
+{
+	OutMin = FIntPoint(MAX_int32, MAX_int32);
+	OutMax = FIntPoint(MIN_int32, MIN_int32);
+	for (const FTile& Tile : Tiles)
+	{
+		OutMin = OutMin.ComponentMin(FIntPoint(Tile.X, Tile.Y));
+		OutMax = OutMax.ComponentMax(FIntPoint(Tile.X, Tile.Y));
+	}
+}
+
+static FString DescribeTiles(int Zoom, FIntPoint Min, FIntPoint Max)
+{
+	if (Min == Max) return FString::Printf(TEXT("Tile (%d, %d, %d)"), Zoom, Min.X, Min.Y);
+	return FString::Printf(TEXT("Tiles from (%d, %d, %d) to (%d, %d, %d)"), Zoom, Min.X, Min.Y, Zoom, Max.X, Max.Y);
+}
+
+static bool MarkTilesGenerated(TWeakObjectPtr<AActor> WeakSelf, TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, const TArray<TSoftObjectPtr<UObject>>& Objects = {})
+{
+	return Concurrency::RunOnGameThreadAndWait([WeakSelf, WeakPBG, Tiles, Objects]() {
+		if (!WeakSelf.IsValid() || !WeakPBG.IsValid()) return false;
+		WeakSelf->Modify();
+		WeakPBG->Modify();
+		for (const FTile& Tile : Tiles)
+		{
+			FTileRecord& Record = WeakPBG->GeneratedTiles.FindOrAdd(Tile);
+			Record.Objects = Objects;
+			Record.LastUsedPass = WeakPBG->CurrentPass;
+			WeakPBG->PendingTiles.Remove(Tile);
+		}
+		if (!Objects.IsEmpty()) WeakPBG->OnTilesGenerated.Broadcast(Objects);
+		return true;
+	});
+}
+
+bool ILCGenerator::GenerateObjects(FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects)
+{
+	auto Snapshot = [this]()
+	{
+		TSet<TSoftObjectPtr<UObject>> Result;
+		Concurrency::RunOnGameThreadAndWait([this, &Result]() {
+			for (UObject* Object : GetGeneratedObjects())
+			{
+				if (IsValid(Object)) Result.Add(TSoftObjectPtr<UObject>(Object));
+			}
+			return true;
+		});
+		return Result;
+	};
+
+	const TSet<TSoftObjectPtr<UObject>> Before = Snapshot();
+	const bool bSuccess = OnGenerate(SpawnedActorsPathOverride, bIsUserInitiated);
+	for (const TSoftObjectPtr<UObject>& Object : Snapshot())
+	{
+		if (!Before.Contains(Object)) OutObjects.Add(Object);
+	}
+	return bSuccess;
+}
+
+bool ILCGenerator::GenerateTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated)
+{
+	FIntPoint Min, Max;
+	GetTileBounds(Tiles, Min, Max);
+	const int Zoom = Tiles[0].Zoom;
+	const FString Description = DescribeTiles(Zoom, Min, Max);
+
+	if (!ConfigureForTiles(Zoom, Min.X, Max.X, Min.Y, Max.Y))
+	{
+		UE_LOG(LogLCCommon, Error, TEXT("Failed to configure for %s"), *Description);
+		return false;
+	}
+
+	if (!bIsUserInitiated && IsTileOutsideCoverage())
+	{
+		UE_LOG(LogLCCommon, Log, TEXT("Skipping %s, outside of the source coverage"), *Description);
+		MarkTilesGenerated(Self, WeakPBG, Tiles);
+		return true;
+	}
+
+	UE_LOG(LogLCCommon, Log, TEXT("Generating %s"), *Description);
+	TArray<TSoftObjectPtr<UObject>> NewObjects;
+	if (!GenerateObjects(SpawnedActorsPath, bIsUserInitiated, NewObjects))
+	{
+		UE_LOG(LogLCCommon, Error, TEXT("Failed to generate %s"), *Description);
+		return false;
+	}
+
+	UE_LOG(LogLCCommon, Log, TEXT("Finished generating %s"), *Description);
+	if (!MarkTilesGenerated(Self, WeakPBG, Tiles, NewObjects))
+	{
+		UE_LOG(LogLCCommon, Warning, TEXT("Generated %s, but failed to persist the GeneratedTiles cache (actor/component no longer valid)."), *Description);
+	}
+	return true;
+}
+
 bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 {
 	if (IsInGameThread())
@@ -187,13 +282,6 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			return true;
 		}
 
-		int MinX = MAX_int32, MaxX = MIN_int32, MinY = MAX_int32, MaxY = MIN_int32;
-		for (const FTile& Tile : MissingTiles.IsEmpty() ? WantedTiles.Array() : MissingTiles)
-		{
-			MinX = FMath::Min(MinX, Tile.X); MaxX = FMath::Max(MaxX, Tile.X);
-			MinY = FMath::Min(MinY, Tile.Y); MaxY = FMath::Max(MaxY, Tile.Y);
-		}
-
 		TArray<FTile> PendingSnapshot = MissingTiles;
 		Concurrency::RunOnGameThreadAndWait([WeakPBG, PendingSnapshot, WantedTiles]() {
 			TRACE_CPUPROFILER_EVENT_SCOPE_STR("EvictTiles");
@@ -203,155 +291,37 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			return true;
 		});
 
-		TWeakObjectPtr<AActor> WeakSelf = Self;
-		auto MarkTilesGenerated = [WeakSelf, WeakPBG](const TArray<FTile>& Tiles, const TArray<TSoftObjectPtr<UObject>>& Objects = {}) -> bool
+		FIntPoint Min, Max;
+		GetTileBounds(MissingTiles.IsEmpty() ? WantedTiles.Array() : MissingTiles, Min, Max);
+
+		TArray<TArray<FTile>> Batches;
+		if (MissingTiles.IsEmpty())
 		{
-			return Concurrency::RunOnGameThreadAndWait([WeakSelf, WeakPBG, Tiles, Objects]() {
-				if (!WeakSelf.IsValid() || !WeakPBG.IsValid()) return false;
-				WeakSelf->Modify();
-				WeakPBG->Modify();
-				for (const FTile& Tile : Tiles)
-				{
-					FTileRecord& Record = WeakPBG->GeneratedTiles.FindOrAdd(Tile);
-					Record.Objects = Objects;
-					Record.LastUsedPass = WeakPBG->CurrentPass;
-					WeakPBG->PendingTiles.Remove(Tile);
-				}
-				if (!Objects.IsEmpty()) WeakPBG->OnTilesGenerated.Broadcast(Objects);
-				return true;
-			});
-		};
-
-		auto GenerateTracked = [this, SpawnedActorsPath, bIsUserInitiated](TArray<TSoftObjectPtr<UObject>>& NewObjects) -> bool
-		{
-			auto Snapshot = [this]()
-			{
-				TSet<TSoftObjectPtr<UObject>> Result;
-				Concurrency::RunOnGameThreadAndWait([this, &Result]() {
-					for (UObject* Object : GetGeneratedObjects())
-					{
-						if (IsValid(Object)) Result.Add(TSoftObjectPtr<UObject>(Object));
-					}
-					return true;
-				});
-				return Result;
-			};
-
-			const TSet<TSoftObjectPtr<UObject>> Before = Snapshot();
-			const bool bSuccess = OnGenerate(SpawnedActorsPath, bIsUserInitiated);
-			for (const TSoftObjectPtr<UObject>& Object : Snapshot())
-			{
-				if (!Before.Contains(Object)) NewObjects.Add(Object);
-			}
-			return bSuccess;
-		};
-
-		// if the missing tiles fill their bounding rectangle, we generate them together
-		if (bGroupFirstTiles && MissingTiles.Num() == (MaxX - MinX + 1) * (MaxY - MinY + 1))
-		{
-			if (!ConfigureForTiles(Zoom, MinX, MaxX, MinY, MaxY))
-			{
-				CurrentStatus = FailedStatus();
-				return false;
-			}
-
-			if (!bIsUserInitiated && IsTileOutsideCoverage())
-			{
-				UE_LOG(LogLCCommon, Log, TEXT("Tiles from (%d, %d, %d) to (%d, %d, %d) are outside of the source coverage, skipping them"), Zoom, MinX, MinY, Zoom, MaxX, MaxY);
-				MarkTilesGenerated(MissingTiles);
-				CurrentStatus = EGeneratorStatus::Success;
-				GenerationFinished(true);
-				return true;
-			}
-			UE_LOG(LogLCCommon, Log,
-				TEXT("All tiles from (%d, %d, %d) to (%d, %d, %d) are missing, generating them now"),
-				Zoom, MinX, MinY,
-				Zoom, MaxX, MaxY
-			);
-
-			TArray<TSoftObjectPtr<UObject>> NewObjects;
-			if (GenerateTracked(NewObjects))
-			{
-				if (!MarkTilesGenerated(MissingTiles, NewObjects))
-				{
-					UE_LOG(LogLCCommon, Warning, TEXT("Generated tiles, but failed to persist GeneratedTiles cache (actor/component no longer valid)."));
-				}
-				CurrentStatus = EGeneratorStatus::Success;
-				GenerationFinished(true);
-				return true;
-			}
-			else
-			{
-				CurrentStatus = FailedStatus();
-				GenerationFinished(false);
-				return false;
-			}
+			UE_LOG(LogLCCommon, Log, TEXT("%s: already generated"), *DescribeTiles(Zoom, Min, Max));
 		}
-		else if (MissingTiles.Num() > 0)
-		// we generate tile by tile
+		else if (bGroupFirstTiles && MissingTiles.Num() == (Max.X - Min.X + 1) * (Max.Y - Min.Y + 1))
 		{
-			UE_LOG(LogLCCommon, Log, TEXT("The following tiles are missing, generating them one by one now:"))
-			for (FTile& Tile : MissingTiles)
-			{
-				UE_LOG(LogLCCommon, Log, TEXT("Missing Tile (%d, %d, %d)"), Tile.Zoom, Tile.X, Tile.Y);
-			}
-
-			bool bAnyTileFailed = false;
-			for (FTile& Tile : MissingTiles)
-			{
-				if (Concurrency::IsCancelRequested())
-				{
-					CurrentStatus = EGeneratorStatus::Idle;
-					GenerationFinished(false);
-					return false;
-				}
-				UE_LOG(LogLCCommon, Log, TEXT("Generating Tile (%d, %d, %d)"), Tile.Zoom, Tile.X, Tile.Y);
-				if (!ConfigureForTiles(Tile.Zoom, Tile.X, Tile.X, Tile.Y, Tile.Y))
-				{
-					UE_LOG(LogLCCommon, Error, TEXT("Failed to configure for Tile (%d, %d, %d)"), Tile.Zoom, Tile.X, Tile.Y);
-					bAnyTileFailed = true;
-					continue;
-				}
-
-				if (!bIsUserInitiated && IsTileOutsideCoverage())
-				{
-					UE_LOG(LogLCCommon, Log, TEXT("Tile (%d, %d, %d) is outside of the source coverage, skipping it"), Tile.Zoom, Tile.X, Tile.Y);
-					MarkTilesGenerated({ Tile });
-					continue;
-				}
-
-				TArray<TSoftObjectPtr<UObject>> NewObjects;
-				if (GenerateTracked(NewObjects))
-				{
-					UE_LOG(LogLCCommon, Log, TEXT("Finished generating Tile (%d, %d, %d)"), Tile.Zoom, Tile.X, Tile.Y);
-					if (!MarkTilesGenerated({ Tile }, NewObjects))
-					{
-						UE_LOG(LogLCCommon, Warning, TEXT("Generated Tile (%d, %d, %d), but failed to persist it to the cache."), Tile.Zoom, Tile.X, Tile.Y);
-					}
-				}
-				else
-				{
-					UE_LOG(LogLCCommon, Error, TEXT("Failed to generate Tile (%d, %d, %d)"), Tile.Zoom, Tile.X, Tile.Y);
-					bAnyTileFailed = true;
-				}
-			}
-
-			CurrentStatus = bAnyTileFailed ? FailedStatus() : EGeneratorStatus::Success;
-			GenerationFinished(!bAnyTileFailed);
-			return !bAnyTileFailed;
+			Batches.Add(MissingTiles);
 		}
 		else
 		{
-			UE_LOG(LogLCCommon, Log,
-				TEXT("All tiles from (%d, %d, %d) to (%d, %d, %d) have already been generated."),
-				Zoom, MinX, MinY,
-				Zoom, MaxX, MaxY
-			);
-
-			CurrentStatus = EGeneratorStatus::Success;
-			GenerationFinished(true);
-			return true;
+			for (const FTile& Tile : MissingTiles) Batches.Add({ Tile });
 		}
+
+		bool bSuccess = true;
+		for (const TArray<FTile>& Batch : Batches)
+		{
+			if (Concurrency::IsCancelRequested())
+			{
+				bSuccess = false;
+				break;
+			}
+			if (!GenerateTiles(WeakPBG, Batch, SpawnedActorsPath, bIsUserInitiated)) bSuccess = false;
+		}
+
+		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
+		GenerationFinished(bSuccess);
+		return bSuccess;
 	}
 	else
 	{

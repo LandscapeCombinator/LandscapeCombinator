@@ -51,7 +51,7 @@ void ALandscapeTexturer::RemoveMaterialBindings()
 	});
 }
 
-bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated)
+bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects)
 {
 	Modify();
 
@@ -118,7 +118,7 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 	}
 	TArray<ADecalActor*> NewDecals = UDecalCoordinates::CreateDecals(GetWorld(), DecalMaterial, DownloadedImages, Body);
 
-	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &NewDecals, SpawnedActorsPathOverride](){
+	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &NewDecals, &OutObjects, SpawnedActorsPathOverride](){
 		ALandscapeTexturer* Self = WeakThis.Get();
 		if (!IsValid(Self)) return false;
 		Self->DecalActors.Append(NewDecals);
@@ -129,6 +129,7 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 			ULCBlueprintLibrary::SetFolderPath2(DecalActor, SpawnedActorsPathOverride, Self->SpawnedActorsPath);
 #endif
 			DecalActor->GetDecal()->SetSortOrder(Self->DecalsSortOrder);
+			OutObjects.Add(TSoftObjectPtr<UObject>(DecalActor));
 		}
 		return true;
 	}))
