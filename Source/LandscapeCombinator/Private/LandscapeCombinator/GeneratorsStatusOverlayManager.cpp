@@ -8,12 +8,37 @@
 #include "Engine/World.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SDPIScaler.h"
+#include "Components/InputComponent.h"
+#include "GameFramework/PlayerController.h"
+#include "InputCoreTypes.h"
+
+namespace
+{
+	TWeakPtr<SGeneratorsStatus> OverlayStatus;
+	TWeakObjectPtr<UInputComponent> BoundInput;
+
+	void BindTab(UWorld* World)
+	{
+		APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+		if (!PC || !PC->InputComponent || BoundInput == PC->InputComponent) return;
+
+		FInputKeyBinding Binding(FInputChord(EKeys::Tab), IE_Pressed);
+		Binding.bConsumeInput = false;
+		Binding.KeyDelegate.GetDelegateForManualSet().BindLambda([]()
+		{
+			if (TSharedPtr<SGeneratorsStatus> Status = OverlayStatus.Pin()) Status->CycleTab();
+		});
+		PC->InputComponent->KeyBindings.Add(Binding);
+		BoundInput = PC->InputComponent;
+	}
+}
 
 TWeakPtr<SWidget> FGeneratorsStatusOverlayManager::GameViewportOverlay;
 
 TSharedRef<SWidget> FGeneratorsStatusOverlayManager::CreateOverlayWidget(UWorld* World)
 {
-	return SNew(SBox)
+	TSharedPtr<SGeneratorsStatus> Status;
+	TSharedRef<SWidget> Overlay = SNew(SBox)
 	.Visibility(EVisibility::SelfHitTestInvisible)
 	.HAlign(HAlign_Left)
 	.VAlign(VAlign_Top)
@@ -28,11 +53,13 @@ TSharedRef<SWidget> FGeneratorsStatusOverlayManager::CreateOverlayWidget(UWorld*
 			.MinDesiredWidth(280.f)
 			.MaxDesiredHeight(500.f)
 			[
-				SNew(SGeneratorsStatus)
+				SAssignNew(Status, SGeneratorsStatus)
 				.World(World)
 			]
 		]
 	];
+	OverlayStatus = Status;
+	return Overlay;
 }
 
 void FGeneratorsStatusOverlayManager::ShowInGameViewport(UWorld* World)
@@ -43,6 +70,7 @@ void FGeneratorsStatusOverlayManager::ShowInGameViewport(UWorld* World)
 	TSharedRef<SWidget> Overlay = CreateOverlayWidget(World);
 	GEngine->GameViewport->AddViewportWidgetContent(Overlay);
 	GameViewportOverlay = Overlay;
+	BindTab(World);
 }
 
 void FGeneratorsStatusOverlayManager::HideFromGameViewport()

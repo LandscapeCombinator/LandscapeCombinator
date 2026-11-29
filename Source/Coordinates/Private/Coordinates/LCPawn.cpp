@@ -154,7 +154,7 @@ void ALCPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 		AddControllerPitchInput(-Delta.Y);
 	});
 
-	ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer())->AddMappingContext(Context, 0);
+	ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer())->AddMappingContext(Context, -1000);
 }
 
 void ALCPawn::ScaleSpeed(float Factor)
