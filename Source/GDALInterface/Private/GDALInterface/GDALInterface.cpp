@@ -104,7 +104,7 @@ bool GDALInterface::SetCRSFromDataset(OGRSpatialReference& InRs, GDALDataset* Da
 
 bool GDALInterface::AddGeoreference(FString InputFile, FString OutputFile, FString CRS, double MinLong, double MaxLong, double MinLat, double MaxLat, TArray<FString> OpenOptions)
 {
-	FString TempFile = FPaths::Combine(FPaths::GetPath(InputFile), FPaths::GetBaseFilename(InputFile) + "-Temp.tif");
+	FString TempFile = FPaths::Combine(FPaths::GetPath(OutputFile), FPaths::GetBaseFilename(OutputFile) + "-Temp.tif");
 
 	FIntPoint Pixels;
 	if (!GetPixels(Pixels, InputFile))

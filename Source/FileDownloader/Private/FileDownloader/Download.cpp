@@ -30,6 +30,26 @@
 TMap<FString, int64> ExpectedSizeCache;
 FCriticalSection ExpectedSizeCacheLock;
 
+static TSharedRef<FCriticalSection> GetFileLock(const FString& File)
+{
+	static FCriticalSection FileLocksLock;
+	static TMap<FString, TWeakPtr<FCriticalSection>> FileLocks;
+
+	FScopeLock Lock(&FileLocksLock);
+	for (auto It = FileLocks.CreateIterator(); It; ++It)
+	{
+		if (!It.Value().IsValid()) It.RemoveCurrent();
+	}
+
+	TSharedPtr<FCriticalSection> FileLock = FileLocks.FindRef(File).Pin();
+	if (!FileLock)
+	{
+		FileLock = MakeShared<FCriticalSection>();
+		FileLocks.Add(File, FileLock);
+	}
+	return FileLock.ToSharedRef();
+}
+
 static bool FindExpectedSize(const FString& URL, int64& OutExpectedSize)
 {
 	FScopeLock Lock(&ExpectedSizeCacheLock);
@@ -64,6 +84,9 @@ bool Download::SynchronousFromURL(FString URL, FString File, bool bProgress)
 	}
 
 	UE_LOG(LogFileDownloader, Log, TEXT("Downloading '%s' to '%s'"), *URL, *File);
+
+	const TSharedRef<FCriticalSection> FileLock = GetFileLock(File);
+	FScopeLock Lock(&FileLock.Get());
 
 	int64 CachedExpectedSize;
 	if (FindExpectedSize(URL, CachedExpectedSize))

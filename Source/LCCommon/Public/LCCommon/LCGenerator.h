@@ -30,6 +30,8 @@ enum class EGeneratorStatus : uint8
 	Success
 };
 
+using FLCGenerationJob = TFunction<bool(TArray<TSoftObjectPtr<UObject>>& OutObjects)>;
+
 UINTERFACE(Blueprintable)
 class LCCOMMON_API ULCGenerator : public UInterface
 {
@@ -55,7 +57,9 @@ public:
 
 	virtual bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) { return true; }
 
-	virtual bool GenerateObjects(FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects);
+	virtual FLCGenerationJob PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated);
+
+	virtual bool SupportsConcurrentGeneration() { return false; }
 
 	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated);
 
@@ -126,5 +130,5 @@ protected:
 	}
 
 private:
-	bool GenerateTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated);
+	TFunction<bool()> PrepareTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated);
 };

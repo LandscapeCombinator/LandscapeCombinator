@@ -1319,42 +1319,47 @@ void UImageDownloader::ResetOGCProvider(TArray<FString> ExcludeCRS, TFunction<bo
 
 bool UImageDownloader::DownloadImages(bool bIsUserInitiated, bool bEnsureOneBand, TObjectPtr<UGlobalCoordinates> GlobalCoordinates, TArray<FString> &OutDownloadedImages, FString &OutImagesCRS)
 {
+	const TSharedPtr<HMFetcher> Fetcher = CreateImagesFetcher(bIsUserInitiated, bEnsureOneBand, GlobalCoordinates);
+	return Fetcher && FetchImages(*Fetcher, OutDownloadedImages, OutImagesCRS);
+}
+
+TSharedPtr<HMFetcher> UImageDownloader::CreateImagesFetcher(bool bIsUserInitiated, bool bEnsureOneBand, TObjectPtr<UGlobalCoordinates> GlobalCoordinates)
+{
 	AActor *Owner = GetOwner();
 	if (!IsValid(Owner))
 	{
 		LCReporter::ShowError(
 			LOCTEXT("UImageDownloader::DownloadImages::NoOwner", "Internal Error: Could not find UImageDownloader Owner.")
 		);
-		return false;
+		return nullptr;
 	}
-	
+
 	FString Name = Owner->GetWorld()->GetName() + "-" + Owner->GetActorNameOrLabel();
-	HMFetcher *Fetcher = CreateFetcher(bIsUserInitiated, Name, bEnsureOneBand, false, false, false, false, nullptr, GlobalCoordinates);
+	const TSharedPtr<HMFetcher> Fetcher = MakeShareable(CreateFetcher(bIsUserInitiated, Name, bEnsureOneBand, false, false, false, false, nullptr, GlobalCoordinates));
 
 	if (!Fetcher)
 	{
 		LCReporter::ShowError(
 			LOCTEXT("UImageDownloader::DownloadImages::NoFetcher", "Could not make image fetcher.")
 		);
-		return false;
 	}
 
-	if (!Fetcher->Fetch("", {}))
+	return Fetcher;
+}
+
+bool UImageDownloader::FetchImages(HMFetcher &Fetcher, TArray<FString> &OutDownloadedImages, FString &OutImagesCRS)
+{
+	if (!Fetcher.Fetch("", {}))
 	{
-		delete Fetcher;
 		LCReporter::ShowError(
 			LOCTEXT("UImageDownloader::DownloadImages::Failure", "There was an error while downloading or preparing the files.")
 		);
 		return false;
 	}
 
-	else
-	{
-		OutDownloadedImages = Fetcher->OutputFiles;
-		OutImagesCRS = Fetcher->OutputCRS;
-		delete Fetcher;
-		return true;
-	}
+	OutDownloadedImages = Fetcher.OutputFiles;
+	OutImagesCRS = Fetcher.OutputCRS;
+	return true;
 }
 
 bool UImageDownloader::ShowMapTilerFreeTierWarning()

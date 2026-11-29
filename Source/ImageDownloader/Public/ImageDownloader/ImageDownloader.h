@@ -864,6 +864,9 @@ public:
 	 ***********/
 
 	 bool DownloadImages(bool bIsUserInitiated, bool bEnsureOneBand, TObjectPtr<UGlobalCoordinates> GlobalCoordinates, TArray<FString> &OutDownloadedImages, FString &OutImagesCRS);
+	 TSharedPtr<HMFetcher> CreateImagesFetcher(bool bIsUserInitiated, bool bEnsureOneBand, TObjectPtr<UGlobalCoordinates> GlobalCoordinates);
+	 static bool FetchImages(HMFetcher &Fetcher, TArray<FString> &OutDownloadedImages, FString &OutImagesCRS);
+	 bool IsParallelDownloadEnabled() { return (IsOGC() && bEnableOGCParallelDownload) || (IsXYZ() && bEnableXYZParallelDownload); }
 
 	/* Click this to force reloading the provider (WMS or WCS) from the URL */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "ImageDownloader",

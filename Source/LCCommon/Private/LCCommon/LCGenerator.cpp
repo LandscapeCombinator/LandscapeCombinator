@@ -124,31 +124,34 @@ static bool MarkTilesGenerated(TWeakObjectPtr<AActor> WeakSelf, TWeakObjectPtr<U
 	});
 }
 
-bool ILCGenerator::GenerateObjects(FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects)
+FLCGenerationJob ILCGenerator::PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
-	auto Snapshot = [this]()
+	return [this, SpawnedActorsPathOverride, bIsUserInitiated](TArray<TSoftObjectPtr<UObject>>& OutObjects)
 	{
-		TSet<TSoftObjectPtr<UObject>> Result;
-		Concurrency::RunOnGameThreadAndWait([this, &Result]() {
-			for (UObject* Object : GetGeneratedObjects())
-			{
-				if (IsValid(Object)) Result.Add(TSoftObjectPtr<UObject>(Object));
-			}
-			return true;
-		});
-		return Result;
-	};
+		auto Snapshot = [this]()
+		{
+			TSet<TSoftObjectPtr<UObject>> Result;
+			Concurrency::RunOnGameThreadAndWait([this, &Result]() {
+				for (UObject* Object : GetGeneratedObjects())
+				{
+					if (IsValid(Object)) Result.Add(TSoftObjectPtr<UObject>(Object));
+				}
+				return true;
+			});
+			return Result;
+		};
 
-	const TSet<TSoftObjectPtr<UObject>> Before = Snapshot();
-	const bool bSuccess = OnGenerate(SpawnedActorsPathOverride, bIsUserInitiated);
-	for (const TSoftObjectPtr<UObject>& Object : Snapshot())
-	{
-		if (!Before.Contains(Object)) OutObjects.Add(Object);
-	}
-	return bSuccess;
+		const TSet<TSoftObjectPtr<UObject>> Before = Snapshot();
+		const bool bSuccess = OnGenerate(SpawnedActorsPathOverride, bIsUserInitiated);
+		for (const TSoftObjectPtr<UObject>& Object : Snapshot())
+		{
+			if (!Before.Contains(Object)) OutObjects.Add(Object);
+		}
+		return bSuccess;
+	};
 }
 
-bool ILCGenerator::GenerateTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated)
+TFunction<bool()> ILCGenerator::PrepareTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated)
 {
 	FIntPoint Min, Max;
 	GetTileBounds(Tiles, Min, Max);
@@ -158,30 +161,40 @@ bool ILCGenerator::GenerateTiles(TWeakObjectPtr<ULCPositionBasedGeneration> Weak
 	if (!ConfigureForTiles(Zoom, Min.X, Max.X, Min.Y, Max.Y))
 	{
 		UE_LOG(LogLCCommon, Error, TEXT("Failed to configure for %s"), *Description);
-		return false;
+		return nullptr;
 	}
 
 	if (!bIsUserInitiated && IsTileOutsideCoverage())
 	{
 		UE_LOG(LogLCCommon, Log, TEXT("Skipping %s, outside of the source coverage"), *Description);
 		MarkTilesGenerated(Self, WeakPBG, Tiles);
+		return []() { return true; };
+	}
+
+	const FLCGenerationJob Job = PrepareGeneration(SpawnedActorsPath, bIsUserInitiated);
+	if (!Job)
+	{
+		UE_LOG(LogLCCommon, Error, TEXT("Failed to prepare %s"), *Description);
+		return nullptr;
+	}
+
+	return [WeakSelf = Self, WeakPBG, Tiles, Description, Job]()
+	{
+		UE_LOG(LogLCCommon, Log, TEXT("Generating %s"), *Description);
+		TArray<TSoftObjectPtr<UObject>> NewObjects;
+		if (!Job(NewObjects))
+		{
+			UE_LOG(LogLCCommon, Error, TEXT("Failed to generate %s"), *Description);
+			return false;
+		}
+
+		UE_LOG(LogLCCommon, Log, TEXT("Finished generating %s"), *Description);
+		if (!MarkTilesGenerated(WeakSelf, WeakPBG, Tiles, NewObjects))
+		{
+			UE_LOG(LogLCCommon, Warning, TEXT("Generated %s, but failed to persist the GeneratedTiles cache (actor/component no longer valid)."), *Description);
+		}
 		return true;
-	}
-
-	UE_LOG(LogLCCommon, Log, TEXT("Generating %s"), *Description);
-	TArray<TSoftObjectPtr<UObject>> NewObjects;
-	if (!GenerateObjects(SpawnedActorsPath, bIsUserInitiated, NewObjects))
-	{
-		UE_LOG(LogLCCommon, Error, TEXT("Failed to generate %s"), *Description);
-		return false;
-	}
-
-	UE_LOG(LogLCCommon, Log, TEXT("Finished generating %s"), *Description);
-	if (!MarkTilesGenerated(Self, WeakPBG, Tiles, NewObjects))
-	{
-		UE_LOG(LogLCCommon, Warning, TEXT("Generated %s, but failed to persist the GeneratedTiles cache (actor/component no longer valid)."), *Description);
-	}
-	return true;
+	};
 }
 
 bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
@@ -308,7 +321,9 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			for (const FTile& Tile : MissingTiles) Batches.Add({ Tile });
 		}
 
+		const bool bConcurrent = SupportsConcurrentGeneration();
 		bool bSuccess = true;
+		TArray<TFunction<bool()>> ConcurrentRuns;
 		for (const TArray<FTile>& Batch : Batches)
 		{
 			if (Concurrency::IsCancelRequested())
@@ -316,8 +331,13 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 				bSuccess = false;
 				break;
 			}
-			if (!GenerateTiles(WeakPBG, Batch, SpawnedActorsPath, bIsUserInitiated)) bSuccess = false;
+
+			TFunction<bool()> Run = PrepareTiles(WeakPBG, Batch, SpawnedActorsPath, bIsUserInitiated);
+			if (!Run) bSuccess = false;
+			else if (bConcurrent) ConcurrentRuns.Add(MoveTemp(Run));
+			else if (!Run()) bSuccess = false;
 		}
+		if (!Concurrency::RunManyAndWait<TFunction<bool()>>(ConcurrentRuns, [](TFunction<bool()> Run) { return Run(); })) bSuccess = false;
 
 		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
 		GenerationFinished(bSuccess);

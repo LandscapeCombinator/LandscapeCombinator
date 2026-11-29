@@ -51,22 +51,8 @@ void ALandscapeTexturer::RemoveMaterialBindings()
 	});
 }
 
-bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects)
+FLCGenerationJob ALandscapeTexturer::PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
-	Modify();
-
-	TWeakObjectPtr<ALandscapeTexturer> WeakThis(this);
-	const TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates(GlobalCoordinates.Get());
-	const bool bHasCoordinates = GlobalCoordinates != nullptr;
-
-	if (bDeleteOldDecalsWhenCreatingDecals)
-	{
-		if (!Concurrency::RunOnGameThreadAndWait([WeakThis, bIsUserInitiated]() { return WeakThis.IsValid() && Execute_Cleanup(WeakThis.Get(), !bIsUserInitiated); }))
-		{
-			return false;
-		}
-	}
-
 	if (!IsValid(ImageDownloader))
 	{
 		if (bIsUserInitiated)
@@ -79,12 +65,38 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 			);
 		}
 
-		return false;
+		return nullptr;
+	}
+
+	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false);
+	const TSharedPtr<HMFetcher> ImagesFetcher = ImageDownloader->CreateImagesFetcher(bIsUserInitiated, false, GlobalCoordinates);
+	if (!ImagesFetcher) return nullptr;
+
+	return [WeakThis = TWeakObjectPtr<ALandscapeTexturer>(this), ImagesFetcher, SpawnedActorsPathOverride, bIsUserInitiated](TArray<TSoftObjectPtr<UObject>>& OutObjects)
+	{
+		return WeakThis.IsValid() && WeakThis->CreateDecals(
+			ALevelCoordinates::GetGlobalCoordinatesFor(WeakThis.Get(), false), *ImagesFetcher, SpawnedActorsPathOverride, bIsUserInitiated, OutObjects
+		);
+	};
+}
+
+bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, HMFetcher& ImagesFetcher, FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects)
+{
+	TWeakObjectPtr<ALandscapeTexturer> WeakThis(this);
+	const TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates(GlobalCoordinates.Get());
+	const bool bHasCoordinates = GlobalCoordinates != nullptr;
+
+	if (bDeleteOldDecalsWhenCreatingDecals)
+	{
+		if (!Concurrency::RunOnGameThreadAndWait([WeakThis, bIsUserInitiated]() { return WeakThis.IsValid() && Execute_Cleanup(WeakThis.Get(), !bIsUserInitiated); }))
+		{
+			return false;
+		}
 	}
 
 	TArray<FString> DownloadedImages;
 	FString ImageCRS;
-	if (!ImageDownloader->DownloadImages(bIsUserInitiated, false, GlobalCoordinates, DownloadedImages, ImageCRS)) return false;
+	if (!UImageDownloader::FetchImages(ImagesFetcher, DownloadedImages, ImageCRS)) return false;
 	if (!IsStillAlive(WeakThis, WeakCoordinates, bHasCoordinates)) return false;
 
 	if (bApplyToBodySphere && UGlobalCoordinates::IsSphere(GlobalCoordinates))
@@ -121,6 +133,7 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &NewDecals, &OutObjects, SpawnedActorsPathOverride](){
 		ALandscapeTexturer* Self = WeakThis.Get();
 		if (!IsValid(Self)) return false;
+		Self->Modify();
 		Self->DecalActors.Append(NewDecals);
 		for (auto &DecalActor : NewDecals)
 		{
