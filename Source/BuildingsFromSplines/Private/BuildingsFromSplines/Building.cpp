@@ -472,6 +472,14 @@ void ABuilding::DeflateFrames(TArray<FTransform> Frames, TArray<FVector2D>& OutO
 	return;
 }
 
+static void ProjectWallUVs(UDynamicMesh* Mesh, const FVector2D& WallDirection)
+{
+	const FRotator WallYaw(0, FMath::RadiansToDegrees(FMath::Atan2(WallDirection.Y, WallDirection.X)), 0);
+	UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(
+		Mesh, 0, FTransform(WallYaw, FVector::ZeroVector, FVector(100, 100, 100)), FGeometryScriptMeshSelection()
+	);
+}
+
 void ABuilding::AppendAlongSpline(UDynamicMesh* TargetMesh, bool bInternalWall, double BeginDistance, double Length, double Height, double ZOffset, double Thickness, int MaterialID)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline");
@@ -526,10 +534,7 @@ void ABuilding::AppendAlongSpline(UDynamicMesh* TargetMesh, bool bInternalWall, 
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/UVBoxProjection");
 
 		const FVector Tangent = BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(BeginDistance + Length / 2, ESplineCoordinateSpace::Local);
-		const FRotator WallYaw(0, FMath::RadiansToDegrees(FMath::Atan2(Tangent.Y, Tangent.X)), 0);
-		UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(
-			ScratchWallMesh, 0, FTransform(WallYaw, FVector::ZeroVector, FVector(100, 100, 100)), FGeometryScriptMeshSelection()
-		);
+		ProjectWallUVs(ScratchWallMesh, FVector2D(Tangent));
 	}
 
 	/* Add ScratchWallMesh to our TargetMesh */
@@ -757,6 +762,8 @@ bool ABuilding::AppendBuildingWithoutInside(UDynamicMesh* TargetMesh)
 		return false;
 	}
 
+	const int ExteriorMaterialID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->ExteriorMaterialExpr);
+
 	bool bIsValidPolygroupID;
 	for (int SideID : PolygroupIDs)
 	{
@@ -765,7 +772,7 @@ bool ABuilding::AppendBuildingWithoutInside(UDynamicMesh* TargetMesh)
 			SimpleBuildingMesh,
 			FGeometryScriptGroupLayer(),
 			SideID,
-			ResolvedBCfg->ResolveMaterial(ResolvedBCfg->ExteriorMaterialExpr),
+			ExteriorMaterialID,
 			bIsValidPolygroupID,
 			false,
 			nullptr
@@ -1288,6 +1295,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 						ResolvedBCfg->RoofThickness
 					);
 					UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(RoofFace, 0, GableMaterialID);
+					ProjectWallUVs(RoofFace, EdgeDir);
 					UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, RoofFace, FTransform(), true);
 					RoofFace->MarkAsGarbage();
 				}
