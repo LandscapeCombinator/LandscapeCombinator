@@ -8,6 +8,7 @@
 #include "ConcurrencyHelpers/LCReporter.h"
 
 #include "Components/DecalComponent.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
@@ -27,6 +28,7 @@ UTexture2D* UDecalCoordinates::CreateDecalTexture(int Width, int Height, TArray<
 	UTexture2D* Result = nullptr;
 	TWeakObjectPtr<UObject> WeakOuter(Outer);
 	Concurrency::RunOnGameThreadThrottledAndWait([&]() {
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("CreateDecalTexture");
 		if (!WeakOuter.IsValid()) return false;
 #if WITH_EDITOR
 		if (bSaveWithOuter)
@@ -63,6 +65,7 @@ UMaterialInstanceDynamic* UDecalCoordinates::SetDecalTexture(UDecalComponent* De
 	TWeakObjectPtr<UTexture2D> WeakTexture(DecalTexture);
 	TWeakObjectPtr<UObject> WeakOuter(Outer);
 	Concurrency::RunOnGameThreadThrottledAndWait([&]() {
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("SetDecalTexture");
 		if (!WeakDecal.IsValid() || !WeakMaterial.IsValid() || !WeakTexture.IsValid() || !WeakOuter.IsValid()) return false;
 		MID = UMaterialInstanceDynamic::Create(WeakMaterial.Get(), WeakOuter.Get());
 		MID->SetTextureParameterValue(FName("Texture"), WeakTexture.Get());
@@ -198,6 +201,7 @@ FString UDecalCoordinates::ReprojectedPath(const FString& Image)
 
 bool UDecalCoordinates::ReprojectImage(const FString& Image, UGlobalCoordinates* GlobalCoordinates, FVector4d& OutCRSBounds, FVector4d& OutWorldBounds)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ReprojectImage");
 	const FString ReprojectedImage = ReprojectedPath(Image);
 	if (!GDALInterface::Warp(Image, ReprojectedImage, "", GlobalCoordinates->CRS, true, 0)) return false;
 	if (!GDALInterface::GetCoordinates(OutCRSBounds, { ReprojectedImage })) return false;
@@ -232,7 +236,12 @@ UTexture2D* UDecalCoordinates::CreateTextureFromImage(const FString& Image, UObj
 
 	UE_LOG(LogCoordinates, Log, TEXT("Creating texture from file: %s"), *Image);
 
-	if (!GDALInterface::ReadColorsFromFile(Image, Width, Height, Colors))
+	bool bRead = false;
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ReadColorsFromFile");
+		bRead = GDALInterface::ReadColorsFromFile(Image, Width, Height, Colors);
+	}
+	if (!bRead)
 	{
 		LCReporter::ShowError(FText::Format(
 			LOCTEXT("UDecalCoordinates::CreateTextureFromImage::ReadColorsFromFile", "Coordinates Internal Error: Could not read colors from file {0}."),
@@ -355,6 +364,7 @@ ADecalActor* UDecalCoordinates::CreateDecal(UWorld *World, UMaterialInterface *M
 	UDecalCoordinates *DecalCoordinates = nullptr;
 
 	Concurrency::RunOnGameThreadThrottledAndWait([&DecalActor, &DecalCoordinates, World, Path, Body]{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("SpawnDecal");
 		DecalActor = World->SpawnActor<ADecalActor>();
 		if (!IsValid(DecalActor)) return false;
 		if (IsValid(Body)) ALevelCoordinates::BindBody(DecalActor, Body);

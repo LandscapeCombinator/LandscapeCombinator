@@ -7,6 +7,7 @@
 #include "Coordinates/LevelCoordinates.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "HAL/ThreadManager.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if WITH_EDITOR
 #include "EditorActorFolders.h"
@@ -195,6 +196,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 
 		TArray<FTile> PendingSnapshot = MissingTiles;
 		Concurrency::RunOnGameThreadAndWait([WeakPBG, PendingSnapshot, WantedTiles]() {
+			TRACE_CPUPROFILER_EVENT_SCOPE_STR("EvictTiles");
 			if (!WeakPBG.IsValid()) return false;
 			WeakPBG->PendingTiles = TSet<FTile>(PendingSnapshot);
 			DestroyObjects(WeakPBG->EvictTiles(WantedTiles, PendingSnapshot.Num()));
