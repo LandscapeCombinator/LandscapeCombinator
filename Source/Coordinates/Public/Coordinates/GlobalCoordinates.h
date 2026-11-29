@@ -115,6 +115,12 @@ public:
 	FVector Up(const FVector& World) const;
 	FQuat Alignment(const FVector& World) const;
 
+	/* Unit vector from the center of the sphere to the surface point at this longitude and latitude */
+	FVector SurfaceNormal(double Long, double Lat) const;
+
+	/* World directions of east, north and up at this longitude and latitude (sphere model) */
+	void GetLocalFrame(double Long, double Lat, FVector& OutEast, FVector& OutNorth, FVector& OutUp) const;
+
 	void SetSphereMappingParameters(class UMaterialInstanceDynamic* MID, const FVector2D& BoundsMin, const FVector2D& BoundsMax) const;
 
 	static bool IsSphere(const UGlobalCoordinates* G) { return G && G->IsSphere(); }
