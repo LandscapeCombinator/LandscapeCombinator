@@ -45,7 +45,7 @@ bool HMViewfinderDownloader::OnFetch(FString InputCRS, TArray<FString> InputFile
 
 	if (!ValidateTiles()) return false;
 
-	TQueue<FString> OutputFilesQueue; // thread-safe
+	TQueue<FString, EQueueMode::Mpsc> OutputFilesQueue; // thread-safe
 
 	bool bSuccess = Concurrency::RunManyAndWait<FString>(
 		MegaTiles,
