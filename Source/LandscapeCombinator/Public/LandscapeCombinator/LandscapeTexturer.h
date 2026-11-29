@@ -122,7 +122,13 @@ public:
 
 	virtual bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override
 	{
-		return CreateDecals(ALevelCoordinates::GetGlobalCoordinatesFor(this, false), SpawnedActorsPathOverride, bIsUserInitiated);
+		TArray<TSoftObjectPtr<UObject>> NewObjects;
+		return GenerateObjects(SpawnedActorsPathOverride, bIsUserInitiated, NewObjects);
+	}
+
+	virtual bool GenerateObjects(FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects) override
+	{
+		return CreateDecals(ALevelCoordinates::GetGlobalCoordinatesFor(this, false), SpawnedActorsPathOverride, bIsUserInitiated, OutObjects);
 	}
 
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override
@@ -156,7 +162,7 @@ public:
 	)
 	void ClearDecals() { Execute_Cleanup(this, false); }
 	
-	bool CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated);
+	bool CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects);
 
 	/* Click this to force reloading the WMS Provider from the URL */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "LandscapeTexturer",

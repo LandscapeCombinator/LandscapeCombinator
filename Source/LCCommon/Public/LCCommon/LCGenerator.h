@@ -55,6 +55,8 @@ public:
 
 	virtual bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) { return true; }
 
+	virtual bool GenerateObjects(FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects);
+
 	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated);
 
 	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr)
@@ -123,4 +125,6 @@ protected:
 		});
 	}
 
+private:
+	bool GenerateTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated);
 };
