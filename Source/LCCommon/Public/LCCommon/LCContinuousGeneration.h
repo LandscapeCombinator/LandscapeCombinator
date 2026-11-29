@@ -35,6 +35,7 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 	void GenerateAndRearm();
+	void Rearm();
 
 	bool bRunning = false;
 	FTimerHandle ContinuousGenerationTimer;

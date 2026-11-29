@@ -15,79 +15,77 @@
 
 #define LOCTEXT_NAMESPACE "FActorGeneratorModule"
 
-static double DistanceToLonLatRect(double Lon, double Lat, double MinLon, double MaxLon, double MinLat, double MaxLat)
+static bool GetPositions(const ULCPositionBasedGeneration* PBG, TArray<FLCGenerationPosition>& OutPositions, FText& OutError)
 {
-	if (FMath::Fmod(FMath::Fmod(Lon - MinLon, 360.0) + 360.0, 360.0) <= MaxLon - MinLon)
+	UWorld* World = PBG->GetWorld();
+	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(PBG->GetOwner(), false);
+	if (!World || !IsValid(GlobalCoordinates))
 	{
-		return FMath::Max3(0.0, MinLat - Lat, Lat - MaxLat);
+		OutError = LOCTEXT("NoGlobalCoordinates", "You must add a Level Coordinates actor before using Position Based Generation");
+		return false;
 	}
 
-	const double Phi = FMath::DegreesToRadians(Lat);
-	double Best = 180.0;
-	for (double EdgeLon : { MinLon, MaxLon })
+	FVector Location(0, 0, 0);
+	if (PBG->bUsePlayerPosition && (ULCBlueprintLibrary::GetFirstPlayerPosition(World, Location) || ULCBlueprintLibrary::GetEditorViewClientPosition(Location)))
 	{
-		const double DLon = FMath::DegreesToRadians(EdgeLon - Lon);
-		const double Closest = FMath::RadiansToDegrees(FMath::Atan2(FMath::Sin(Phi), FMath::Cos(Phi) * FMath::Cos(DLon)));
-		const double EdgeLats[3] = { MinLat, MaxLat, FMath::Clamp(Closest, MinLat, MaxLat) };
-		for (double EdgeLat : EdgeLats)
-		{
-			const double Psi = FMath::DegreesToRadians(EdgeLat);
-			const double CosDistance = FMath::Sin(Phi) * FMath::Sin(Psi) + FMath::Cos(Phi) * FMath::Cos(Psi) * FMath::Cos(DLon);
-			Best = FMath::Min(Best, FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(CosDistance, -1.0, 1.0))));
-		}
+		FLCGenerationPosition& Position = OutPositions.AddDefaulted_GetRef();
+		if (!GlobalCoordinates->GetLonLatAltFromWorld(Location, Position.Longitude, Position.Latitude, Position.AltitudeCm)) return false;
 	}
-	return Best;
+
+	const ULCGenerationSourceRegistry* Registry = PBG->bUseRegisteredSources ? World->GetSubsystem<ULCGenerationSourceRegistry>() : nullptr;
+	if (Registry) OutPositions.Append(Registry->GetPositions());
+
+	if (OutPositions.IsEmpty() && PBG->bUsePlayerPosition)
+	{
+		OutError = LOCTEXT("NoPosition", "Could not get a generation position (player or registered source)");
+		return false;
+	}
+	return true;
 }
 
-static TArray<FTile> EnumerateTiles(double Longitude, double Latitude, int Zoom, int TileDist, bool bGeodeticTiles, bool bIsSphere)
+static int GetNumRows(int Zoom, bool bGeodeticTiles)
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE_STR("EnumerateTiles");
-	const int NT = 1 << Zoom;
-	const int NY = bGeodeticTiles ? FMath::Max(1, NT / 2) : NT;
-	if (bIsSphere) Longitude = FMath::Fmod(FMath::Fmod(Longitude + 180.0, 360.0) + 360.0, 360.0) - 180.0;
+	return bGeodeticTiles ? FMath::Max(1, (1 << Zoom) / 2) : 1 << Zoom;
+}
 
-	const double LatRad = FMath::DegreesToRadians(Latitude);
-	int CurrentX = (Longitude + 180) / 360 * NT;
-	int CurrentY = bGeodeticTiles ? (90.0 - Latitude) / 360.0 * NT : (1.0 - asinh(FMath::Tan(LatRad)) / UE_PI) / 2.0 * NT;
-	CurrentX = FMath::Clamp(CurrentX, 0, NT - 1);
-	CurrentY = FMath::Clamp(CurrentY, 0, NY - 1);
-	const int MinY = FMath::Clamp(CurrentY - TileDist, 0, NY - 1);
-	const int MaxY = FMath::Clamp(CurrentY + TileDist, 0, NY - 1);
+static FTile GetTileAt(const FLCGenerationPosition& Position, int Zoom, bool bGeodeticTiles)
+{
+	const double FractionX = (Position.Longitude + 180.0) / 360.0;
+	const double FractionY = bGeodeticTiles ? (90.0 - Position.Latitude) / 180.0 : (1.0 - asinh(FMath::Tan(FMath::DegreesToRadians(Position.Latitude))) / UE_PI) / 2.0;
+	const int NumRows = GetNumRows(Zoom, bGeodeticTiles);
+	return FTile(Zoom, FMath::FloorToInt(FractionX * (1 << Zoom)), FMath::Clamp(FMath::FloorToInt(FractionY * NumRows), 0, NumRows - 1));
+}
 
-	UE_LOG(LogLCCommon, Log, TEXT("Zoom = %d, CurrentX = %d, CurrentY = %d, Lon = %.3f, Lat = %.3f"), Zoom, CurrentX, CurrentY, Longitude, Latitude);
+static TArray<FTile> GetTilesAround(const FTile& Center, int Distance, bool bGeodeticTiles)
+{
+	const int NumColumns = 1 << Center.Zoom;
+	const int NumRows = GetNumRows(Center.Zoom, bGeodeticTiles);
 
 	TArray<FTile> Tiles;
-	if (bGeodeticTiles)
-	{
-		const double TileDegrees = 360.0 / NT;
-		const double MaxDistance = TileDist * TileDegrees + 1e-9;
-		for (int Y = MinY; Y <= MaxY; ++Y)
-		{
-			for (int X = 0; X < NT; ++X)
-			{
-				const double TileMinLon = -180.0 + X * TileDegrees;
-				const double TileMaxLat = 90.0 - Y * TileDegrees;
-				if (DistanceToLonLatRect(Longitude, Latitude, TileMinLon, TileMinLon + TileDegrees, TileMaxLat - TileDegrees, TileMaxLat) > MaxDistance) continue;
-				Tiles.Add(FTile(Zoom, X, Y));
-			}
-		}
-	}
-	else
-	{
-		TArray<int> XList;
-		for (int DX = -TileDist; DX <= TileDist; ++DX)
-		{
-			XList.AddUnique(bIsSphere ? ((CurrentX + DX) % NT + NT) % NT : FMath::Clamp(CurrentX + DX, 0, NT - 1));
-		}
-		for (int X : XList)
-		{
-			for (int Y = MinY; Y <= MaxY; ++Y)
-			{
-				Tiles.Add(FTile(Zoom, X, Y));
-			}
-		}
-	}
+	for (int X = Center.X - Distance; X <= Center.X + Distance; X++)
+		for (int Y = FMath::Max(Center.Y - Distance, 0); Y <= FMath::Min(Center.Y + Distance, NumRows - 1); Y++)
+			Tiles.Add(FTile(Center.Zoom, (X % NumColumns + NumColumns) % NumColumns, Y));
 	return Tiles;
+}
+
+static bool GetWantedTiles(const ULCPositionBasedGeneration* PBG, TSet<FTile>& OutTiles, FText& OutError)
+{
+	TArray<FLCGenerationPosition> Positions;
+	if (!GetPositions(PBG, Positions, OutError)) return false;
+
+	for (const FLCGenerationPosition& Position : Positions)
+	{
+		const double AltitudeKm = Position.AltitudeCm / 100000.0;
+		if (PBG->MaxGenerationAltitudeKm > 0 && AltitudeKm > PBG->MaxGenerationAltitudeKm) continue;
+		if (PBG->MinGenerationAltitudeKm > 0 && AltitudeKm < PBG->MinGenerationAltitudeKm) continue;
+		OutTiles.Append(GetTilesAround(GetTileAt(Position, PBG->ZoomLevel, PBG->bGeodeticTiles), PBG->GenerateAllTilesAtDistance, PBG->bGeodeticTiles));
+	}
+	return true;
+}
+
+static TArray<FTile> GetMissingTiles(const ULCPositionBasedGeneration* PBG, const TSet<FTile>& WantedTiles)
+{
+	return WantedTiles.Array().FilterByPredicate([PBG](const FTile& Tile) { return !PBG->GeneratedTiles.Contains(Tile); });
 }
 
 static void GetTileBounds(const TArray<FTile>& Tiles, FIntPoint& OutMin, FIntPoint& OutMax)
@@ -117,7 +115,6 @@ static bool MarkTilesGenerated(TWeakObjectPtr<AActor> WeakSelf, TWeakObjectPtr<U
 		{
 			FTileRecord& Record = WeakPBG->GeneratedTiles.FindOrAdd(Tile);
 			Record.Objects = Objects;
-			Record.LastUsedPass = WeakPBG->CurrentPass;
 			WeakPBG->PendingTiles.Remove(Tile);
 		}
 		if (!Objects.IsEmpty()) WeakPBG->OnTilesGenerated.Broadcast(Objects);
@@ -198,6 +195,21 @@ TFunction<bool()> ILCGenerator::PrepareTiles(TWeakObjectPtr<ULCPositionBasedGene
 	};
 }
 
+ULCPositionBasedGeneration* ILCGenerator::GetPositionBasedGeneration() const
+{
+	const AActor* Actor = Cast<AActor>(this);
+	ULCPositionBasedGeneration* PBG = IsValid(Actor) ? Actor->FindComponentByClass<ULCPositionBasedGeneration>() : nullptr;
+	return IsValid(PBG) && PBG->bEnablePositionBasedGeneration ? PBG : nullptr;
+}
+
+bool ILCGenerator::NeedsGeneration()
+{
+	const ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration();
+	TSet<FTile> WantedTiles;
+	FText Error;
+	return !PBG || !GetWantedTiles(PBG, WantedTiles, Error) || !GetMissingTiles(PBG, WantedTiles).IsEmpty();
+}
+
 bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 {
 	if (IsInGameThread())
@@ -212,82 +224,30 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 	if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
 	CurrentStatus = EGeneratorStatus::Generating;
 
-	// Read everything we need from the component on the game thread, then only use these copies
 	TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG;
+	TSet<FTile> WantedTiles;
+	TArray<FTile> MissingTiles;
+	FText Error;
+	bool bFoundTiles = false;
 	bool bGroupFirstTiles = false;
-	bool bUsePlayerPosition = true;
-	bool bUseRegisteredSources = true;
-	int Zoom = 0, TileDist = 0;
-	double MinAltitudeCm = 0, MaxAltitudeCm = 0;
-	TSet<FTile> AlreadyGenerated;
 
 	if (Concurrency::RunOnGameThreadAndWait([&]() {
-		ULCPositionBasedGeneration* PBG = Self.IsValid() ? Self->FindComponentByClass<ULCPositionBasedGeneration>() : nullptr;
-		if (!IsValid(PBG) || !PBG->bEnablePositionBasedGeneration) return false;
+		ULCPositionBasedGeneration* PBG = Self.IsValid() ? GetPositionBasedGeneration() : nullptr;
+		if (!PBG) return false;
 		WeakPBG = PBG;
 		bGroupFirstTiles = PBG->bGroupFirstTiles;
-		bUsePlayerPosition = PBG->bUsePlayerPosition;
-		bUseRegisteredSources = PBG->bUseRegisteredSources;
-		Zoom = PBG->ZoomLevel;
-		TileDist = PBG->GenerateAllTilesAtDistance;
-		MaxAltitudeCm = PBG->MaxGenerationAltitudeKm * 100000.0;
-		MinAltitudeCm = PBG->MinGenerationAltitudeKm * 100000.0;
 		bGeodeticTiles = PBG->bGeodeticTiles;
-		PBG->GeneratedTiles.GetKeys(AlreadyGenerated);
+		bFoundTiles = GetWantedTiles(PBG, WantedTiles, Error);
+		MissingTiles = GetMissingTiles(PBG, WantedTiles);
+		PBG->PendingTiles = TSet<FTile>(MissingTiles);
 		return true;
 	}))
 	{
-		UGlobalCoordinates *GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(Self.Get(), true);
-		if (!IsValid(GlobalCoordinates))
+		if (!bFoundTiles)
 		{
-			LCReporter::ShowError(LOCTEXT("NoGlobalCoordinates", "You must add a Level Coordinates actor before using Position Based Generation"));
+			if (!Error.IsEmpty()) LCReporter::ShowError(Error);
 			CurrentStatus = FailedStatus();
 			return false;
-		}
-
-		TArray<FLCGenerationPosition> Positions;
-		FVector Position(0, 0, 0);
-		if (bUsePlayerPosition &&
-			(ULCBlueprintLibrary::GetFirstPlayerPosition(Self->GetWorld(), Position) ||
-			ULCBlueprintLibrary::GetEditorViewClientPosition(Position)))
-		{
-			FLCGenerationPosition PlayerPosition;
-			if (!GlobalCoordinates->GetLonLatAltFromWorld(Position, PlayerPosition.Longitude, PlayerPosition.Latitude, PlayerPosition.AltitudeCm))
-			{
-				CurrentStatus = FailedStatus();
-				return false;
-			}
-			Positions.Add(PlayerPosition);
-		}
-
-		Concurrency::RunOnGameThreadAndWait([&]() {
-			UWorld* World = bUseRegisteredSources && Self.IsValid() ? Self->GetWorld() : nullptr;
-			if (const ULCGenerationSourceRegistry* Registry = World ? World->GetSubsystem<ULCGenerationSourceRegistry>() : nullptr)
-			{
-				Positions.Append(Registry->GetPositions());
-			}
-			return true;
-		});
-
-		if (Positions.IsEmpty() && bUsePlayerPosition)
-		{
-			LCReporter::ShowError(LOCTEXT("NoPosition", "Could not get a generation position (player or registered source)"));
-			CurrentStatus = FailedStatus();
-			return false;
-		}
-
-		TSet<FTile> WantedTiles;
-		TArray<FTile> MissingTiles;
-		for (const FLCGenerationPosition& SourcePosition : Positions)
-		{
-			if ((MaxAltitudeCm > 0 && SourcePosition.AltitudeCm > MaxAltitudeCm) || (MinAltitudeCm > 0 && SourcePosition.AltitudeCm < MinAltitudeCm)) continue;
-
-			for (const FTile& Tile : EnumerateTiles(SourcePosition.Longitude, SourcePosition.Latitude, Zoom, TileDist, bGeodeticTiles, GlobalCoordinates->IsSphere()))
-			{
-				bool bAlreadyWanted = false;
-				WantedTiles.Add(Tile, &bAlreadyWanted);
-				if (!bAlreadyWanted && !AlreadyGenerated.Contains(Tile)) MissingTiles.Add(Tile);
-			}
 		}
 
 		if (WantedTiles.IsEmpty())
@@ -296,22 +256,13 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			return true;
 		}
 
-		TArray<FTile> PendingSnapshot = MissingTiles;
-		Concurrency::RunOnGameThreadAndWait([WeakPBG, PendingSnapshot, WantedTiles]() {
-			TRACE_CPUPROFILER_EVENT_SCOPE_STR("EvictTiles");
-			if (!WeakPBG.IsValid()) return false;
-			WeakPBG->PendingTiles = TSet<FTile>(PendingSnapshot);
-			DestroyObjects(WeakPBG->EvictTiles(WantedTiles, PendingSnapshot.Num()));
-			return true;
-		});
-
 		FIntPoint Min, Max;
 		GetTileBounds(MissingTiles.IsEmpty() ? WantedTiles.Array() : MissingTiles, Min, Max);
 
 		TArray<TArray<FTile>> Batches;
 		if (MissingTiles.IsEmpty())
 		{
-			UE_LOG(LogLCCommon, Log, TEXT("%s: already generated"), *DescribeTiles(Zoom, Min, Max));
+			UE_LOG(LogLCCommon, Log, TEXT("%s: already generated"), *DescribeTiles(WantedTiles.Array()[0].Zoom, Min, Max));
 		}
 		else if (bGroupFirstTiles && MissingTiles.Num() == (Max.X - Min.X + 1) * (Max.Y - Min.Y + 1))
 		{
@@ -339,6 +290,12 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			else if (!Run()) bSuccess = false;
 		}
 		if (!Concurrency::RunManyAndWait<TFunction<bool()>>(ConcurrentRuns, [](TFunction<bool()> Run) { return Run(); })) bSuccess = false;
+
+		Concurrency::RunOnGameThreadAndWait([WeakPBG, WantedTiles]() {
+			if (!WeakPBG.IsValid()) return false;
+			DestroyObjects(WeakPBG->EvictTiles(WantedTiles));
+			return true;
+		});
 
 		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
 		GenerationFinished(bSuccess);

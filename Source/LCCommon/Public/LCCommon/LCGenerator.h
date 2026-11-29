@@ -64,6 +64,8 @@ public:
 
 	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated);
 
+	bool NeedsGeneration();
+
 	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("StartGenerationThread");
@@ -132,5 +134,6 @@ protected:
 	}
 
 private:
+	ULCPositionBasedGeneration* GetPositionBasedGeneration() const;
 	TFunction<bool()> PrepareTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated);
 };
