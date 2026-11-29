@@ -122,13 +122,17 @@ public:
 
 	virtual bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override
 	{
+		const FLCGenerationJob Job = PrepareGeneration(SpawnedActorsPathOverride, bIsUserInitiated);
 		TArray<TSoftObjectPtr<UObject>> NewObjects;
-		return GenerateObjects(SpawnedActorsPathOverride, bIsUserInitiated, NewObjects);
+		return Job && Job(NewObjects);
 	}
 
-	virtual bool GenerateObjects(FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects) override
+	virtual FLCGenerationJob PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
+
+	virtual bool SupportsConcurrentGeneration() override
 	{
-		return CreateDecals(ALevelCoordinates::GetGlobalCoordinatesFor(this, false), SpawnedActorsPathOverride, bIsUserInitiated, OutObjects);
+		return IsValid(ImageDownloader) && ImageDownloader->IsParallelDownloadEnabled() &&
+			Output == ETexturerOutput::Decal && !bApplyToBodySphere && !bDeleteOldDecalsWhenCreatingDecals;
 	}
 
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override
@@ -162,7 +166,7 @@ public:
 	)
 	void ClearDecals() { Execute_Cleanup(this, false); }
 	
-	bool CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects);
+	bool CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, HMFetcher& ImagesFetcher, FName SpawnedActorsPathOverride, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects);
 
 	/* Click this to force reloading the WMS Provider from the URL */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "LandscapeTexturer",
@@ -208,8 +212,6 @@ public:
 	TObjectPtr<ULCPositionBasedGeneration> PositionBasedGeneration = nullptr;
 
 protected:
-
-	HMFetcher* Fetcher = nullptr;
 
 	bool ApplyToBodySphere(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, const TArray<FString>& DownloadedImages, bool bIsUserInitiated);
 
