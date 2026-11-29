@@ -41,6 +41,7 @@ static double DistanceToLonLatRect(double Lon, double Lat, double MinLon, double
 
 static TArray<FTile> EnumerateTiles(double Longitude, double Latitude, int Zoom, int TileDist, bool bGeodeticTiles, bool bIsSphere)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("EnumerateTiles");
 	const int NT = 1 << Zoom;
 	const int NY = bGeodeticTiles ? FMath::Max(1, NT / 2) : NT;
 	if (bIsSphere) Longitude = FMath::Fmod(FMath::Fmod(Longitude + 180.0, 360.0) + 360.0, 360.0) - 180.0;

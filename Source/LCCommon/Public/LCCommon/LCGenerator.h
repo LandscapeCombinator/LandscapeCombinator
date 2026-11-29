@@ -9,6 +9,7 @@
 #include "Kismet/BlueprintAsyncActionBase.h"
 #include "Async/Async.h"
 #include "ConcurrencyHelpers/Concurrency.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if WITH_EDITOR
 #include "Subsystems/EditorActorSubsystem.h"
@@ -65,6 +66,7 @@ public:
 
 	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("StartGenerationThread");
 		TWeakObjectPtr<AActor> WeakThis(Cast<AActor>(this));
 		Async(EAsyncExecution::Thread, [WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete]() {
 			ILCGenerator* Generator = Cast<ILCGenerator>(WeakThis.Get());
