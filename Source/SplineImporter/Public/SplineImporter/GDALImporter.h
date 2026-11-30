@@ -163,7 +163,7 @@ public:
 	bool IsOverpass(); 
 	
 	UFUNCTION()
-	bool NeedsBoundingMethod() { return Source == EVectorSource::OverpassShortQuery || IsOverpassPreset(); }
+	virtual bool NeedsBoundingMethod() { return Source == EVectorSource::OverpassShortQuery || IsOverpassPreset() || Source == EVectorSource::LocalFile; }
 
 #if WITH_EDITOR
 	virtual AActor* Duplicate(FName FromName, FName ToName) { return nullptr; };
@@ -179,6 +179,9 @@ protected:
 
 	GDALDataset* LoadGDALDataset(bool bIsUserInitiated);
 	GDALDataset* LoadGDALDatasetFromShortQuery(FString ShortQuery, bool bIsUserInitiated);
+	bool GetBounds4326(double& South, double& West, double& North, double& East);
+	/* Local files only: gets the WGS84 crop bounds {South, West, North, East}. Returns false (with a warning if the bounds are unavailable) when the file must be imported without cropping. */
+	bool GetLocalFileCropBounds(double (&Bounds)[4]);
 
 	virtual void SetOverpassShortQuery();
 

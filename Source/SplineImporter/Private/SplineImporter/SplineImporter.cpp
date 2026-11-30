@@ -196,7 +196,10 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 	if (!Dataset) return false;
 
 	const bool bHadHandledFeatures = !AlreadyHandledFeatures.IsEmpty();
-	TArray<FPointList> PointLists = GDALInterface::GetPointLists(Dataset, AlreadyHandledFeatures, bAddSinglePoints);
+	const bool bLocalFileToWGS84 = Source == EVectorSource::LocalFile && !bSkipCoordinateConversion;
+	double CropBounds[4] = { 0, 0, 0, 0 };
+	const bool bCrop = bLocalFileToWGS84 && GetLocalFileCropBounds(CropBounds);
+	TArray<FPointList> PointLists = GDALInterface::GetPointLists(Dataset, AlreadyHandledFeatures, bAddSinglePoints, bLocalFileToWGS84, bCrop ? CropBounds : nullptr);
 	GDALClose(Dataset);
 
 	if (bIsUserInitiated && PointLists.IsEmpty())

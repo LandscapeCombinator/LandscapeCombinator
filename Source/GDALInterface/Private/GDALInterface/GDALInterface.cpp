@@ -1132,9 +1132,28 @@ void GDALInterface::AddPointLists(OGRMultiLineString* MultiLineString, TArray<FP
 	}
 }
 
-TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints)
+TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326)
 {
 	TArray<FPointList> PointLists;
+	TMap<OGRLayer*, OGRCoordinateTransformation*> LayerTransforms;
+	TSet<OGRLayer*> FailedLayers;
+	if (bToWGS84)
+	{
+		for (int i = 0, n = Dataset->GetLayerCount(); i < n; i++)
+		{
+			OGRLayer* L = Dataset->GetLayer(i);
+			if (!L) continue;
+			OGRCoordinateTransformation* CT = nullptr;
+			if (!PrepareLayerForWGS84(L, Bounds4326, CT))
+			{
+				LCReporter::ShowError(FText::Format(LOCTEXT("GetPointListsNoCT", "Could not create a coordinate transformation from layer {0} to WGS84: {1}"), FText::AsNumber(i), FText::FromString(FString(CPLGetLastErrorMsg()))));
+				FailedLayers.Add(L);
+				continue;
+			}
+			if (CT) LayerTransforms.Add(L, CT);
+		}
+		Dataset->ResetReading();
+	}
 
 	OGRFeature *Feature;
 	OGRLayer *Layer;
@@ -1142,14 +1161,15 @@ TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FStri
 	int NumFeatures = 0;
 	while (Feature)
 	{
-		if (AddFeature(AlreadyHandledFeatures, Feature))
+		if (!FailedLayers.Contains(Layer) && AddFeature(AlreadyHandledFeatures, Feature))
 		{
 			NumFeatures += 1;
 
 			TMap<FString, FString> Fields = FieldsFromFeature(Feature);
 
 			OGRGeometry* Geometry = Feature->GetGeometryRef();
-			if (!Geometry) {
+			OGRCoordinateTransformation** LayerCT = LayerTransforms.Find(Layer);
+			if (!Geometry || (LayerCT && Geometry->transform(*LayerCT) != OGRERR_NONE)) {
 				OGRFeature::DestroyFeature(Feature);
 				Feature = Dataset->GetNextFeature(&Layer, nullptr, nullptr, nullptr);
 				continue;
@@ -1191,6 +1211,7 @@ TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FStri
 
 	UE_LOG(LogGDALInterface, Log, TEXT("Explored %d features"), NumFeatures);
 	UE_LOG(LogGDALInterface, Log, TEXT("Found %d lists of points"), PointLists.Num());
+	for (auto& Pair : LayerTransforms) OGRCoordinateTransformation::DestroyCT(Pair.Value);
 
 	return PointLists;
 }
@@ -1441,6 +1462,48 @@ bool GDALInterface::WriteHeightmapDataToTIF(const FString& File, int32 SizeX, in
 	}
 	
 	GDALClose(TIFDataset);
+	return true;
+}
+
+bool GDALInterface::PrepareLayerForWGS84(OGRLayer* Layer, const double* Bounds4326, OGRCoordinateTransformation*& OutToWGS84)
+{
+	OutToWGS84 = nullptr;
+	if (!Layer) return true;
+
+	OGRSpatialReference WGS84;
+	WGS84.importFromEPSG(4326);
+	WGS84.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+	const OGRSpatialReference* LayerSRS = Layer->GetSpatialRef();
+	if (LayerSRS)
+	{
+		OutToWGS84 = OGRCreateCoordinateTransformation(LayerSRS, &WGS84);
+		if (!OutToWGS84) return false;
+	}
+
+	if (!Bounds4326) return true;
+
+	const double South = Bounds4326[0], West = Bounds4326[1], North = Bounds4326[2], East = Bounds4326[3];
+	OGRLinearRing Ring;
+	Ring.addPoint(West, South);
+	Ring.addPoint(East, South);
+	Ring.addPoint(East, North);
+	Ring.addPoint(West, North);
+	Ring.closeRings();
+	OGRPolygon Box;
+	Box.addRing(&Ring);
+	OGRCoordinateTransformation* FromWGS84 = LayerSRS ? OGRCreateCoordinateTransformation(&WGS84, LayerSRS) : nullptr;
+	const bool bBoxOk = !LayerSRS || (FromWGS84 && Box.transform(FromWGS84) == OGRERR_NONE);
+	OGRCoordinateTransformation::DestroyCT(FromWGS84);
+	if (!bBoxOk)
+	{
+		UE_LOG(LogGDALInterface, Warning, TEXT("Could not transform the crop box to the CRS of layer %s, importing the layer without cropping"), UTF8_TO_TCHAR(Layer->GetName()));
+		return true;
+	}
+
+	OGREnvelope Envelope;
+	Box.getEnvelope(&Envelope);
+	Layer->SetSpatialFilterRect(Envelope.MinX, Envelope.MinY, Envelope.MaxX, Envelope.MaxY);
+	UE_LOG(LogGDALInterface, Log, TEXT("Cropping layer %s to [%f, %f] x [%f, %f]"), UTF8_TO_TCHAR(Layer->GetName()), Envelope.MinX, Envelope.MaxX, Envelope.MinY, Envelope.MaxY);
 	return true;
 }
 

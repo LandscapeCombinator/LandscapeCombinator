@@ -69,21 +69,18 @@ bool AGDALImporter::IsOverpass()
 		Source == EVectorSource::OverpassShortQuery;
 }
 
-GDALDataset* AGDALImporter::LoadGDALDatasetFromShortQuery(FString ShortQuery, bool bIsUserInitiated)
+bool AGDALImporter::GetBounds4326(double& South, double& West, double& North, double& East)
 {
-	UE_LOG(LogSplineImporter, Log, TEXT("Loading Dataset with Short Overpass Query: '%s'"), *ShortQuery);
-
-	FVector4d Coordinates;
-
 	if (BoundingMethod == EBoundingMethod::BoundingActor)
 	{
+		FVector4d Coordinates;
 		AActor *BoundingActor = nullptr;
-		Concurrency::RunOnGameThreadAndWait([&BoundingActor, this]() { 
+		Concurrency::RunOnGameThreadAndWait([&BoundingActor, this]() {
 			BoundingActor = BoundingActorSelection.GetActor(this->GetWorld());
 			return true;
 		});
 
-		if (!IsValid(BoundingActor)) return nullptr;
+		if (!IsValid(BoundingActor)) return false;
 
 		if (!BoundingActor->IsA<ALandscape>())
 		{
@@ -94,7 +91,7 @@ GDALDataset* AGDALImporter::LoadGDALDatasetFromShortQuery(FString ShortQuery, bo
 				LCReporter::ShowError(
 					LOCTEXT("LoadGDALDatasetFromShortQuery2", "Internal error while reading coordinates. Make sure that your level coordinates are valid.")
 				);
-				return nullptr;
+				return false;
 			}
 		}
 		else
@@ -105,32 +102,49 @@ GDALDataset* AGDALImporter::LoadGDALDatasetFromShortQuery(FString ShortQuery, bo
 				return LandscapeUtils::GetLandscapeCRSBounds(Landscape, "EPSG:4326", Coordinates);
 			}))
 			{
-				return nullptr;
+				return false;
 			}
 		}
 
 		// EPSG 4326
-		const double South = Coordinates[2];
-		const double West = Coordinates[0];
-		const double North = Coordinates[3];
-		const double East = Coordinates[1];
-		return GDALInterface::LoadGDALVectorDatasetFromQuery(Overpass::QueryFromShortQuery(OverpassServer, South, West, North, East, ShortQuery), bIsUserInitiated);
+		South = Coordinates[2];
+		West = Coordinates[0];
+		North = Coordinates[3];
+		East = Coordinates[1];
+		return true;
 	}
 	else if (BoundingMethod == EBoundingMethod::TileNumbers)
 	{
 		const double n = 1 << BoundingZoneZoom;
-		const double West = BoundingZoneMinX / n * 360.0 - 180;
-		const double East = (BoundingZoneMaxX + 1) / n * 360.0 - 180;
-		const double North = bBoundingZoneGeodetic ? 90.0 - BoundingZoneMinY / n * 360.0 : FMath::RadiansToDegrees(FMath::Atan(FMath::Sinh(UE_PI * (1 - 2 * BoundingZoneMinY / n))));
-		const double South = bBoundingZoneGeodetic ? 90.0 - (BoundingZoneMaxY + 1) / n * 360.0 : FMath::RadiansToDegrees(FMath::Atan(FMath::Sinh(UE_PI * (1 - 2 * (BoundingZoneMaxY + 1) / n))));
-
-		return GDALInterface::LoadGDALVectorDatasetFromQuery(Overpass::QueryFromShortQuery(OverpassServer, South, West, North, East, ShortQuery), bIsUserInitiated);
+		West = BoundingZoneMinX / n * 360.0 - 180;
+		East = (BoundingZoneMaxX + 1) / n * 360.0 - 180;
+		North = bBoundingZoneGeodetic ? 90.0 - BoundingZoneMinY / n * 360.0 : FMath::RadiansToDegrees(FMath::Atan(FMath::Sinh(UE_PI * (1 - 2 * BoundingZoneMinY / n))));
+		South = bBoundingZoneGeodetic ? 90.0 - (BoundingZoneMaxY + 1) / n * 360.0 : FMath::RadiansToDegrees(FMath::Atan(FMath::Sinh(UE_PI * (1 - 2 * (BoundingZoneMaxY + 1) / n))));
+		return true;
 	}
 	else
 	{
 		check(false);
-		return nullptr;
+		return false;
 	}
+}
+
+bool AGDALImporter::GetLocalFileCropBounds(double (&Bounds)[4])
+{
+	if (Source != EVectorSource::LocalFile) return false;
+	if (GetBounds4326(Bounds[0], Bounds[1], Bounds[2], Bounds[3])) return true;
+	UE_LOG(LogSplineImporter, Warning, TEXT("Could not get the bounds of the Bounding Actor, importing the whole local file without cropping"));
+	return false;
+}
+
+GDALDataset* AGDALImporter::LoadGDALDatasetFromShortQuery(FString ShortQuery, bool bIsUserInitiated)
+{
+	UE_LOG(LogSplineImporter, Log, TEXT("Loading Dataset with Short Overpass Query: '%s'"), *ShortQuery);
+
+	double South, West, North, East;
+	if (!GetBounds4326(South, West, North, East)) return nullptr;
+
+	return GDALInterface::LoadGDALVectorDatasetFromQuery(Overpass::QueryFromShortQuery(OverpassServer, South, West, North, East, ShortQuery), bIsUserInitiated);
 }
 
 GDALDataset* AGDALImporter::LoadGDALDataset(bool bIsUserInitiated)
