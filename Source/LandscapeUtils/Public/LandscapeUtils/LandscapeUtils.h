@@ -46,7 +46,7 @@ public:
 
 	static bool SpawnLandscape(
 		bool bIgnoreHeightmapData,
-		TArray<FString> Heightmaps, FString LandscapeLabel, bool bCreateLandscapeStreamingProxies,
+		TArray<FString> Heightmaps, FString LandscapeLabel, bool bCreateLandscapeStreamingProxies, int WorldPartitionGridSize,
 		bool bAutoComponents, bool bDropData,
 		int QuadsPerSubsection, int SectionsPerComponent, FIntPoint ComponentCount,
 		TObjectPtr<ALandscape> &OutSpawnedLandscape, TArray<TSoftObjectPtr<ALandscapeStreamingProxy>> &OutSpawnedLandscapeStreamingProxies

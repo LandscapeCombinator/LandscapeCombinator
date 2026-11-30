@@ -374,7 +374,7 @@ bool ALandscapeSpawner::SpawnLandscape(FName SpawnedActorsPathOverride, bool bIs
 
 			bool bSpawnLandscapeSuccess = LandscapeUtils::SpawnLandscape(
 				SpawnMethod == ESpawnMethod::CreateFreshLandscapeIncrementally,
-				Files2, LandscapeLabel, bCreateLandscapeStreamingProxies,
+				Files2, LandscapeLabel, bCreateLandscapeStreamingProxies, WorldPartitionGridSize,
 				ComponentsMethod == EComponentsMethod::Auto || ComponentsMethod == EComponentsMethod::AutoWithoutBorder,
 				ComponentsMethod == EComponentsMethod::AutoWithoutBorder && SpawnMethod == ESpawnMethod::CreateFreshLandscape,
 				QuadsPerSubsection, SectionsPerComponent, ComponentCount,

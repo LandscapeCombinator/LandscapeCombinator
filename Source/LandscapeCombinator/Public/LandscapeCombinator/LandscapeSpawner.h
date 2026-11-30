@@ -290,6 +290,15 @@ public:
 	)
 	FIntPoint ComponentCount;
 	
+	UPROPERTY(AdvancedDisplay,
+		EditAnywhere, BlueprintReadWrite, Category = "LandscapeSpawner|Components",
+		meta = (
+			EditCondition = "SpawnMethod != ESpawnMethod::ExtendExistingLandscape && bCreateLandscapeStreamingProxies",
+			EditConditionHides, DisplayPriority = "7", ClampMin = "1"
+		)
+	)
+	int WorldPartitionGridSize = 4;
+	
 	UPROPERTY(
 		DuplicateTransient, VisibleAnywhere, BlueprintReadWrite, Category = "LandscapeSpawner",
 		meta = (DisplayPriority = "10", ShowOnlyInnerProperties)
