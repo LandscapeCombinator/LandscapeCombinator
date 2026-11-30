@@ -19,12 +19,29 @@
 #include "InputMappingContext.h"
 #include "InputModifiers.h"
 
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsHWrapper.h"
+#endif
+
+namespace
+{
+	bool IsAzertyLayout()
+	{
+#if PLATFORM_WINDOWS
+		constexpr UINT QwertyQScanCode = 0x10;
+		return MapVirtualKeyExW(QwertyQScanCode, MAPVK_VSC_TO_VK, GetKeyboardLayout(0)) == 'A';
+#else
+		const FString Locale = FPlatformMisc::GetDefaultLocale().Replace(TEXT("_"), TEXT("-"));
+		return Locale.StartsWith(TEXT("fr-FR")) || Locale.StartsWith(TEXT("fr-BE")) || Locale.StartsWith(TEXT("nl-BE"));
+#endif
+	}
+}
+
 ALCPawn::ALCPawn(const FObjectInitializer& ObjectInitializer) : Super(ObjectInitializer)
 {
 	bAddDefaultMovementBindings = false;
 
-	const FString Locale = FPlatformMisc::GetDefaultLocale().Replace(TEXT("_"), TEXT("-"));
-	bAzerty = Locale.StartsWith(TEXT("fr-FR")) || Locale.StartsWith(TEXT("fr-BE")) || Locale.StartsWith(TEXT("nl-BE"));
+	bAzerty = IsAzertyLayout();
 
 	if (UFloatingPawnMovement* Movement = Cast<UFloatingPawnMovement>(GetMovementComponent()))
 	{
