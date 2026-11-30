@@ -43,6 +43,8 @@ class SPLINEIMPORTER_API ASplineImporter : public AGDALImporter
 public:
 	ASplineImporter() : AGDALImporter() {};
 
+	virtual bool NeedsBoundingMethod() override { return Super::NeedsBoundingMethod() && !(Source == EVectorSource::LocalFile && bSkipCoordinateConversion); }
+
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (DisplayPriority = "-100")

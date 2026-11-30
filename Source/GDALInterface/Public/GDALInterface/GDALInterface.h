@@ -62,7 +62,8 @@ public:
 	static bool ReadHeightmapFromFile(FString File, int& OutWidth, int& OutHeight, TArray<float>& OutHeightmap);
 
 	static TMap<FString, FString> FieldsFromFeature(OGRFeature* Feature);
-	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false);
+	/* bToWGS84: transforms the geometries from the CRS of their layer to WGS84. Bounds4326 (South, West, North, East), if not null, crops the layers to this WGS84 box. */
+	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr);
 	static void AddPointList(OGRLineString* LineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointList(OGRPoint* Point, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointLists(OGRMultiLineString* MultiLineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
@@ -81,6 +82,9 @@ public:
 
 	// returns false if feature was already there, and true otherwise
 	static bool AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature *Feature);
+
+	/* Sets a WGS84 spatial filter on Layer if Bounds4326 (South, West, North, East) is not null. OutToWGS84 receives a transformation from the layer CRS to WGS84 (free it with OGRCoordinateTransformation::DestroyCT), or nullptr if the layer has no CRS. Returns false if the transformation could not be created. */
+	static bool PrepareLayerForWGS84(OGRLayer* Layer, const double* Bounds4326, OGRCoordinateTransformation*& OutToWGS84);
 
 	static bool RasterizeGeometry(OGRGeometry* Geometry, int Resolution, TArray<FColor>& OutColors, int& OutWidth, int& OutHeight, FColor BurnColor);
 	static bool RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched);

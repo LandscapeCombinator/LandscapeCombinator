@@ -1,6 +1,7 @@
 // Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
 
 #include "SplineImporter/OGRGeometry.h"
+#include <memory>
 #include "Materials/MaterialInstanceDynamic.h"
 #include "LCCommon/LCBlueprintLibrary.h"
 #include "ConcurrencyHelpers/LCReporter.h"
@@ -129,6 +130,7 @@ bool AOGRGeometry::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIniti
 		return false;
 	}
 
+	ON_SCOPE_EXIT { GDALClose(Dataset); };
 	UE_LOG(LogSplineImporter, Log, TEXT("Got a valid dataset to extract geometries, continuing..."));
 
 	if (!Concurrency::RunOnGameThreadAndWait([WeakThis]() {
@@ -168,6 +170,8 @@ ArealIndexCache.Reset();
 ArealIndexSource = nullptr;
 }
 }
+	double CropBounds[4] = { 0, 0, 0, 0 };
+	const bool bCrop = GetLocalFileCropBounds(CropBounds);
 	int n = Dataset->GetLayerCount();
 	int NumGeometries = 0;
 
@@ -177,6 +181,18 @@ ArealIndexSource = nullptr;
 
 		if (!Layer) continue;
 
+		std::unique_ptr<OGRCoordinateTransformation, void(*)(OGRCoordinateTransformation*)> ToWGS84(nullptr, OGRCoordinateTransformation::DestroyCT);
+		if (Source == EVectorSource::LocalFile)
+		{
+			OGRCoordinateTransformation* CT = nullptr;
+			if (!GDALInterface::PrepareLayerForWGS84(Layer, bCrop ? CropBounds : nullptr, CT))
+			{
+				LCReporter::ShowError(FText::Format(LOCTEXT("AOGRGeometry::OnGenerate::NoCT", "Could not create a coordinate transformation from layer {0} to WGS84: {1}"), FText::AsNumber(i), FText::FromString(FString(CPLGetLastErrorMsg()))));
+				continue;
+			}
+			ToWGS84.reset(CT);
+		}
+
 		for (auto& Feature : Layer)
 		{
 			if (!Feature) continue;
@@ -185,6 +201,7 @@ ArealIndexSource = nullptr;
 
 			OGRGeometry* NewGeometry = Feature->GetGeometryRef();
 			if (!NewGeometry) continue;
+			if (ToWGS84 && NewGeometry->transform(ToWGS84.get()) != OGRERR_NONE) continue;
 
 int Added = 0;
 {
@@ -196,6 +213,7 @@ if (Added > 0) NumGeometries++;
 	}
 
 	UE_LOG(LogSplineImporter, Log, TEXT("Found %d geometries"), NumGeometries);
+	if (bCrop && NumGeometries == 0) UE_LOG(LogSplineImporter, Warning, TEXT("No geometry found inside the extent of the Bounding Actor"));
 	Tags.AddUnique(AreaTag);
 	SetGeometry(Geometry);
 	if (!MaskAssetPath.IsEmpty()) ExportMask(bIsUserInitiated);
