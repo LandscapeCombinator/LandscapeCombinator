@@ -102,6 +102,8 @@ public:
 	/* Simple cache, the serialized data is saved in a UPROPERTY */
 	OGRGeometry *Geometry = nullptr;
 
+	FSimpleMulticastDelegate OnGeometriesAdded;
+
 	bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
 
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "GDALImporter")

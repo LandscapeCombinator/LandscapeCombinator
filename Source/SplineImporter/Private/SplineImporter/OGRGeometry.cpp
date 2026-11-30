@@ -138,6 +138,7 @@ bool AOGRGeometry::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIniti
 		{
 			if (WeakThis->Geometry) OGRGeometryFactory::destroyGeometry(WeakThis->Geometry);
 			WeakThis->Geometry = OGRGeometryFactory::createGeometry(OGRwkbGeometryType::wkbMultiPolygon);
+			WeakThis->AlreadyHandledFeatures.Empty();
 			WeakThis->ArealIndexCache.Reset();
 			WeakThis->ArealIndexSource = nullptr;
 		}
@@ -198,6 +199,13 @@ if (Added > 0) NumGeometries++;
 	Tags.AddUnique(AreaTag);
 	SetGeometry(Geometry);
 	if (!MaskAssetPath.IsEmpty()) ExportMask(bIsUserInitiated);
+
+	if (NumGeometries > 0)
+	{
+		Concurrency::RunOnGameThread([WeakThis]() {
+			if (WeakThis.IsValid()) WeakThis->OnGeometriesAdded.Broadcast();
+		});
+	}
 
 	return true;
 }
