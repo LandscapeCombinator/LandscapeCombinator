@@ -1299,6 +1299,7 @@ void UImageDownloader::ResetOGCProvider()
 	if (!bLoadingOGC)
 	{
 		ResetOGCLayer();
+		OnSourceLoaded.Broadcast(true);
 		return;
 	}
 
@@ -1329,6 +1330,7 @@ void UImageDownloader::SetOGCProvider(const FOGCProvider& Provider, bool bLoaded
 		}
 		OGC_Help = FString::Format(TEXT("There was an error while loading the provider from URL: {0}"), { CapabilitiesURL });
 		PreferredLayerTitle = "";
+		OnSourceLoaded.Broadcast(false);
 		return;
 	}
 
@@ -1344,6 +1346,7 @@ void UImageDownloader::SetOGCProvider(const FOGCProvider& Provider, bool bLoaded
 		OnLayerChanged();
 	}
 	PreferredLayerTitle = "";
+	OnSourceLoaded.Broadcast(true);
 }
 
 bool UImageDownloader::DownloadImages(bool bIsUserInitiated, bool bEnsureOneBand, TObjectPtr<UGlobalCoordinates> GlobalCoordinates, TArray<FString> &OutDownloadedImages, FString &OutImagesCRS)

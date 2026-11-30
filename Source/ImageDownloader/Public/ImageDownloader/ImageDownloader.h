@@ -79,6 +79,8 @@ enum class EImageSourceKind : uint8
 	Moon_Imagery UMETA(DisplayName = "Moon Imagery (USGS)"),
 };
 
+DECLARE_MULTICAST_DELEGATE_OneParam(FLCOnSourceLoaded, bool);
+
 UCLASS()
 class IMAGEDOWNLOADER_API UImageDownloader : public UActorComponent
 {
@@ -910,6 +912,8 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "ImageDownloader")
 	bool IsLoadingOGC() const { return bLoadingOGC; }
+
+	FLCOnSourceLoaded OnSourceLoaded;
 
 	UFUNCTION()
 	static bool HasMapboxToken();
