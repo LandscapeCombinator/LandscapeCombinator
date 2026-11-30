@@ -597,12 +597,14 @@ HMFetcher* UImageDownloader::CreateFetcher(
 
 #endif
 
+	const bool bCropFollowing = AllowsParametersSelection() && (bCropFollowingParametersSelection || bCropToGeodeticTile) && !((ImageSourceKind == EImageSourceKind::LocalFolder || ImageSourceKind == EImageSourceKind::LocalFile) && ManualParametersSelection());
+
 	if (bCropCoordinates || bCropToGeodeticTile)
 	{
 		if (!IsValid(GlobalCoordinates))
 		{
-			if ((AllowsParametersSelection() && bCropFollowingParametersSelection && ParametersSelection.ParametersSelectionMethod == EParametersSelectionMethod::FromBoundingActor) ||
-				!AllowsParametersSelection() || !(bCropFollowingParametersSelection || bCropToGeodeticTile))
+			if ((bCropFollowing && ParametersSelection.ParametersSelectionMethod == EParametersSelectionMethod::FromBoundingActor) ||
+				!bCropFollowing)
 			{
 				LCReporter::ShowError(
 					LOCTEXT("UImageDownloader::CreateFetcher::CropActor", "Bounding actor cannot be used to crop coordinates if there is no Level Coordinates.")
@@ -611,7 +613,7 @@ HMFetcher* UImageDownloader::CreateFetcher(
 			}
 		}
 
-		Result = Result->AndThen(new HMDebugFetcher("Crop", new HMCrop(Name, AllowsParametersSelection() && (bCropFollowingParametersSelection || bCropToGeodeticTile), ParametersSelection, CroppingActor, UGlobalCoordinates::GetSphereRadiusCm(GlobalCoordinates))));
+		Result = Result->AndThen(new HMDebugFetcher("Crop", new HMCrop(Name, bCropFollowing, ParametersSelection, CroppingActor, UGlobalCoordinates::GetSphereRadiusCm(GlobalCoordinates))));
 	}
 
 	if (RunBeforePNG)
@@ -790,7 +792,7 @@ void UImageDownloader::SetSourceParameters()
 
 bool UImageDownloader::AllowsParametersSelection()
 {
-	return IsOGC() || (IsXYZ() && bGeoreferenceSlippyTiles) || ImageSourceKind == EImageSourceKind::Napoli;
+	return IsOGC() || (IsXYZ() && bGeoreferenceSlippyTiles) || ImageSourceKind == EImageSourceKind::Napoli || ImageSourceKind == EImageSourceKind::LocalFolder || ImageSourceKind == EImageSourceKind::LocalFile;
 }
 
 bool UImageDownloader::CanAutoSetResolution()
@@ -818,6 +820,7 @@ void UImageDownloader::AutoSetResolution()
 bool UImageDownloader::SetSourceParametersBool(bool bDialog)
 {
 	if (ParametersSelection.ParametersSelectionMethod == EParametersSelectionMethod::Manual) return true;
+	if (ImageSourceKind == EImageSourceKind::LocalFolder || ImageSourceKind == EImageSourceKind::LocalFile) return true;
 
 	if (!AllowsParametersSelection())
 	{
