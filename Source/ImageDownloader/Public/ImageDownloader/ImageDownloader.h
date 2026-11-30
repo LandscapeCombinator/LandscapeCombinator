@@ -872,7 +872,7 @@ public:
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "ImageDownloader",
 		meta = (EditCondition = "IsOGC()", EditConditionHides, DisplayPriority = "3")
 	)
-	void ForceReloadOGC() { OnImageSourceChanged(nullptr); }
+	void ForceReloadOGC() { OnImageSourceChanged(); }
 
 	/* Click this to set the coordinates to the largest possible bounds */
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "ImageDownloader",
@@ -907,6 +907,9 @@ public:
 		bool bConvertToPNG, bool bConvertFirstOnly, bool bAddMissingTiles,
 		TFunction<bool(HMFetcher*)> RunBeforePNG, TObjectPtr<UGlobalCoordinates> GlobalCoordinates
 	);
+
+	UFUNCTION(BlueprintPure, Category = "ImageDownloader")
+	bool IsLoadingOGC() const { return bLoadingOGC; }
 
 	UFUNCTION()
 	static bool HasMapboxToken();
@@ -963,9 +966,14 @@ public:
 
 protected:
 	void OnLayerChanged();
-	void OnImageSourceChanged(TFunction<void(bool)> OnComplete);
-	void ResetOGCProvider(TArray<FString> ExcludeCRS, TFunction<bool(FString)> LayerFilter, TFunction<void(bool)> OnComplete);
-	
+	void OnImageSourceChanged();
+	void ResetOGCProvider();
+	void ResetOGCLayer();
+	void SetOGCProvider(const FOGCProvider& Provider, bool bLoaded);
+	bool CheckOGCLayer() const;
+	int32 OGCProviderRequest = 0;
+	bool bLoadingOGC = false;
+
 	HMFetcher* CreateInitialFetcher(bool bIsUserInitiated, FString Name);
 
 	UFUNCTION()

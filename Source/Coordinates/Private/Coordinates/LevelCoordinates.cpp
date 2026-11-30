@@ -37,6 +37,7 @@
 #include "Engine/World.h"
 #include "Kismet/GameplayStatics.h" 
 #include "Stats/Stats.h"
+#include "Internationalization/TextLocalizationResource.h"
 #include "Misc/Paths.h"
 #include "Misc/MessageDialog.h"
 #include "Materials/Material.h"
@@ -595,6 +596,48 @@ bool ALevelCoordinates::TickViewport(float DeltaTime)
 	return true;
 }
 
+static FString DownloadWorldMap(bool bSphere, int Width, int Height)
+{
+	const double MinLong = bSphere ? -180 : -179.999989;
+	const double MaxLong = bSphere ? 180 : 179.999988;
+	const double MinLat = bSphere ? -90 : -89;
+	const double MaxLat = bSphere ? 90 : 89;
+
+	const FString Layer = bSphere ?
+		TEXT("https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?LAYERS=BlueMarble_ShadedRelief_Bathymetry") :
+		TEXT("https://basemap.nationalmap.gov:443/arcgis/services/USGSImageryOnly/MapServer/WmsServer?LAYERS=0");
+
+	const FString URL = Layer + FString::Format(
+		TEXT("&FORMAT=image/tiff&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&CRS=CRS:84&STYLES=&BBOX={0},{1},{2},{3}&WIDTH={4}&HEIGHT={5}"),
+		{
+			MinLong, MinLat, MaxLong, MaxLat,
+			Width, Height
+		}
+	);
+
+	const FString CoordinatesDir = FPaths::Combine(FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir()), "Coordinates");
+	const FString DownloadedWorldMapPath = FPaths::Combine(CoordinatesDir, FString::Format(TEXT("DownloadedWorldMap_{0}.tif"), { FTextLocalizationResource::HashString(URL) }));
+	const FString WorldMapPath = FPaths::Combine(CoordinatesDir, "WorldMap.tif");
+
+	if (!Download::SynchronousFromURL(URL, DownloadedWorldMapPath, true))
+	{
+		LCReporter::ShowError(
+			LOCTEXT("ALevelCoordinates::DownloadWorldMap::Download", "Could not download world map.")
+		);
+		return "";
+	}
+
+	if (!GDALInterface::AddGeoreference(DownloadedWorldMapPath, WorldMapPath, "EPSG:4326", MinLong, MaxLong, MinLat, MaxLat))
+	{
+		LCReporter::ShowError(
+			LOCTEXT("ALevelCoordinates::DownloadWorldMap::Georeference", "Could not write coordinate system to world map.")
+		);
+		return "";
+	}
+
+	return WorldMapPath;
+}
+
 void ALevelCoordinates::CreateWorldMap()
 {
 	if (!GlobalCoordinates)
@@ -622,93 +665,54 @@ void ALevelCoordinates::CreateWorldMap()
 	}
 	else
 	{
-		double MinLong = -179.999989;
-		double MaxLong = 179.999988;
-		double MinLat = -89.000000;
-		double MaxLat = 89.000000;
+		Async(EAsyncExecution::Thread, [WeakThis = TWeakObjectPtr<ALevelCoordinates>(this), bSphere = GlobalCoordinates->IsSphere(), MapWidth = Width, MapHeight = Height]()
+		{
+			const FString Path = DownloadWorldMap(bSphere, MapWidth, MapHeight);
+			if (Path.IsEmpty()) return;
 
-		FString URL = FString::Format(
-			TEXT("https://basemap.nationalmap.gov:443/arcgis/services/USGSImageryOnly/MapServer/WmsServer?LAYERS=0&FORMAT=image/tiff&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&CRS=CRS:84&STYLES=&BBOX={0},{1},{2},{3}&WIDTH={4}&HEIGHT={5}"),
-			{ 
-				MinLong, MinLat, MaxLong, MaxLat,
-				Width, Height
-			}
-		);
-	
-		FString Intermediate = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir());
-		FString CoordinatesDir = FPaths::Combine(Intermediate, "Coordinates");
-		FString DownloadedWorldMapPath = FPaths::Combine(CoordinatesDir, "DownloadedWorldMap.tif");
-		FString TempWorldMapPath = FPaths::Combine(CoordinatesDir, "TempWorldMap.tif");
-		FString WorldMapPath = FPaths::Combine(CoordinatesDir, "WorldMap.tif");
-		Download::FromURL(URL, DownloadedWorldMapPath, true, [this, MinLong, MaxLong, MinLat, MaxLat, DownloadedWorldMapPath, TempWorldMapPath, WorldMapPath](bool bSuccess) {
-			if (bSuccess)
+			ExecuteOnGameThread(TEXT("ALevelCoordinates::CreateWorldMap"), [WeakThis, Path]()
 			{
-				bool bSuccessWriteCRS = GDALInterface::AddGeoreference(DownloadedWorldMapPath, WorldMapPath, "EPSG:4326", MinLong, MaxLong, MinLat, MaxLat);
-				if (bSuccessWriteCRS)
-				{
-					CreateWorldMapFromFile(WorldMapPath);
-				}
-				else
-				{
-					LCReporter::ShowError(
-						LOCTEXT("ALevelCoordinates::CreateWorldMap", "Could not write coordinate system to world map.")
-					);
-				}
-			}
-			else
-			{
-				LCReporter::ShowError(
-					LOCTEXT("ALevelCoordinates::CreateWorldMap", "Could not download world map from USGS Imagery.")
-				);
-			}
+				if (ALevelCoordinates* This = WeakThis.Get()) This->CreateWorldMapFromFile(Path);
+			});
 		});
 	}
 }
 
 void ALevelCoordinates::CreateWorldMapFromFile(FString Path)
 {
-	UMaterialInterface* Material = GlobalCoordinates->IsSphere() ? WorldMapSphereMaterial : WorldMapMaterial;
+	if (!GlobalCoordinates) return;
+
+	const bool bSphere = GlobalCoordinates->IsSphere();
+	UMaterialInterface* Material = bSphere ? WorldMapSphereMaterial : WorldMapMaterial;
 	if (!IsValid(Material)) return;
 
-	if (GlobalCoordinates->IsSphere())
+	if (bSphere)
 	{
-		int ImageWidth, ImageHeight;
-		TArray<FColor> Colors;
-		if (!GDALInterface::ReadColorsFromFile(Path, ImageWidth, ImageHeight, Colors))
+		Async(EAsyncExecution::Thread, [WeakThis = TWeakObjectPtr<ALevelCoordinates>(this), Path]()
 		{
-			LCReporter::ShowError(FText::Format(
-				LOCTEXT("ALevelCoordinates::CreateWorldMapFromFile::ReadColors", "Could not read colors from file {0}."),
-				FText::FromString(Path)
-			));
-			return;
-		}
+			int ImageWidth, ImageHeight;
+			TArray<FColor> Colors;
+			if (!GDALInterface::ReadColorsFromFile(Path, ImageWidth, ImageHeight, Colors))
+			{
+				LCReporter::ShowError(FText::Format(
+					LOCTEXT("ALevelCoordinates::CreateWorldMapFromFile::ReadColors", "Could not read colors from file {0}."),
+					FText::FromString(Path)
+				));
+				return;
+			}
 
-		UTexture2D* NewTexture = UDecalCoordinates::CreateDecalTexture(ImageWidth, ImageHeight, Colors, this, TEXT("T_WorldMapSphere"), true);
-		if (!IsValid(NewTexture)) return;
-
-		static const FName SphereTag("LCBodySphere");
-		UStaticMeshComponent* SphereComponent = nullptr;
-		for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
-		{
-			if (It->ActorHasTag(SphereTag)) { SphereComponent = It->GetStaticMeshComponent(); break; }
-		}
-		if (!IsValid(SphereComponent))
-		{
-			LCReporter::ShowError(LOCTEXT("ALevelCoordinates::CreateWorldMapFromFile::NoSphere", "Could not find the body sphere actor."));
-			return;
-		}
-
-		UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(Material, this);
-		MID->SetTextureParameterValue(FName("Texture"), NewTexture);
-		GlobalCoordinates->SetSphereMappingParameters(MID, FVector2D(-180.0, -90.0), FVector2D(180.0, 90.0));
-		SphereComponent->SetMaterial(0, MID);
+			ExecuteOnGameThread(TEXT("ALevelCoordinates::ApplyWorldMapToSphere"), [WeakThis, ImageWidth, ImageHeight, Colors = MoveTemp(Colors)]() mutable
+			{
+				if (ALevelCoordinates* This = WeakThis.Get()) This->ApplyWorldMapToSphere(ImageWidth, ImageHeight, Colors);
+			});
+		});
 		return;
 	}
 
 	FVector4d Coordinates;
 	ADecalActor* DecalActor = UDecalCoordinates::CreateDecal(GetWorld(), Material, Path, Coordinates);
 	if (!IsValid(DecalActor)) return;
-	
+
 	AStaticMeshActor* PlaneActor = GetWorld()->SpawnActor<AStaticMeshActor>();
 #if WITH_EDITOR
 	PlaneActor->SetActorLabel("WorldMapPlane");
@@ -718,6 +722,31 @@ void ALevelCoordinates::CreateWorldMapFromFile(FString Path)
 
 	// Z-scale = 1 has weird lighting issues when X and Y are large, so we use Z-scale = X-scale
 	PlaneActor->SetActorScale3D(FVector((Coordinates[1] - Coordinates[0]) / 100, (Coordinates[2] - Coordinates[3]) / 100, (Coordinates[1] - Coordinates[0]) / 100));
+}
+
+void ALevelCoordinates::ApplyWorldMapToSphere(int ImageWidth, int ImageHeight, TArray<FColor>& Colors)
+{
+	if (!GlobalCoordinates || !IsValid(WorldMapSphereMaterial)) return;
+
+	static const FName SphereTag("LCBodySphere");
+	UStaticMeshComponent* SphereComponent = nullptr;
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+	{
+		if (It->ActorHasTag(SphereTag)) { SphereComponent = It->GetStaticMeshComponent(); break; }
+	}
+	if (!IsValid(SphereComponent))
+	{
+		LCReporter::ShowError(LOCTEXT("ALevelCoordinates::CreateWorldMapFromFile::NoSphere", "Could not find the body sphere actor."));
+		return;
+	}
+
+	UTexture2D* NewTexture = UDecalCoordinates::CreateDecalTexture(ImageWidth, ImageHeight, Colors, this, TEXT("T_WorldMapSphere"), true);
+	if (!IsValid(NewTexture)) return;
+
+	UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(WorldMapSphereMaterial, this);
+	MID->SetTextureParameterValue(FName("Texture"), NewTexture);
+	GlobalCoordinates->SetSphereMappingParameters(MID, FVector2D(-180.0, -90.0), FVector2D(180.0, 90.0));
+	SphereComponent->SetMaterial(0, MID);
 }
 
 #undef LOCTEXT_NAMESPACE

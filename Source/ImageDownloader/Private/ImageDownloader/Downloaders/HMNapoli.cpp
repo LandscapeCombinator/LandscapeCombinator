@@ -30,7 +30,7 @@ bool HMNapoli::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 	OutputFiles.Add(VRTFile);
 	OutputCRS = "EPSG:32633";
 
-	if (!Download::SynchronousFromURL(CSVURL, CSVFile, bIsUserInitiated)) return false;
+	if (!Download::SynchronousFromURL(CSVURL, CSVFile)) return false;
 
 	FString FileContent = "";
 	if (!FFileHelper::LoadFileToString(FileContent, *CSVFile))
@@ -68,7 +68,7 @@ bool HMNapoli::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		return false;
 	}
 
-	TArray<FString> Files = Download::DownloadManyAndWait(URLs, DownloadDir, bIsUserInitiated);
+	TArray<FString> Files = Download::DownloadManyAndWait(URLs, DownloadDir);
 	return !Files.IsEmpty() && GDALInterface::Merge(Files, VRTFile);
 }
 

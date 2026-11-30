@@ -43,6 +43,7 @@
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
+#include "Containers/Ticker.h"
 #include "Engine/World.h"
 #include "HAL/FileManagerGeneric.h"
 #include "Misc/MessageDialog.h"
@@ -120,6 +121,8 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 	}
 	else if (IsOGC())
 	{
+		if (!CheckOGCLayer()) return false;
+
 		const FString GridCRS = bGeodetic ? TEXT("EPSG:4326") : TEXT("EPSG:3857");
 		FVector4d GridCoordinates;
 		if (bGeodetic)
@@ -198,6 +201,30 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 
 		return false;
 	}
+}
+
+bool UImageDownloader::CheckOGCLayer() const
+{
+	if (bLoadingOGC)
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("OGCLoading", "The layers are still loading from '{0}'. Please try again when they are loaded."),
+			FText::FromString(CapabilitiesURL)
+		));
+		return false;
+	}
+
+	if (!OGC_Provider.Names.Contains(OGC_Name))
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("OGCLayerNotFound", "The layer '{0}' is not in the layers loaded from '{1}'. Please use Force Reload OGC and select a layer again."),
+			FText::FromString(OGC_Name),
+			FText::FromString(CapabilitiesURL)
+		));
+		return false;
+	}
+
+	return true;
 }
 
 FString RenameCRS(FString CRS)
@@ -308,7 +335,7 @@ HMFetcher* UImageDownloader::CreateInitialFetcher(bool bIsUserInitiated, FString
 		{
 			if (IsOGC())
 			{
-				if (!SetSourceParametersBool(true))
+				if (!CheckOGCLayer() || !SetSourceParametersBool(true))
 				{
 					return nullptr;
 				}
@@ -994,11 +1021,11 @@ void UImageDownloader::PostEditChangeProperty(FPropertyChangedEvent& Event)
 
 	if (PropertyName == GET_MEMBER_NAME_CHECKED(UImageDownloader, ImageSourceKind))
 	{
-		OnImageSourceChanged(nullptr);
+		OnImageSourceChanged();
 	}
 	else if (PropertyName == GET_MEMBER_NAME_CHECKED(UImageDownloader, CapabilitiesURL))
 	{
-		ResetOGCProvider(TArray<FString>(), nullptr, nullptr);
+		ResetOGCProvider();
 	}
 	else if (PropertyName == GET_MEMBER_NAME_CHECKED(UImageDownloader, OGC_Title))
 	{
@@ -1063,258 +1090,260 @@ void UImageDownloader::OnLayerChanged()
 	OGC_Abstract = OGC_Provider.Abstracts[LayerIndex];
 }
 
-void UImageDownloader::OnImageSourceChanged(TFunction<void(bool)> OnComplete)
+void UImageDownloader::OnImageSourceChanged()
 {
 	if (ImageSourceKind == EImageSourceKind::IGN)
 	{
 		CapabilitiesURL = "https://data.geopf.fr/wms-r?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Mars_Elevation)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/mars/mars_simp_cyl_elev.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Mars_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/mars/mars_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Mercury_Elevation)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/mercury/mercury_simp_cyl_elev.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Mercury_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/mercury/mercury_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Venus_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/venus/venus_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Io_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/jupiter/io_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Europa_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/jupiter/europa_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Ganymede_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/jupiter/ganymede_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Callisto_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/jupiter/callisto_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Titan_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/saturn/titan_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Enceladus_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/saturn/enceladus_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Pluto_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/pluto/pluto_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Charon_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/pluto/charon_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Ceres_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/asteroid_belt/ceres_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Vesta_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/asteroid_belt/vesta_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Triton_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/neptune/triton_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Moon_Elevation)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/earth/moon_simp_cyl_elev.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Moon_Imagery)
 	{
 		CapabilitiesURL = "https://planetarymaps.usgs.gov/cgi-bin/mapserv?map=/maps/earth/moon_simp_cyl.map&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = false;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Australia_LiDAR5m)
 	{
 		CapabilitiesURL = "http://gaservices.ga.gov.au/site_9/services/DEM_LiDAR_5m/MapServer/WMSServer?request=GetCapabilities&service=WMS";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::SHOM)
 	{
 		CapabilitiesURL = "https://services.data.shom.fr/INSPIRE/wms/r?service=WMS&version=1.3.0&request=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::USGS_3DEPElevation)
 	{
 		CapabilitiesURL = "https://elevation.nationalmap.gov/arcgis/services/3DEPElevation/ImageServer/WMSServer?request=GetCapabilities&service=WMS";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::USGS_Topo)
 	{
 		CapabilitiesURL = "https://basemap.nationalmap.gov/arcgis/services/USGSTopo/MapServer/WMSServer?request=GetCapabilities&service=WMS";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::EOX_Satellite)
 	{
 		CapabilitiesURL = "https://tiles.maps.eox.at/wms?service=WMS&version=1.1.1&request=GetCapabilities";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::USGS_Imagery)
 	{
 		CapabilitiesURL = "https://basemap.nationalmap.gov/arcgis/services/USGSImageryOnly/MapServer/WMSServer?request=GetCapabilities&service=WMS";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Netherlands_AHN4)
 	{
 		CapabilitiesURL = "https://service.pdok.nl/rws/ahn/wcs/v1_0?SERVICE=WCS&request=GetCapabilities&version=2.0.1";
 		PreferredLayerTitle = "dtm_05m";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (ImageSourceKind == EImageSourceKind::Spain_MDT5)
 	{
 		CapabilitiesURL = "https://servicios.idee.es/wcs-inspire/mdt?version=2.0.1&request=GetCapabilities&service=WCS";
 		PreferredLayerTitle = "Elevacion25830_5";
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}
 	else if (IsXYZ())
 	{
 		if (IsMapbox())
 		{
-			if (!ShowMapboxFreeTierWarning())
-			{
-				if (OnComplete) OnComplete(false);
-				return;
-			}
+			if (!ShowMapboxFreeTierWarning()) return;
 		}
 		else if (IsMapTiler())
 		{
-			if (!ShowMapTilerFreeTierWarning())
-			{
-				if (OnComplete) OnComplete(false);
-				return;
-			}
+			if (!ShowMapTilerFreeTierWarning()) return;
 		}
 		CapabilitiesURL.Empty();
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 	}
 	else
 	{
-		ResetOGCProvider(TArray<FString>(), nullptr, OnComplete);
+		ResetOGCProvider();
 	}
 }
 
-void UImageDownloader::ResetOGCProvider(TArray<FString> ExcludeCRS, TFunction<bool(FString)> LayerFilter, TFunction<void(bool)> OnComplete)
+void UImageDownloader::ResetOGCLayer()
 {
-	if (CapabilitiesURL.IsEmpty())
+	OGC_Abstract = "";
+	OGC_Title = "";
+	OGC_Name = "";
+	OGC_Help = "";
+	OGC_CRS = "";
+	OGC_SearchCRS = "";
+	OGC_MinAllowedLong = 0;
+	OGC_MinAllowedLat = 0;
+	OGC_MaxAllowedLat = 0;
+	OGC_MaxAllowedLong = 0;
+	OGC_MaxWidth = 0;
+	OGC_MaxHeight = 0;
+}
+
+void UImageDownloader::ResetOGCProvider()
+{
+	const int32 RequestNumber = ++OGCProviderRequest;
+	bLoadingOGC = !CapabilitiesURL.IsEmpty();
+
+	if (!bLoadingOGC)
 	{
-		OGC_Abstract = "";
-		OGC_Title = "";
-		OGC_Name = "";
-		OGC_Help = "";
-		OGC_CRS = "";
-		OGC_SearchCRS = "";
-		OGC_MinAllowedLong = 0;
-		OGC_MinAllowedLat = 0;
-		OGC_MaxAllowedLat = 0;
-		OGC_MaxAllowedLong = 0;
-		OGC_MaxWidth = 0;
-		OGC_MaxHeight = 0;
+		ResetOGCLayer();
+		return;
 	}
-	else
+
+	Async(EAsyncExecution::Thread, [WeakThis = TWeakObjectPtr<UImageDownloader>(this), RequestNumber, Service = GetOGCService(), URL = CapabilitiesURL]()
 	{
-		OGC_Provider.SetFromURL(
-			GetOGCService(),
-			CapabilitiesURL,
-			ExcludeCRS,
-			LayerFilter,
-			[this, OnComplete](bool bSuccess)
-			{
-				OGC_Abstract = "";
-				OGC_Title = "";
-				OGC_Name = "";
-				OGC_Help = "";
-				OGC_CRS = "";
-				OGC_SearchCRS = "";
-				OGC_MinAllowedLong = 0;
-				OGC_MinAllowedLat = 0;
-				OGC_MaxAllowedLat = 0;
-				OGC_MaxAllowedLong = 0;
-				OGC_MaxWidth = 0;
-				OGC_MaxHeight = 0;
+		FOGCProvider Provider;
+		const bool bLoaded = Provider.LoadFromURL(Service, URL);
 
-				if (!bSuccess)
-				{
-					OGC_Help = FString::Format(TEXT("There was an error while loading the provider from URL: {0}"), { CapabilitiesURL });
-				}
-				
-				OGC_MaxWidth = OGC_Provider.MaxWidth;
-				OGC_MaxHeight = OGC_Provider.MaxHeight;
+		ExecuteOnGameThread(TEXT("UImageDownloader::ResetOGCProvider"), [WeakThis, RequestNumber, Provider, bLoaded]()
+		{
+			UImageDownloader* This = WeakThis.Get();
+			if (This && This->OGCProviderRequest == RequestNumber) This->SetOGCProvider(Provider, bLoaded);
+		});
+	});
+}
 
-				if (!OGC_Provider.Titles.Contains(OGC_Title) && !OGC_Provider.Titles.IsEmpty())
-				{
-					// Presets can ask for a particular layer or coverage
-					OGC_Title = OGC_Provider.Titles.Contains(PreferredLayerTitle) ? PreferredLayerTitle : OGC_Provider.Titles[0];
-					OnLayerChanged();
-				}
-				PreferredLayerTitle = "";
+void UImageDownloader::SetOGCProvider(const FOGCProvider& Provider, bool bLoaded)
+{
+	bLoadingOGC = false;
 
-				if (OnComplete) OnComplete(bSuccess);
-			}
-		);
+	if (!bLoaded)
+	{
+		const bool bSameSource = OGC_Provider.CapabilitiesURL == CapabilitiesURL && OGC_Provider.Service == GetOGCService();
+		if (!bSameSource)
+		{
+			ResetOGCLayer();
+			OGC_Provider = FOGCProvider();
+		}
+		OGC_Help = FString::Format(TEXT("There was an error while loading the provider from URL: {0}"), { CapabilitiesURL });
+		PreferredLayerTitle = "";
+		return;
 	}
+
+	ResetOGCLayer();
+	OGC_Provider = Provider;
+	OGC_MaxWidth = OGC_Provider.MaxWidth;
+	OGC_MaxHeight = OGC_Provider.MaxHeight;
+
+	if (!OGC_Provider.Titles.IsEmpty())
+	{
+		// Presets can ask for a particular layer or coverage
+		OGC_Title = OGC_Provider.Titles.Contains(PreferredLayerTitle) ? PreferredLayerTitle : OGC_Provider.Titles[0];
+		OnLayerChanged();
+	}
+	PreferredLayerTitle = "";
 }
 
 bool UImageDownloader::DownloadImages(bool bIsUserInitiated, bool bEnsureOneBand, TObjectPtr<UGlobalCoordinates> GlobalCoordinates, TArray<FString> &OutDownloadedImages, FString &OutImagesCRS)

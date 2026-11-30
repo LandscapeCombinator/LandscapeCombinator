@@ -10,5 +10,5 @@ bool HMURL::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 {
 	FString FilePath = FPaths::Combine(DownloadDir, FileName);
 	OutputFiles.Add(FilePath);
-	return Download::SynchronousFromURL(URL, FilePath, bIsUserInitiated);
+	return Download::SynchronousFromURL(URL, FilePath);
 }

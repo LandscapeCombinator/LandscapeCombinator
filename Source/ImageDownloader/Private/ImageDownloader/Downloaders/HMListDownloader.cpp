@@ -77,7 +77,7 @@ bool HMListDownloader::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		Lines.Num(),
 		[this, Lines](int i)
 		{
-			return Download::SynchronousFromURL(Lines[i], OutputFiles[i], bIsUserInitiated);
+			return Download::SynchronousFromURL(Lines[i], OutputFiles[i]);
 		}
 	);
 }

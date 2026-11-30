@@ -27,8 +27,8 @@ struct FOGCProvider
 	GENERATED_BODY()
 
 public:
-	/** Downloads and parses the capabilities of the service. A WCS needs a second request (DescribeCoverage) to get the bounds. */
-	void SetFromURL(EOGCService InService, FString URL, TArray<FString> ExcludeCRS, TFunction<bool(FString)> NameFilter, TFunction<void(bool)> OnComplete);
+	/** Downloads and parses the capabilities of the service. A WCS needs a second request (DescribeCoverage) to get the bounds. Blocking: must run on a background thread. */
+	bool LoadFromURL(EOGCService InService, const FString& URL);
 
 	/** "WMS" or "WCS" */
 	FString ServiceName() const;
@@ -102,13 +102,13 @@ public:
 
 private:
 	// WMS
-	bool LoadWMSCapabilities(TArray<FString> ExcludeCRS, TFunction<bool(FString)> NameFilter);
+	bool LoadWMSCapabilities();
 	FString FindWMSRequestURL();
 	void FindAndSetMaxSize();
 
 	// WCS
-	bool LoadWCSCapabilities(TFunction<bool(FString)> NameFilter);
-	void DescribeWCSCoverages(int32 StartIndex, TArray<FString> ExcludeCRS, TFunction<void(bool)> OnComplete);
+	bool LoadWCSCapabilities();
+	bool DescribeWCSCoverages();
 	bool LoadWCSDescriptions(const FString& File);
 	bool CreateWCSURL(int Width, int Height, FString Name, double MinLong, double MaxLong, double MinLat, double MaxLat, FString &URL, bool &bGeoTiff, FString &FileExt);
 
