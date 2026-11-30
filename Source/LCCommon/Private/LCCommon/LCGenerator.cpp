@@ -124,12 +124,13 @@ static bool MarkTilesGenerated(TWeakObjectPtr<AActor> WeakSelf, TWeakObjectPtr<U
 
 FLCGenerationJob ILCGenerator::PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
-	return [this, SpawnedActorsPathOverride, bIsUserInitiated](TArray<TSoftObjectPtr<UObject>>& OutObjects)
+	return [this, WeakSelf = Self, SpawnedActorsPathOverride, bIsUserInitiated](TArray<TSoftObjectPtr<UObject>>& OutObjects)
 	{
-		auto Snapshot = [this]()
+		auto Snapshot = [this, WeakSelf]()
 		{
 			TSet<TSoftObjectPtr<UObject>> Result;
-			Concurrency::RunOnGameThreadAndWait([this, &Result]() {
+			Concurrency::RunOnGameThreadAndWait([this, WeakSelf, &Result]() {
+				if (!WeakSelf.IsValid()) return false;
 				for (UObject* Object : GetGeneratedObjects())
 				{
 					if (IsValid(Object)) Result.Add(TSoftObjectPtr<UObject>(Object));
@@ -140,7 +141,7 @@ FLCGenerationJob ILCGenerator::PrepareGeneration(FName SpawnedActorsPathOverride
 		};
 
 		const TSet<TSoftObjectPtr<UObject>> Before = Snapshot();
-		const bool bSuccess = OnGenerate(SpawnedActorsPathOverride, bIsUserInitiated);
+		const bool bSuccess = WeakSelf.IsValid() && OnGenerate(SpawnedActorsPathOverride, bIsUserInitiated);
 		for (const TSoftObjectPtr<UObject>& Object : Snapshot())
 		{
 			if (!Before.Contains(Object)) OutObjects.Add(Object);
@@ -224,6 +225,15 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 	if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
 	CurrentStatus = EGeneratorStatus::Generating;
 
+	const TWeakObjectPtr<AActor> WeakSelf = Self;
+	auto Finish = [this, WeakSelf](bool bSuccess)
+	{
+		if (!WeakSelf.IsValid()) return false;
+		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
+		GenerationFinished(bSuccess);
+		return bSuccess;
+	};
+
 	TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG;
 	TSet<FTile> WantedTiles;
 	TArray<FTile> MissingTiles;
@@ -231,9 +241,13 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 	bool bFoundTiles = false;
 	bool bGroupFirstTiles = false;
 
-	if (Concurrency::RunOnGameThreadAndWait([&]() {
-		ULCPositionBasedGeneration* PBG = Self.IsValid() ? GetPositionBasedGeneration() : nullptr;
-		if (!PBG) return false;
+	bool bPositionBased = false;
+
+	if (!Concurrency::RunOnGameThreadAndWait([&]() {
+		if (!WeakSelf.IsValid()) return false;
+		ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration();
+		if (!PBG) return true;
+		bPositionBased = true;
 		WeakPBG = PBG;
 		bGroupFirstTiles = PBG->bGroupFirstTiles;
 		bGeodeticTiles = PBG->bGeodeticTiles;
@@ -242,6 +256,13 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 		PBG->PendingTiles = TSet<FTile>(MissingTiles);
 		return true;
 	}))
+	{
+		return Finish(false);
+	}
+
+	if (!WeakSelf.IsValid()) return false;
+
+	if (bPositionBased)
 	{
 		if (!bFoundTiles)
 		{
@@ -278,7 +299,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 		TArray<TFunction<bool()>> ConcurrentRuns;
 		for (const TArray<FTile>& Batch : Batches)
 		{
-			if (Concurrency::IsCancelRequested())
+			if (Concurrency::IsCancelRequested() || !WeakSelf.IsValid())
 			{
 				bSuccess = false;
 				break;
@@ -297,17 +318,10 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			return true;
 		});
 
-		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
-		GenerationFinished(bSuccess);
-		return bSuccess;
+		return Finish(bSuccess);
 	}
-	else
-	{
-		bool bSuccess = OnGenerate(SpawnedActorsPath, bIsUserInitiated);
-		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
-		GenerationFinished(bSuccess);
-		return bSuccess;
-	}
+
+	return Finish(OnGenerate(SpawnedActorsPath, bIsUserInitiated));
 }
 
 bool ILCGenerator::DeleteGeneratedObjects(bool bSkipPrompt)

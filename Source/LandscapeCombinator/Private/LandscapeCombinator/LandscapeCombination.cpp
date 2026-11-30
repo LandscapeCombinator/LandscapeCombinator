@@ -29,7 +29,8 @@ bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 		}
 	}
 
-	for (auto &GeneratorWrapper: Generators)
+	const TArray<FGeneratorWrapper> GeneratorsCopy = Generators;
+	for (const FGeneratorWrapper& GeneratorWrapper : GeneratorsCopy)
 	{
 		TSoftObjectPtr<AActor> Generator = GeneratorWrapper.Generator;
 		if (!Generator.IsValid())
@@ -49,7 +50,9 @@ bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			return true;
 		});
 #endif
-		
+
+		if (!WeakThis.IsValid()) return false;
+
 		if (!Generator.IsValid() || !Generator->Implements<ULCGenerator>())
 		{
 			LCReporter::ShowError(
@@ -70,7 +73,7 @@ bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 
 		bool bGeneratorSuccess = Cast<ILCGenerator>(Generator.Get())->Generate(Path, false);
 
-		if (!bGeneratorSuccess) return false;
+		if (!bGeneratorSuccess || !WeakThis.IsValid()) return false;
 
 #if WITH_EDITOR
 		if (bSaveAfterEachGenerator)
@@ -94,6 +97,8 @@ bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			}
 		}
 #endif
+		if (!WeakThis.IsValid()) return false;
+
 		double Time = FPlatformTime::Seconds() - StartTime;
 
 		if (!TimeSpent.Contains(Generator.Get())) TimeSpent.Add(Generator.Get(), Time);
@@ -108,6 +113,7 @@ bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 	Times.Sort([](const TPair<AActor*, double> &A, const TPair<AActor*, double> &B) { return A.Value < B.Value; });
 
 	return Concurrency::RunOnGameThreadAndWait([&] {
+		if (!WeakThis.IsValid()) return false;
 		for (auto &[Actor, Time] : Times)
 		{
 			if (IsValid(Actor))
