@@ -598,7 +598,7 @@ bool LandscapeUtils::GetActorCRSBounds(AActor* Actor, UGlobalCoordinates *Global
 
 bool LandscapeUtils::SpawnLandscape(
 	bool bIgnoreHeightmapData,
-	TArray<FString> Heightmaps, FString LandscapeLabel, bool bCreateLandscapeStreamingProxies,
+	TArray<FString> Heightmaps, FString LandscapeLabel, bool bCreateLandscapeStreamingProxies, int WorldPartitionGridSize,
 	bool bAutoComponents, bool bDropEdge,
 	int QuadsPerSubsection0, int SectionsPerComponent0, FIntPoint ComponentCount0,
 	TObjectPtr<ALandscape> &OutSpawnedLandscape, TArray<TSoftObjectPtr<ALandscapeStreamingProxy>> &OutSpawnedLandscapeStreamingProxies
@@ -623,7 +623,6 @@ bool LandscapeUtils::SpawnLandscape(
 
 	GLevelEditorModeTools().ActivateMode(FBuiltinEditorModes::EM_Landscape);
 	FEdModeLandscape* LandscapeEdMode = (FEdModeLandscape*)GLevelEditorModeTools().GetActiveMode(FBuiltinEditorModes::EM_Landscape);
-	ULandscapeEditorObject* UISettings = LandscapeEdMode->UISettings;
 	ULandscapeSubsystem* LandscapeSubsystem = LandscapeEdMode->GetWorld()->GetSubsystem<ULandscapeSubsystem>();
 	bool bIsGridBased = LandscapeSubsystem->IsGridBased();
 
@@ -776,8 +775,8 @@ bool LandscapeUtils::SpawnLandscape(
 		ULandscapeInfo* LandscapeInfo = NewLandscape->GetLandscapeInfo();
 
 		OutSpawnedLandscape->Modify();
-		UE_LOG(LogLandscapeUtils, Log, TEXT("Creating LandscapeStreamingProxies with World Partition Grid Size: %d"), UISettings->WorldPartitionGridSize);
-		LandscapeSubsystem->ChangeGridSize(LandscapeInfo, UISettings->WorldPartitionGridSize);
+		UE_LOG(LogLandscapeUtils, Log, TEXT("Creating LandscapeStreamingProxies with World Partition Grid Size: %d"), WorldPartitionGridSize);
+		LandscapeSubsystem->ChangeGridSize(LandscapeInfo, WorldPartitionGridSize);
 		UE_LOG(LogLandscapeUtils, Log, TEXT("Finished changing grid size"));
 		TArray<ALandscapeStreamingProxy*> LandscapeStreamingProxies = LandscapeUtils::GetLandscapeStreamingProxies(NewLandscape);
 		UE_LOG(LogLandscapeUtils, Log, TEXT("Obtained %d Landscape Streaming Proxies"), LandscapeStreamingProxies.Num());
