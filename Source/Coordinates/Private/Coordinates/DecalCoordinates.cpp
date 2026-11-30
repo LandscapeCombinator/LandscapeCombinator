@@ -87,106 +87,106 @@ UMaterialInstanceDynamic* UDecalCoordinates::SetDecalTextureFromColors(
 bool UDecalCoordinates::PlaceDecal(UMaterialInterface *Material)
 {
 	FVector4d Unused;
-	return PlaceDecal(Material, Unused);
+	return PlaceDecal(this, Material, Unused);
 }
 
-bool UDecalCoordinates::PlaceDecal(UMaterialInterface *Material, FVector4d &OutCoordinates)
+bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, TWeakObjectPtr<UMaterialInterface> WeakMaterial, FVector4d &OutCoordinates)
 {
-	if (!IsValid(Material))
+	FString Image;
+	TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates;
+
+	if (!Concurrency::RunOnGameThreadAndWait([&]()
 	{
-		LCReporter::ShowError(LOCTEXT("UDecalCoordinates::PlaceDecal", "Invalid Material."));
+		const UDecalCoordinates* This = WeakThis.Get();
+		if (!This) return false;
+
+		if (!WeakMaterial.IsValid())
+		{
+			LCReporter::ShowError(LOCTEXT("UDecalCoordinates::PlaceDecal", "Invalid Material."));
+			return false;
+		}
+
+		const ADecalActor* DecalActor = Cast<ADecalActor>(This->GetOwner());
+		if (!IsValid(DecalActor))
+		{
+			LCReporter::ShowError(
+				LOCTEXT("UDecalCoordinates::PlaceDecal::NoDecalActor", "UDecalCoordinates must be placed on a Decal Actor.")
+			);
+			return false;
+		}
+
+		Image = This->PathToGeoreferencedImage;
+		if (!FPaths::FileExists(Image))
+		{
+			LCReporter::ShowError(FText::Format(
+				LOCTEXT("UDecalCoordinates::PlaceDecal::NoFile", "File {0} does not exist."),
+				FText::FromString(Image)
+			));
+			return false;
+		}
+
+		WeakCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(DecalActor, true).Get();
+		return WeakCoordinates.IsValid();
+	}))
+	{
 		return false;
 	}
 
-	ADecalActor *DecalActor = Cast<ADecalActor>(GetOwner());
-	if (!IsValid(DecalActor))
+	FVector4d Coordinates;
+	if (!ReprojectImage(Image, WeakCoordinates, Coordinates, OutCoordinates)) return false;
+
+	if (!Concurrency::RunOnGameThreadThrottledAndWait([&]()
 	{
-		LCReporter::ShowError(
-			LOCTEXT("UDecalCoordinates::PlaceDecal", "UDecalCoordinates must be placed on a Decal Actor.")
-		);
-		return false;
-	}
-	
-	if (!FPaths::FileExists(PathToGeoreferencedImage))
-	{
-		LCReporter::ShowError(FText::Format(
-			LOCTEXT("UDecalCoordinates::PlaceDecal::NoFile", "File {0} does not exist."),
-			FText::FromString(PathToGeoreferencedImage)
-		));
-		return false;
-	}
-	
-	UWorld* World = GetWorld();
+		UDecalCoordinates* This = WeakThis.Get();
+		const UGlobalCoordinates* GlobalCoordinates = WeakCoordinates.Get();
+		if (!This || !GlobalCoordinates || !WeakMaterial.IsValid()) return false;
 
-	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(GetOwner(), true);
-	if (!IsValid(GlobalCoordinates)) return false;
+		ADecalActor* DecalActor = Cast<ADecalActor>(This->GetOwner());
+		if (!IsValid(DecalActor) || !IsValid(DecalActor->GetDecal())) return false;
 
-	FVector4d Coordinates, WorldCoordinates;
-	if (!ReprojectImage(PathToGeoreferencedImage, GlobalCoordinates, Coordinates, WorldCoordinates)) return false;
+		// In the image coordinates
+		const FVector2D BoundsMin(Coordinates[0], Coordinates[2]);
+		const FVector2D BoundsMax(Coordinates[1], Coordinates[3]);
 
-	// In the image coordinates
-	double West = Coordinates[0];
-	double East = Coordinates[1];
-	double South = Coordinates[2];
-	double North = Coordinates[3];
+		// Unreal Coordinates
+		const double Left = OutCoordinates[0];
+		const double Right = OutCoordinates[1];
+		const double Bottom = OutCoordinates[2];
+		const double Top = OutCoordinates[3];
 
-	const bool bSphere = GlobalCoordinates->IsSphere();
-	FVector SphereCenter = FVector::ZeroVector;
-	FQuat SphereRotation = FQuat::Identity;
-	FVector SphereSize = FVector::ZeroVector;
-
-	if (bSphere)
-	{
-		UGlobalCoordinates::ComputeSphereDecalPlacement(GlobalCoordinates, FVector2D(West, South), FVector2D(East, North), SphereCenter, SphereRotation, SphereSize);
-	}
-
-	// Unreal Coordinates
-	double Left = WorldCoordinates[0];
-	double Right = WorldCoordinates[1];
-	double Bottom = WorldCoordinates[2];
-	double Top = WorldCoordinates[3];
-
-	OutCoordinates = WorldCoordinates;
-
-	double X = (Left + Right) / 2;
-	double Y = (Top + Bottom) / 2;
-	double Z = DecalActor->GetActorLocation().Z;
-	
-	Concurrency::RunOnGameThreadThrottledAndWait([this, Material, DecalActor, Bottom, Top, Right, Left, X, Y, Z, bSphere, SphereCenter, SphereRotation, SphereSize]()
-	{
-		if (!IsValid(DecalActor)) return false;
-
+		const bool bSphere = GlobalCoordinates->IsSphere();
 		if (bSphere)
 		{
-			DecalActor->GetDecal()->DecalSize = SphereSize;
-			DecalActor->SetActorRotation(SphereRotation);
-			DecalActor->SetActorLocation(SphereCenter);
+			FVector Center, Size;
+			FQuat Rotation;
+			UGlobalCoordinates::ComputeSphereDecalPlacement(GlobalCoordinates, BoundsMin, BoundsMax, Center, Rotation, Size);
+			DecalActor->GetDecal()->DecalSize = Size;
+			DecalActor->SetActorRotation(Rotation);
+			DecalActor->SetActorLocation(Center);
 		}
 		else
 		{
 			DecalActor->GetDecal()->DecalSize = FVector(10000000, (Bottom - Top) / 2, (Right - Left) / 2);
 			DecalActor->SetActorRotation(FRotator(-90, 0, 0));
-			DecalActor->SetActorLocation(FVector(X, Y, Z));
+			DecalActor->SetActorLocation(FVector((Left + Right) / 2, (Top + Bottom) / 2, DecalActor->GetActorLocation().Z));
 		}
-		
-		return true;
-	});
 
-	Concurrency::RunOnGameThreadAndWait([&]()
+		This->Modify();
+		This->Texture = nullptr;
+		This->bTextureApplied = false;
+		This->DecalMaterial = WeakMaterial.Get();
+		This->bSphereDecal = bSphere;
+		This->DecalBoundsMin = BoundsMin;
+		This->DecalBoundsMax = BoundsMax;
+		This->DecalWorldBoundsMin = FVector2D(Left, Top);
+		This->DecalWorldBoundsMax = FVector2D(Right, Bottom);
+		return true;
+	}))
 	{
-		Modify();
-		Texture = nullptr;
-		bTextureApplied = false;
-		DecalMaterial = Material;
-		bSphereDecal = bSphere;
-		DecalBoundsMin = FVector2D(West, South);
-		DecalBoundsMax = FVector2D(East, North);
-		DecalWorldBoundsMin = FVector2D(Left, Top);
-		DecalWorldBoundsMax = FVector2D(Right, Bottom);
-		return true;
-	});
+		return false;
+	}
 
-	return ApplyDecalTexture();
+	return ApplyDecalTexture(WeakThis);
 }
 
 FString UDecalCoordinates::ReprojectedImagePath() const
@@ -199,41 +199,54 @@ FString UDecalCoordinates::ReprojectedPath(const FString& Image)
 	return FPaths::GetPath(Image) / (FPaths::GetBaseFilename(Image) + "-reprojected.tif");
 }
 
-bool UDecalCoordinates::ReprojectImage(const FString& Image, UGlobalCoordinates* GlobalCoordinates, FVector4d& OutCRSBounds, FVector4d& OutWorldBounds)
+bool UDecalCoordinates::ReprojectImage(const FString& Image, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FVector4d& OutCRSBounds, FVector4d& OutWorldBounds)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ReprojectImage");
+
+	FString CRS;
+	if (!Concurrency::RunOnGameThreadAndWait([&]()
+	{
+		if (!WeakCoordinates.IsValid()) return false;
+		CRS = WeakCoordinates->CRS;
+		return true;
+	}))
+	{
+		return false;
+	}
+
 	const FString ReprojectedImage = ReprojectedPath(Image);
-	if (!GDALInterface::Warp(Image, ReprojectedImage, "", GlobalCoordinates->CRS, true, 0)) return false;
+	if (!GDALInterface::Warp(Image, ReprojectedImage, "", CRS, true, 0)) return false;
 	if (!GDALInterface::GetCoordinates(OutCRSBounds, { ReprojectedImage })) return false;
 
-	const double West = OutCRSBounds[0];
-	const double East = OutCRSBounds[1];
-	const double South = OutCRSBounds[2];
-	const double North = OutCRSBounds[3];
-
-	FVector2D TopLeft, BottomRight;
-	if (GlobalCoordinates->IsSphere())
+	return Concurrency::RunOnGameThreadAndWait([&]()
 	{
-		const FVector TL = GlobalCoordinates->ToWorld(West, North);
-		const FVector BR = GlobalCoordinates->ToWorld(East, South);
-		TopLeft = FVector2D(TL.X, TL.Y);
-		BottomRight = FVector2D(BR.X, BR.Y);
-	}
-	else
-	{
-		if (!GlobalCoordinates->GetUnrealCoordinatesFromCRS(West, North, GlobalCoordinates->CRS, TopLeft)) return false;
-		if (!GlobalCoordinates->GetUnrealCoordinatesFromCRS(East, South, GlobalCoordinates->CRS, BottomRight)) return false;
-	}
+		UGlobalCoordinates* GlobalCoordinates = WeakCoordinates.Get();
+		if (!GlobalCoordinates) return false;
 
-	OutWorldBounds = FVector4d(TopLeft.X, BottomRight.X, BottomRight.Y, TopLeft.Y);
-	return true;
+		const double West = OutCRSBounds[0];
+		const double East = OutCRSBounds[1];
+		const double South = OutCRSBounds[2];
+		const double North = OutCRSBounds[3];
+
+		FVector2D TopLeft, BottomRight;
+		if (GlobalCoordinates->IsSphere())
+		{
+			TopLeft = FVector2D(GlobalCoordinates->ToWorld(West, North));
+			BottomRight = FVector2D(GlobalCoordinates->ToWorld(East, South));
+		}
+		else
+		{
+			if (!GlobalCoordinates->GetUnrealCoordinatesFromCRS(West, North, GlobalCoordinates->CRS, TopLeft)) return false;
+			if (!GlobalCoordinates->GetUnrealCoordinatesFromCRS(East, South, GlobalCoordinates->CRS, BottomRight)) return false;
+		}
+
+		OutWorldBounds = FVector4d(TopLeft.X, BottomRight.X, BottomRight.Y, TopLeft.Y);
+		return true;
+	});
 }
 
-UTexture2D* UDecalCoordinates::CreateTextureFromImage(const FString& Image, UObject* Outer, const FString& TextureName)
+bool UDecalCoordinates::ReadTextureColors(const FString& Image, int& Width, int& Height, TArray<FColor>& Colors)
 {
-	int Width, Height;
-	TArray<FColor> Colors;
-
 	UE_LOG(LogCoordinates, Log, TEXT("Creating texture from file: %s"), *Image);
 
 	bool bRead = false;
@@ -244,10 +257,10 @@ UTexture2D* UDecalCoordinates::CreateTextureFromImage(const FString& Image, UObj
 	if (!bRead)
 	{
 		LCReporter::ShowError(FText::Format(
-			LOCTEXT("UDecalCoordinates::CreateTextureFromImage::ReadColorsFromFile", "Coordinates Internal Error: Could not read colors from file {0}."),
+			LOCTEXT("UDecalCoordinates::ReadTextureColors::ReadColorsFromFile", "Coordinates Internal Error: Could not read colors from file {0}."),
 			FText::FromString(Image)
 		));
-		return nullptr;
+		return false;
 	}
 
 	constexpr int MaxTextureSize = 16384;
@@ -272,39 +285,56 @@ UTexture2D* UDecalCoordinates::CreateTextureFromImage(const FString& Image, UObj
 		Height = NewHeight;
 	}
 
-	return CreateDecalTexture(Width, Height, Colors, Outer, TextureName, true);
+	return true;
 }
 
-bool UDecalCoordinates::ApplyDecalTexture()
+bool UDecalCoordinates::ApplyDecalTexture(TWeakObjectPtr<UDecalCoordinates> WeakThis)
 {
-	ADecalActor* DecalActor = Cast<ADecalActor>(GetOwner());
-	if (!IsValid(DecalActor) || !IsValid(DecalMaterial)) return false;
+	FString Image;
+	bool bHasTexture = false;
 
-	if (!IsValid(Texture))
+	if (!Concurrency::RunOnGameThreadAndWait([&]()
 	{
-		UTexture2D* NewTexture = CreateTextureFromImage(ReprojectedImagePath(), this, FString("T_GeoDecal_") + DecalActor->GetActorNameOrLabel());
-		if (!IsValid(NewTexture)) return false;
-		Concurrency::RunOnGameThreadAndWait([&]()
-		{
-			Modify();
-			Texture = NewTexture;
-			return true;
-		});
+		const UDecalCoordinates* This = WeakThis.Get();
+		if (!This) return false;
+		Image = This->ReprojectedImagePath();
+		bHasTexture = IsValid(This->Texture);
+		return true;
+	}))
+	{
+		return false;
 	}
 
-	UMaterialInstanceDynamic* MID = SetDecalTexture(DecalActor->GetDecal(), DecalMaterial, Texture, this);
-	if (bSphereDecal && MID)
+	int Width = 0, Height = 0;
+	TArray<FColor> Colors;
+	if (!bHasTexture && !ReadTextureColors(Image, Width, Height, Colors)) return false;
+
+	return Concurrency::RunOnGameThreadThrottledAndWait([&]()
 	{
-		const UGlobalCoordinates* G = ALevelCoordinates::GetGlobalCoordinatesFor(GetOwner(), false);
-		if (!G) UE_LOG(LogCoordinates, Warning, TEXT("ApplyDecalTexture: no LevelCoordinates found, the sphere mapping parameters were not set"));
-		Concurrency::RunOnGameThreadAndWait([&]()
+		UDecalCoordinates* This = WeakThis.Get();
+		if (!This) return false;
+
+		ADecalActor* DecalActor = Cast<ADecalActor>(This->GetOwner());
+		if (!IsValid(DecalActor) || !IsValid(This->DecalMaterial)) return false;
+
+		if (!bHasTexture)
 		{
-			if (G) G->SetSphereMappingParameters(MID, DecalBoundsMin, DecalBoundsMax);
-			return true;
-		});
-	}
-	bTextureApplied = MID != nullptr;
-	return bTextureApplied;
+			UTexture2D* NewTexture = CreateDecalTexture(Width, Height, Colors, This, FString("T_GeoDecal_") + DecalActor->GetActorNameOrLabel(), true);
+			if (!IsValid(NewTexture)) return false;
+			This->Modify();
+			This->Texture = NewTexture;
+		}
+
+		UMaterialInstanceDynamic* MID = SetDecalTexture(DecalActor->GetDecal(), This->DecalMaterial, This->Texture, This);
+		if (This->bSphereDecal && MID)
+		{
+			const UGlobalCoordinates* G = ALevelCoordinates::GetGlobalCoordinatesFor(DecalActor, false);
+			if (!G) UE_LOG(LogCoordinates, Warning, TEXT("ApplyDecalTexture: no LevelCoordinates found, the sphere mapping parameters were not set"));
+			if (G) G->SetSphereMappingParameters(MID, This->DecalBoundsMin, This->DecalBoundsMax);
+		}
+		This->bTextureApplied = MID != nullptr;
+		return This->bTextureApplied;
+	});
 }
 
 void UDecalCoordinates::RefreshSphereMapping(const UGlobalCoordinates* GlobalCoordinates)
@@ -321,28 +351,41 @@ void UDecalCoordinates::OnRegister()
 	Super::OnRegister();
 	ADecalActor* DecalActor = Cast<ADecalActor>(GetOwner());
 	if (!IsValid(DecalActor) || !IsValid(DecalMaterial) || !IsValid(Texture) || bTextureApplied) return;
-	ApplyDecalTexture();
+	ApplyDecalTexture(this);
 }
 
-TArray<ADecalActor*> UDecalCoordinates::CreateDecals(UWorld *World, UMaterialInterface *Material, TArray<FString> Paths, ALevelCoordinates* Body)
+static bool IsWorldAlive(TWeakObjectPtr<UWorld> World)
 {
-	TArray<ADecalActor*> DecalActors;
+	return Concurrency::RunOnGameThreadAndWait([World]() { return World.IsValid() && !World->bIsTearingDown; });
+}
+
+static void DestroyDecals(const TArray<TWeakObjectPtr<ADecalActor>>& DecalActors)
+{
+	Concurrency::RunOnGameThread([DecalActors]() {
+		for (const TWeakObjectPtr<ADecalActor>& DecalActor : DecalActors) if (DecalActor.IsValid()) DecalActor->Destroy();
+	});
+}
+
+TArray<TWeakObjectPtr<ADecalActor>> UDecalCoordinates::CreateDecals(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<UMaterialInterface> Material, TArray<FString> Paths, TWeakObjectPtr<ALevelCoordinates> Body)
+{
+	TArray<TWeakObjectPtr<ADecalActor>> DecalActors;
 	for (auto &Path : Paths)
 	{
 		FVector4d UnusedCoordinates;
-		TObjectPtr<ADecalActor> DecalActor = UDecalCoordinates::CreateDecal(World, Material, Path, UnusedCoordinates, Body);
-		if (IsValid(DecalActor))
+		const TWeakObjectPtr<ADecalActor> DecalActor = CreateDecal(World, Material, Path, UnusedCoordinates, Body);
+		if (DecalActor.IsValid())
 		{
 			DecalActors.Add(DecalActor);
 		}
 		else
 		{
-			LCReporter::ShowError(
-				LOCTEXT("UDecalCoordinates::CreateDecals", "There was an error while creating a decal actor")
-			);
-			Concurrency::RunOnGameThread([DecalActors]{
-				for (ADecalActor* Created : DecalActors) if (IsValid(Created)) Created->Destroy();
-			});
+			if (IsWorldAlive(World))
+			{
+				LCReporter::ShowError(
+					LOCTEXT("UDecalCoordinates::CreateDecals", "There was an error while creating a decal actor")
+				);
+			}
+			DestroyDecals(DecalActors);
 			return {};
 		}
 	}
@@ -350,58 +393,55 @@ TArray<ADecalActor*> UDecalCoordinates::CreateDecals(UWorld *World, UMaterialInt
 	return DecalActors;
 }
 
-ADecalActor* UDecalCoordinates::CreateDecal(UWorld* World, UMaterialInterface *Material, FString Path)
+TWeakObjectPtr<ADecalActor> UDecalCoordinates::CreateDecal(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<UMaterialInterface> Material, FString Path)
 {
 	FVector4d UnusedCoordinates;
 	return CreateDecal(World, Material, Path, UnusedCoordinates);
 }
 
-ADecalActor* UDecalCoordinates::CreateDecal(UWorld *World, UMaterialInterface *Material, FString Path, FVector4d &OutCoordinates, ALevelCoordinates* Body)
+TWeakObjectPtr<ADecalActor> UDecalCoordinates::CreateDecal(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<UMaterialInterface> Material, FString Path, FVector4d &OutCoordinates, TWeakObjectPtr<ALevelCoordinates> Body)
 {
-	if (!IsValid(World)) return nullptr;
+	TWeakObjectPtr<ADecalActor> WeakDecalActor;
+	TWeakObjectPtr<UDecalCoordinates> WeakDecalCoordinates;
 
-	ADecalActor* DecalActor = nullptr;
-	UDecalCoordinates *DecalCoordinates = nullptr;
-
-	Concurrency::RunOnGameThreadThrottledAndWait([&DecalActor, &DecalCoordinates, World, Path, Body]{
+	if (!Concurrency::RunOnGameThreadThrottledAndWait([&]() {
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("SpawnDecal");
-		DecalActor = World->SpawnActor<ADecalActor>();
+		if (!IsWorldAlive(World)) return false;
+
+		ADecalActor* DecalActor = World->SpawnActor<ADecalActor>();
 		if (!IsValid(DecalActor)) return false;
-		if (IsValid(Body)) ALevelCoordinates::BindBody(DecalActor, Body);
-		FString BaseName = FPaths::GetBaseFilename(Path);
+		if (Body.IsValid()) ALevelCoordinates::BindBody(DecalActor, Body.Get());
 
 #if WITH_EDITOR
-		DecalActor->SetActorLabel(FString("Decal_") + BaseName);
+		DecalActor->SetActorLabel(FString("Decal_") + FPaths::GetBaseFilename(Path));
 #endif
 
-		DecalCoordinates = NewObject<UDecalCoordinates>(DecalActor->GetRootComponent());
-		if (!IsValid(DecalCoordinates)) return false;
+		UDecalCoordinates* DecalCoordinates = NewObject<UDecalCoordinates>(DecalActor->GetRootComponent());
 		DecalCoordinates->CreationMethod = EComponentCreationMethod::Instance;
 		DecalCoordinates->RegisterComponent();
 		DecalCoordinates->PathToGeoreferencedImage = Path;
 		DecalActor->AddInstanceComponent(DecalCoordinates);
+
+		WeakDecalActor = DecalActor;
+		WeakDecalCoordinates = DecalCoordinates;
 		return true;
-	});
-
-	if (!IsValid(DecalActor) || !IsValid(DecalCoordinates))
+	}))
 	{
-		LCReporter::ShowError(
-			LOCTEXT("UDecalCoordinates::CreateDecal", "Coordinates Internal Error: Could not spawn a Decal Actor.")
-		);
+		if (IsWorldAlive(World))
+		{
+			LCReporter::ShowError(
+				LOCTEXT("UDecalCoordinates::CreateDecal", "Coordinates Internal Error: Could not spawn a Decal Actor.")
+			);
+		}
 		return nullptr;
 	}
 
-	if (DecalCoordinates->PlaceDecal(Material, OutCoordinates))
-	{
-		return DecalActor;
-	}
-	else
-	{
-		Concurrency::RunOnGameThread([DecalActor]{
-			if (IsValid(DecalActor)) DecalActor->Destroy();
-		});
-		return nullptr;
-	}
+	if (PlaceDecal(WeakDecalCoordinates, Material, OutCoordinates)) return WeakDecalActor;
+
+	Concurrency::RunOnGameThread([WeakDecalActor]{
+if (WeakDecalActor.IsValid()) WeakDecalActor->Destroy();
+});
+	return nullptr;
 }
 
 #undef LOCTEXT_NAMESPACE
