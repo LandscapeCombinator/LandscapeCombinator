@@ -8,6 +8,9 @@
 
 class ALevelCoordinates;
 class UGlobalCoordinates;
+class UEnhancedInputComponent;
+class UInputAction;
+class UInputMappingContext;
 
 UCLASS(Config = Game)
 class COORDINATES_API ALCPawn : public ADefaultPawn
@@ -29,9 +32,16 @@ public:
 protected:
 	virtual void BeginPlay() override;
 	virtual void PossessedBy(AController* NewController) override;
+	virtual void UnPossessed() override;
 	virtual void SetupPlayerInputComponent(class UInputComponent* PlayerInputComponent) override;
+	virtual void SetupInputMappings(UEnhancedInputComponent& Input, UInputMappingContext& Context);
+
+	UInputAction* MakeAxis(UEnhancedInputComponent& Input, TFunction<void(float)> Handler);
 
 private:
+	UPROPERTY(Transient)
+	TObjectPtr<UInputMappingContext> MappingContext;
+
 	TWeakObjectPtr<ALevelCoordinates> LevelCoordinates;
 	FVector LastLocation = FVector::ZeroVector;
 	FRotator LastRotation = FRotator::ZeroRotator;
@@ -40,6 +50,4 @@ private:
 	UGlobalCoordinates* GetSphereCoordinates() const;
 	ALevelCoordinates* FindNearestSphereBody() const;
 	void ScaleSpeed(float Factor);
-	void SpeedUp();
-	void SpeedDown();
 };

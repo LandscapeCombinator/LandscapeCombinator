@@ -52,6 +52,16 @@ void ALCPawn::PossessedBy(AController* NewController)
 	}
 }
 
+void ALCPawn::UnPossessed()
+{
+	const APlayerController* PC = Cast<APlayerController>(GetController());
+	UEnhancedInputLocalPlayerSubsystem* Subsystem = PC ? ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer()) : nullptr;
+	if (Subsystem && MappingContext) Subsystem->RemoveMappingContext(MappingContext);
+	MappingContext = nullptr;
+
+	Super::UnPossessed();
+}
+
 UGlobalCoordinates* ALCPawn::GetSphereCoordinates() const
 {
 	const ALevelCoordinates* LC = LevelCoordinates.Get();
@@ -108,32 +118,35 @@ void ALCPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 {
 	Super::SetupPlayerInputComponent(PlayerInputComponent);
 
-	PlayerInputComponent->BindKey(EKeys::MouseScrollUp, IE_Pressed, this, &ALCPawn::SpeedUp);
-	PlayerInputComponent->BindKey(EKeys::MouseScrollDown, IE_Pressed, this, &ALCPawn::SpeedDown);
-
 	UEnhancedInputComponent* Input = Cast<UEnhancedInputComponent>(PlayerInputComponent);
 	const APlayerController* PC = Cast<APlayerController>(GetController());
 	if (!Input || !PC) return;
 
-	UInputMappingContext* Context = NewObject<UInputMappingContext>(this);
+	MappingContext = NewObject<UInputMappingContext>(this);
+	SetupInputMappings(*Input, *MappingContext);
+	ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer())->AddMappingContext(MappingContext, -1000);
+}
 
-	auto MakeAxis = [&](TFunction<void(float)> Handler)
+UInputAction* ALCPawn::MakeAxis(UEnhancedInputComponent& Input, TFunction<void(float)> Handler)
+{
+	UInputAction* Action = NewObject<UInputAction>(this);
+	Action->ValueType = EInputActionValueType::Axis1D;
+	Input.BindActionValueLambda(Action, ETriggerEvent::Triggered, [Handler](const FInputActionValue& Value) { Handler(Value.Get<float>()); });
+	return Action;
+}
+
+void ALCPawn::SetupInputMappings(UEnhancedInputComponent& Input, UInputMappingContext& Context)
+{
+	auto Map = [&Context](UInputAction* Action, FKey Key, bool bNegate)
 	{
-		UInputAction* Action = NewObject<UInputAction>(this);
-		Action->ValueType = EInputActionValueType::Axis1D;
-		Input->BindActionValueLambda(Action, ETriggerEvent::Triggered, [Handler](const FInputActionValue& Value) { Handler(Value.Get<float>()); });
-		return Action;
+		FEnhancedActionKeyMapping& Mapping = Context.MapKey(Action, Key);
+		if (bNegate) Mapping.Modifiers.Add(NewObject<UInputModifierNegate>(&Context));
 	};
 
-	auto Map = [Context](UInputAction* Action, FKey Key, bool bNegate)
-	{
-		FEnhancedActionKeyMapping& Mapping = Context->MapKey(Action, Key);
-		if (bNegate) Mapping.Modifiers.Add(NewObject<UInputModifierNegate>(Context));
-	};
-
-	UInputAction* Forward = MakeAxis([this](float Value) { MoveForward(Value); });
-	UInputAction* Right = MakeAxis([this](float Value) { MoveRight(Value); });
-	UInputAction* Up = MakeAxis([this](float Value) { MoveUp_World(Value); });
+	UInputAction* Forward = MakeAxis(Input, [this](float Value) { MoveForward(Value); });
+	UInputAction* Right = MakeAxis(Input, [this](float Value) { MoveRight(Value); });
+	UInputAction* Up = MakeAxis(Input, [this](float Value) { MoveUp_World(Value); });
+	UInputAction* Speed = MakeAxis(Input, [this](float Value) { ScaleSpeed(FMath::Pow(1.4f, Value)); });
 
 	const FKey Left = bAzerty ? EKeys::Q : EKeys::A;
 	const FKey Down = bAzerty ? EKeys::A : EKeys::Q;
@@ -143,18 +156,17 @@ void ALCPawn::SetupPlayerInputComponent(UInputComponent* PlayerInputComponent)
 	Map(Right, Left, true);
 	Map(Up, EKeys::E, false);
 	Map(Up, Down, true);
+	Map(Speed, EKeys::MouseWheelAxis, false);
 
 	UInputAction* Look = NewObject<UInputAction>(this);
 	Look->ValueType = EInputActionValueType::Axis2D;
-	Context->MapKey(Look, EKeys::Mouse2D);
-	Input->BindActionValueLambda(Look, ETriggerEvent::Triggered, [this](const FInputActionValue& Value)
+	Context.MapKey(Look, EKeys::Mouse2D);
+	Input.BindActionValueLambda(Look, ETriggerEvent::Triggered, [this](const FInputActionValue& Value)
 	{
 		const FVector2D Delta = Value.Get<FVector2D>();
 		AddControllerYawInput(Delta.X);
 		AddControllerPitchInput(-Delta.Y);
 	});
-
-	ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(PC->GetLocalPlayer())->AddMappingContext(Context, -1000);
 }
 
 void ALCPawn::ScaleSpeed(float Factor)
@@ -165,6 +177,3 @@ void ALCPawn::ScaleSpeed(float Factor)
 	Movement->Acceleration *= Factor;
 	Movement->Deceleration *= Factor;
 }
-
-void ALCPawn::SpeedUp() { ScaleSpeed(1.4f); }
-void ALCPawn::SpeedDown() { ScaleSpeed(1.f / 1.4f); }
