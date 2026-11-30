@@ -51,7 +51,6 @@ TSharedRef<SWidget> FGeneratorsStatusOverlayManager::CreateOverlayWidget(UWorld*
 			SNew(SBox)
 			.Visibility(EVisibility::Visible)
 			.MinDesiredWidth(280.f)
-			.MaxDesiredHeight(500.f)
 			[
 				SAssignNew(Status, SGeneratorsStatus)
 				.World(World)
