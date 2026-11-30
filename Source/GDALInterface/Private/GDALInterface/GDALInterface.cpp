@@ -1223,7 +1223,7 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool b
 	uint32 Hash = FTextLocalizationResource::HashString(Query);
 	FString XmlFilePath = FPaths::Combine(DownloadDir, FString::Format(TEXT("overpass_query_{0}.xml"), { Hash }));
 
-	if (!Download::SynchronousFromURL(Query.Replace(TEXT(" "), TEXT("+")), XmlFilePath, bIsUserInitiated))
+	if (!Download::SynchronousFromURL(Query.Replace(TEXT(" "), TEXT("+")), XmlFilePath))
 	{
 		if (bIsUserInitiated)
 		{

@@ -165,6 +165,8 @@ private:
 	UFUNCTION(BlueprintCallable, Category = "LevelCoordinates | WorldMap")
 	void CreateWorldMapFromFile(FString Path);
 
+	void ApplyWorldMapToSphere(int ImageWidth, int ImageHeight, TArray<FColor>& Colors);
+
 	void MatchSkyAtmosphereToBody();
 #if WITH_EDITOR
 	bool SpawnSphere();

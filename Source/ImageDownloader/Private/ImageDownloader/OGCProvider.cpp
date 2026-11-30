@@ -22,72 +22,36 @@ FString FOGCProvider::ServiceName() const
 	return Service == EOGCService::WCS ? TEXT("WCS") : TEXT("WMS");
 }
 
-void FOGCProvider::SetFromURL(EOGCService InService, FString URL, TArray<FString> ExcludeCRS, TFunction<bool(FString)> LayerFilter, TFunction<void(bool)> OnComplete)
+static bool DownloadOrShowError(const FString& URL, const FString& File)
 {
-	Service = InService;
-	CapabilitiesURL = URL;
-	MaxWidth = 0;
-	MaxHeight = 0;
-	
-	Names.Empty();
-	Titles.Empty();
-	Abstracts.Empty();
-	CRSs.Empty();
-	MinXs.Empty();
-	MinYs.Empty();
-	MaxXs.Empty();
-	MaxYs.Empty();
-	XAxisLabels.Empty();
-	YAxisLabels.Empty();
-	ImageFormat.Empty();
-	RequestURL.Empty();
-	DescribeCoverageURL.Empty();
+	if (Download::SynchronousFromURL(URL, File, true)) return true;
 
-	uint32 Hash = FTextLocalizationResource::HashString(URL);
-	FString DownloadDir = Directories::DownloadDir();
-	if (DownloadDir.IsEmpty())
-	{
-		if (OnComplete) OnComplete(false);
-		return;
-	}
-	CapabilitiesFile = FPaths::Combine(DownloadDir, FString::Format(TEXT("capabilities_{0}.xsd"), { Hash }));
-
-	Download::FromURL(URL, CapabilitiesFile, true,
-		[this, ExcludeCRS, LayerFilter, OnComplete, URL](bool bSuccess)
-		{
-			if (bSuccess)
-			{
-				if (Service == EOGCService::WCS)
-				{
-					// The capabilities only list the coverage identifiers: the CRS and bounds come from DescribeCoverage
-					if (!LoadWCSCapabilities(LayerFilter))
-					{
-						if (OnComplete) OnComplete(false);
-						return;
-					}
-					DescribeWCSCoverages(0, ExcludeCRS, OnComplete);
-					return;
-				}
-
-				bool bLoaded = LoadWMSCapabilities(ExcludeCRS, LayerFilter);
-				if (OnComplete) OnComplete(bLoaded);
-				return;
-			}
-			else
-			{
-				LCReporter::ShowError(
-					FText::Format(
-						LOCTEXT("FOGCProvider::SetURL", "Error while downloading {0}."),
-						FText::FromString(URL)
-					)
-				);
-				if (OnComplete) OnComplete(false);
-			}
-		});
+	LCReporter::ShowError(
+		FText::Format(
+			LOCTEXT("FOGCProvider::Download", "Error while downloading {0}."),
+			FText::FromString(URL)
+		)
+	);
+	return false;
 }
 
+bool FOGCProvider::LoadFromURL(EOGCService InService, const FString& URL)
+{
+	*this = FOGCProvider();
+	Service = InService;
+	CapabilitiesURL = URL;
 
-bool FOGCProvider::LoadWMSCapabilities(TArray<FString> ExcludeCRS, TFunction<bool(FString)> NameFilter)
+	const FString DownloadDir = Directories::DownloadDir();
+	if (DownloadDir.IsEmpty()) return false;
+
+	CapabilitiesFile = FPaths::Combine(DownloadDir, FString::Format(TEXT("capabilities_{0}.xsd"), { FTextLocalizationResource::HashString(URL) }));
+	if (!DownloadOrShowError(URL, CapabilitiesFile)) return false;
+
+	// The WCS capabilities only list the coverage identifiers: the CRS and bounds come from DescribeCoverage
+	return Service == EOGCService::WCS ? LoadWCSCapabilities() && DescribeWCSCoverages() : LoadWMSCapabilities();
+}
+
+bool FOGCProvider::LoadWMSCapabilities()
 {
 	CapabilitiesContent = "";
 	if (!FFileHelper::LoadFileToString(CapabilitiesContent, *CapabilitiesFile))
@@ -101,39 +65,10 @@ bool FOGCProvider::LoadWMSCapabilities(TArray<FString> ExcludeCRS, TFunction<boo
 		return false;
 	}
 	
-	TArray<FString> Lines0, Lines;
-	CapabilitiesContent = CapabilitiesContent.Replace(TEXT("\r\n"), TEXT("\n"));
-	CapabilitiesContent.ParseIntoArray(Lines0, TEXT("\n"), true);
-	for (auto& Line : Lines0)
-	{
-		bool bExclude = false;
-		for (auto& CRS : ExcludeCRS)
-		{
-			if (Line.Contains(CRS))
-			{
-				bExclude = true;
-				break;
-			}
-		}
-		if (!bExclude)
-		{
-			Lines.Add(Line);
-		}
-	}
-
-	CapabilitiesContent = FString::Join(Lines, TEXT(""));
+	CapabilitiesContent = CapabilitiesContent.Replace(TEXT("\r\n"), TEXT("")).Replace(TEXT("\n"), TEXT(""));
 
 	FRegexPattern LayerPattern(TEXT("<Layer([^>]*)>\\s*<Name>([^<]*)</Name>\\s*<Title>(.*?)</Title>"));
 	FRegexMatcher LayerMatcher(LayerPattern, CapabilitiesContent);
-
-	Names.Empty();
-	Titles.Empty();
-	Abstracts.Empty();
-	CRSs.Empty();
-	MinXs.Empty();
-	MinYs.Empty();
-	MaxXs.Empty();
-	MaxYs.Empty();
 
 	FString LastCRS = "";
 	double LastMinX = 0;
@@ -154,7 +89,6 @@ bool FOGCProvider::LoadWMSCapabilities(TArray<FString> ExcludeCRS, TFunction<boo
 			Replace(TEXT("]"), TEXT("\\]"));
 
 		if (Names.Contains(Name)) continue;
-		if (NameFilter && !NameFilter(Name)) continue;
 
 		int32 LayerBlockStart = LayerMatcher.GetMatchEnding();
 		int32 NextLayerPos = CapabilitiesContent.Find(TEXT("<Layer"), ESearchCase::IgnoreCase, ESearchDir::FromStart, LayerBlockStart);
@@ -592,7 +526,7 @@ namespace
 	}
 }
 
-bool FOGCProvider::LoadWCSCapabilities(TFunction<bool(FString)> NameFilter)
+bool FOGCProvider::LoadWCSCapabilities()
 {
 	CapabilitiesContent = "";
 	if (!FFileHelper::LoadFileToString(CapabilitiesContent, *CapabilitiesFile))
@@ -624,7 +558,6 @@ bool FOGCProvider::LoadWCSCapabilities(TFunction<bool(FString)> NameFilter)
 
 			const FString Id = ChildText(Summary, TEXT("CoverageId"));
 			if (Id.IsEmpty() || Names.Contains(Id)) continue;
-			if (NameFilter && !NameFilter(Id)) continue;
 
 			// Many servers only give the identifier, which is then also the title
 			FString Title = ChildText(Summary, TEXT("Title"));
@@ -684,63 +617,22 @@ bool FOGCProvider::LoadWCSCapabilities(TFunction<bool(FString)> NameFilter)
 }
 
 // Describes the coverages by groups, to keep the URLs short when a server has many coverages
-void FOGCProvider::DescribeWCSCoverages(int32 StartIndex, TArray<FString> ExcludeCRS, TFunction<void(bool)> OnComplete)
+bool FOGCProvider::DescribeWCSCoverages()
 {
 	constexpr int32 GroupSize = 40;
 
-	if (StartIndex >= Names.Num())
-	{
-		// Remove the coverages in an excluded CRS
-		for (int32 Index = Names.Num() - 1; Index >= 0; Index--)
-		{
-			if (!ExcludeCRS.Contains(CRSs[Index])) continue;
-			Names.RemoveAt(Index);
-			Titles.RemoveAt(Index);
-			Abstracts.RemoveAt(Index);
-			CRSs.RemoveAt(Index);
-			MinXs.RemoveAt(Index);
-			MinYs.RemoveAt(Index);
-			MaxXs.RemoveAt(Index);
-			MaxYs.RemoveAt(Index);
-			XAxisLabels.RemoveAt(Index);
-			YAxisLabels.RemoveAt(Index);
-		}
-		if (OnComplete) OnComplete(!Names.IsEmpty());
-		return;
-	}
-
-	const int32 EndIndex = FMath::Min(StartIndex + GroupSize, Names.Num());
-	TArray<FString> Group;
-	for (int32 Index = StartIndex; Index < EndIndex; Index++) Group.Add(Names[Index]);
-
-	const FString URL = DescribeCoverageURL + TEXT("SERVICE=WCS&VERSION=2.0.1&REQUEST=DescribeCoverage&COVERAGEID=") + FString::Join(Group, TEXT(","));
 	const FString DownloadDir = Directories::DownloadDir();
-	if (DownloadDir.IsEmpty())
-	{
-		if (OnComplete) OnComplete(false);
-		return;
-	}
-	const FString File = FPaths::Combine(DownloadDir, FString::Format(TEXT("describe_coverage_{0}.xsd"), { FTextLocalizationResource::HashString(URL) }));
+	if (DownloadDir.IsEmpty()) return false;
 
-	Download::FromURL(URL, File, true,
-		[this, File, URL, EndIndex, ExcludeCRS, OnComplete](bool bSuccess)
-		{
-			if (!bSuccess)
-			{
-				LCReporter::ShowError(FText::Format(
-					LOCTEXT("FOGCProvider::DescribeWCSCoverages::Download", "Error while downloading {0}."),
-					FText::FromString(URL)
-				));
-				if (OnComplete) OnComplete(false);
-				return;
-			}
-			if (!LoadWCSDescriptions(File))
-			{
-				if (OnComplete) OnComplete(false);
-				return;
-			}
-			DescribeWCSCoverages(EndIndex, ExcludeCRS, OnComplete);
-		});
+	for (int32 StartIndex = 0; StartIndex < Names.Num(); StartIndex += GroupSize)
+	{
+		const TArray<FString> Group(&Names[StartIndex], FMath::Min(GroupSize, Names.Num() - StartIndex));
+		const FString URL = DescribeCoverageURL + TEXT("SERVICE=WCS&VERSION=2.0.1&REQUEST=DescribeCoverage&COVERAGEID=") + FString::Join(Group, TEXT(","));
+		const FString File = FPaths::Combine(DownloadDir, FString::Format(TEXT("describe_coverage_{0}.xsd"), { FTextLocalizationResource::HashString(URL) }));
+
+		if (!DownloadOrShowError(URL, File) || !LoadWCSDescriptions(File)) return false;
+	}
+	return true;
 }
 
 bool FOGCProvider::LoadWCSDescriptions(const FString& File)

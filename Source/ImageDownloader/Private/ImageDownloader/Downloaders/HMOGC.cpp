@@ -158,11 +158,11 @@ bool HMOGC::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		[this, DownloadURLs, Bounds, FileNames, bGeoTiff, &OutputFilesQueue](int i)
 		{
 			const FString FileName = FPaths::Combine(DownloadDir, FileNames[i]);
-			if (!Download::SynchronousFromURL(DownloadURLs[i], FileName, bIsUserInitiated)) return false;
+			if (!Download::SynchronousFromURL(DownloadURLs[i], FileName)) return false;
 
 			if (!bGeoTiff || !GDALInterface::HasCRS(FileName))
 			{
-				const FString FileNameTiff = FPaths::GetBaseFilename(FileName) + TEXT(".tif");
+				const FString FileNameTiff = FPaths::GetBaseFilename(FileName, false) + TEXT("_georeferenced.tif");
 				if (!GDALInterface::AddGeoreference(FileName, FileNameTiff, OGC_CRS, Bounds[i].X, Bounds[i].Y, Bounds[i].Z, Bounds[i].W)) return false;
 				OutputFilesQueue.Enqueue(FileNameTiff);
 			}

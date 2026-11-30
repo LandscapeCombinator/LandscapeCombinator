@@ -95,7 +95,7 @@ bool HMXYZ::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		bEnableParallelDownload,
 		NumTiles,
 
-		[this, bShowedDialog, NumTiles, &OutputFilesQueue](int i)
+		[this, bShowedDialog, &OutputFilesQueue](int i)
 		{
 			int X = i % (MaxX - MinX + 1) + MinX;
 			int Y = i / (MaxX - MinX + 1) + MinY;
@@ -110,7 +110,7 @@ bool HMXYZ::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 
 			FString FileName = FString::Format(TEXT("{0}_x{1}_y{2}"), { Name, XOffset, YOffset });
 
-			if (!Download::SynchronousFromURL(ReplacedURL, DownloadFile, bIsUserInitiated && NumTiles < 20)) return false;
+			if (!Download::SynchronousFromURL(ReplacedURL, DownloadFile)) return false;
 			
 			FString DecodedFile = DownloadFile;
 

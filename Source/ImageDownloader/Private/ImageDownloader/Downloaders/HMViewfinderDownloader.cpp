@@ -55,7 +55,7 @@ bool HMViewfinderDownloader::OnFetch(FString InputCRS, TArray<FString> InputFile
 			FString ExtractionDir = FPaths::Combine(ImageDownloaderDir, MegaTile);
 			FString URL = FString::Format(TEXT("{0}{1}.zip"), { BaseURL, MegaTile });
 
-			if (!Download::SynchronousFromURL(URL, ZipFile, bIsUserInitiated)) return false;
+			if (!Download::SynchronousFromURL(URL, ZipFile)) return false;
 			FString ExtractParams = FString::Format(TEXT("x -aos \"{0}\" -o\"{1}\""), { ZipFile, ExtractionDir });
 
 			if (!Console::ExecProcess(TEXT("7z"), *ExtractParams)) return false;
