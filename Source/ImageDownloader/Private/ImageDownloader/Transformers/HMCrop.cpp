@@ -102,6 +102,12 @@ bool HMCrop::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		double North = FMath::Min(FileCoordinates[3], BoundingNorth);
 		double East = FMath::Min(FileCoordinates[1], BoundingEast);
 
+		if (South >= North || West >= East)
+		{
+			UE_LOG(LogImageDownloader, Log, TEXT("Skipping %s: it does not overlap the cropping bounds"), *InputFile);
+			continue;
+		}
+
 		OutputFiles.Add(CroppedFile);
 	
 		TArray<FString> Args;
@@ -115,6 +121,12 @@ bool HMCrop::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		Args.Add(FString::SanitizeFloat(South));
 
 		if (!GDALInterface::Translate(InputFile, CroppedFile, Args)) return false;
+	}
+
+	if (OutputFiles.Num() == 0)
+	{
+		LCReporter::ShowError(LOCTEXT("HMCrop::NoOverlap", "None of the files overlap the cropping bounds."));
+		return false;
 	}
 
 	return true;
