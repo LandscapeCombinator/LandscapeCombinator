@@ -710,8 +710,7 @@ void ALevelCoordinates::CreateWorldMapFromFile(FString Path)
 	}
 
 	FVector4d Coordinates;
-	ADecalActor* DecalActor = UDecalCoordinates::CreateDecal(GetWorld(), Material, Path, Coordinates);
-	if (!IsValid(DecalActor)) return;
+	if (!UDecalCoordinates::CreateDecal(GetWorld(), Material, Path, Coordinates).IsValid()) return;
 
 	AStaticMeshActor* PlaneActor = GetWorld()->SpawnActor<AStaticMeshActor>();
 #if WITH_EDITOR

@@ -119,24 +119,31 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 		return BindImagesToMaterialLayer(GlobalCoordinates, DownloadedImages, bIsUserInitiated);
 	}
 
-	ALevelCoordinates* Body = nullptr;
-	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &Body]() {
-		if (!WeakThis.IsValid()) return false;
-		Body = ALevelCoordinates::GetBoundBody(WeakThis.Get());
+	TWeakObjectPtr<UWorld> World;
+	TWeakObjectPtr<UMaterialInterface> Material;
+	TWeakObjectPtr<ALevelCoordinates> Body;
+	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &World, &Material, &Body]() {
+		ALandscapeTexturer* Self = WeakThis.Get();
+		if (!Self) return false;
+		World = Self->GetWorld();
+		Material = Self->DecalMaterial.Get();
+		Body = ALevelCoordinates::GetBoundBody(Self);
 		return true;
 	}))
 	{
 		return false;
 	}
-	TArray<ADecalActor*> NewDecals = UDecalCoordinates::CreateDecals(GetWorld(), DecalMaterial, DownloadedImages, Body);
+	const TArray<TWeakObjectPtr<ADecalActor>> NewDecals = UDecalCoordinates::CreateDecals(World, Material, DownloadedImages, Body);
 
 	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &NewDecals, &OutObjects, SpawnedActorsPathOverride](){
 		ALandscapeTexturer* Self = WeakThis.Get();
 		if (!IsValid(Self)) return false;
 		Self->Modify();
-		Self->DecalActors.Append(NewDecals);
-		for (auto &DecalActor : NewDecals)
+		for (const TWeakObjectPtr<ADecalActor>& WeakDecalActor : NewDecals)
 		{
+			ADecalActor* DecalActor = WeakDecalActor.Get();
+			if (!DecalActor) continue;
+			Self->DecalActors.Add(DecalActor);
 			ALevelCoordinates::InheritBody(DecalActor, Self);
 #if WITH_EDITOR
 			ULCBlueprintLibrary::SetFolderPath2(DecalActor, SpawnedActorsPathOverride, Self->SpawnedActorsPath);
@@ -152,7 +159,7 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 
 	if (bIsUserInitiated)
 	{
-		Concurrency::RunOnGameThreadAndWait([this, &NewDecals](){
+		Concurrency::RunOnGameThreadAndWait([&NewDecals](){
 			if (NewDecals.Num() > 0)
 			{
 				LCReporter::ShowInfo(
@@ -188,49 +195,59 @@ bool ALandscapeTexturer::BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates
 		return false;
 	}
 
-	TArray<AActor*> Targets;
-	Concurrency::RunOnGameThreadAndWait([this, &Targets, bIsUserInitiated]() {
-		Targets = MaterialTargetSelection.GetAllActors(GetWorld(), bIsUserInitiated);
-		return true;
-	});
-
-	RemoveMaterialBindings();
-	Concurrency::RunOnGameThreadAndWait([this]() {
-		Modify();
-		LayerTextures.Empty();
-		return true;
-	});
-
-	const bool bSphere = GlobalCoordinates->IsSphere();
-	const FString KeyBase = ULCMaterialBinding::GetSourceKeyOf(this);
-
 	const TWeakObjectPtr<ALandscapeTexturer> WeakThis(this);
 	const TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates(GlobalCoordinates.Get());
+
+	bool bSphere = false;
+	TArray<TWeakObjectPtr<AActor>> Targets;
+	if (!Concurrency::RunOnGameThreadAndWait([&]() {
+		ALandscapeTexturer* Self = WeakThis.Get();
+		if (!Self || !WeakCoordinates.IsValid()) return false;
+		bSphere = WeakCoordinates->IsSphere();
+		for (AActor* Target : Self->MaterialTargetSelection.GetAllActors(Self->GetWorld(), bIsUserInitiated)) Targets.Add(Target);
+		Self->RemoveMaterialBindings();
+		Self->Modify();
+		Self->LayerTextures.Empty();
+		return true;
+	}))
+	{
+		return false;
+	}
 
 	for (int32 i = 0; i < Images.Num(); i++)
 	{
 		if (!IsStillAlive(WeakThis, WeakCoordinates, true)) return false;
 
 		FVector4d Bounds, WorldBounds;
-		if (!UDecalCoordinates::ReprojectImage(Images[i], GlobalCoordinates, Bounds, WorldBounds)) return false;
+		if (!UDecalCoordinates::ReprojectImage(Images[i], WeakCoordinates, Bounds, WorldBounds)) return false;
 
-		UTexture2D* Texture = UDecalCoordinates::CreateTextureFromImage(
-			UDecalCoordinates::ReprojectedPath(Images[i]), this, FString::Printf(TEXT("T_%s_%d"), *GetActorNameOrLabel(), i)
-		);
-		if (!IsValid(Texture)) return false;
-
-		Concurrency::RunOnGameThreadAndWait([this, Texture]() {
-			LayerTextures.Add(Texture);
-			return true;
-		});
+		int Width, Height;
+		TArray<FColor> Colors;
+		if (!UDecalCoordinates::ReadTextureColors(UDecalCoordinates::ReprojectedPath(Images[i]), Width, Height, Colors)) return false;
 
 		const FVector2D BoundsMin = bSphere ? FVector2D(Bounds[0], Bounds[2]) : FVector2D(WorldBounds[0], WorldBounds[3]);
 		const FVector2D BoundsMax = bSphere ? FVector2D(Bounds[1], Bounds[3]) : FVector2D(WorldBounds[1], WorldBounds[2]);
-		const FName LayerName = i == 0 ? SatelliteLayerName : FName(*FString::Printf(TEXT("%s_%d"), *SatelliteLayerName.ToString(), i));
 
-		for (AActor* Target : Targets)
+		if (!Concurrency::RunOnGameThreadThrottledAndWait([&]() {
+			ALandscapeTexturer* Self = WeakThis.Get();
+			if (!Self) return false;
+
+			UTexture2D* Texture = UDecalCoordinates::CreateDecalTexture(
+				Width, Height, Colors, Self, FString::Printf(TEXT("T_%s_%d"), *Self->GetActorNameOrLabel(), i), true
+			);
+			if (!IsValid(Texture)) return false;
+			Self->LayerTextures.Add(Texture);
+
+			const FString SourceKey = FString::Printf(TEXT("%s_%d"), *ULCMaterialBinding::GetSourceKeyOf(Self), i);
+			const FName LayerName = i == 0 ? Self->SatelliteLayerName : FName(*FString::Printf(TEXT("%s_%d"), *Self->SatelliteLayerName.ToString(), i));
+			for (const TWeakObjectPtr<AActor>& Target : Targets)
+			{
+				if (!ULCMaterialBinding::BindTexture(Target.Get(), SourceKey, LayerName, Texture, BoundsMin, BoundsMax)) return false;
+			}
+			return true;
+		}))
 		{
-			if (!ULCMaterialBinding::BindTexture(Target, FString::Printf(TEXT("%s_%d"), *KeyBase, i), LayerName, Texture, BoundsMin, BoundsMax)) return false;
+			return false;
 		}
 	}
 
@@ -253,6 +270,9 @@ bool ALandscapeTexturer::ApplyToBodySphere(TObjectPtr<UGlobalCoordinates> Global
 		}
 		return false;
 	}
+
+	const TWeakObjectPtr<ALandscapeTexturer> WeakThis(this);
+	const TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates(GlobalCoordinates.Get());
 
 	const FString& Image = DownloadedImages[0];
 	const FString Reprojected = FPaths::GetPath(Image) / (FPaths::GetBaseFilename(Image) + "-sphere.tif");
@@ -279,6 +299,8 @@ bool ALandscapeTexturer::ApplyToBodySphere(TObjectPtr<UGlobalCoordinates> Global
 	}
 
 	return Concurrency::RunOnGameThreadAndWait([&]() {
+		if (!WeakThis.IsValid() || !WeakCoordinates.IsValid()) return false;
+
 		static const FName SphereTag("LCBodySphere");
 		ALevelCoordinates* Body = ALevelCoordinates::GetBoundBody(this);
 

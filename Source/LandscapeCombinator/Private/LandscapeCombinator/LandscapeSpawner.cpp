@@ -597,15 +597,17 @@ bool ALandscapeSpawner::SpawnLandscape(FName SpawnedActorsPathOverride, bool bIs
 			TArray<FString> DownloadedImages;
 			FString ImagesCRS;
 			if (!DecalDownloader->DownloadImages(bIsUserInitiated, false, GlobalCoordinates, DownloadedImages, ImagesCRS)) return false;
-			TArray<ADecalActor*> NewDecals = UDecalCoordinates::CreateDecals(GetWorld(), DecalMaterial, DownloadedImages);
-			DecalActors.Append(NewDecals);
+			const TArray<TWeakObjectPtr<ADecalActor>> NewDecals = UDecalCoordinates::CreateDecals(GetWorld(), DecalMaterial.Get(), DownloadedImages);
+for (const TWeakObjectPtr<ADecalActor>& Decal : NewDecals) DecalActors.Add(Decal.Get());
 
 #if WITH_EDITOR
 			Concurrency::RunOnGameThreadThrottledAndWait([this, &NewDecals, SpawnedActorsPathOverride]() {
-				for (auto &DecalActor : NewDecals)
+				for (const TWeakObjectPtr<ADecalActor>& WeakDecalActor : NewDecals)
 				{
-					if (IsValid(DecalActor) && IsValid(DecalActor->GetDecal()))
+					ADecalActor* DecalActor = WeakDecalActor.Get();
+					if (DecalActor && IsValid(DecalActor->GetDecal()))
 					{
+						DecalActors.Add(DecalActor);
 						ULCBlueprintLibrary::SetFolderPath2(DecalActor, SpawnedActorsPathOverride, SpawnedActorsPath);
 						ALevelCoordinates::InheritBody(DecalActor, this);
 						DecalActor->GetDecal()->Modify();
