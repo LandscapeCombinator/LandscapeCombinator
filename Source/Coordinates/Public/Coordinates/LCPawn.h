@@ -11,6 +11,7 @@ class UGlobalCoordinates;
 class UEnhancedInputComponent;
 class UInputAction;
 class UInputMappingContext;
+struct FInputActionValue;
 
 UCLASS(Config = Game)
 class COORDINATES_API ALCPawn : public ADefaultPawn
@@ -50,4 +51,6 @@ private:
 	UGlobalCoordinates* GetSphereCoordinates() const;
 	ALevelCoordinates* FindNearestSphereBody() const;
 	void ScaleSpeed(float Factor);
+	void HandleAxis(const FInputActionValue& Value, TFunction<void(float)> Handler);
+	void HandleLook(const FInputActionValue& Value);
 };
