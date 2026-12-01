@@ -495,6 +495,17 @@ bool GDALInterface::GetMinMax(FVector2D &MinMax, TArray<FString> Files)
 	return true;
 }
 
+bool GDALInterface::HasValuesBelow(const FString &File, double Threshold)
+{
+	GDALDataset *Dataset = (GDALDataset *)GDALOpen(TCHAR_TO_UTF8(*File), GA_ReadOnly);
+	if (!Dataset) return false;
+
+	double MinMax[2];
+	const bool bBelow = GDALComputeRasterMinMax(Dataset->GetRasterBand(1), false, MinMax) == CE_None && MinMax[0] < Threshold;
+	GDALClose(Dataset);
+	return bBelow;
+}
+
 FString GDALInterface::GetColorInterpretation(const FString &File)
 {
 	GDALDataset *Dataset = (GDALDataset *)GDALOpen(TCHAR_TO_UTF8(*File), GA_ReadOnly);

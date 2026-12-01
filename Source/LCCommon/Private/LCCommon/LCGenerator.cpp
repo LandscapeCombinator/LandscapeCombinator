@@ -68,14 +68,34 @@ static TArray<FTile> GetTilesAround(const FTile& Center, int Distance, bool bGeo
 	return Tiles;
 }
 
+static double GetGroundAltitudeCm(const ULCPositionBasedGeneration* PBG, const FLCGenerationPosition& Position)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GetGroundAltitudeCm");
+	const double RayHalfLengthCm = 10000000.0;
+	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(PBG->GetOwner(), false);
+	if (!UGlobalCoordinates::IsSphere(GlobalCoordinates)) return 0;
+	const FVector Surface = GlobalCoordinates->ToWorld(Position.Longitude, Position.Latitude);
+	const FVector Ray = GlobalCoordinates->Up(Surface) * RayHalfLengthCm;
+
+	TArray<FHitResult> Hits;
+	PBG->GetWorld()->LineTraceMultiByObjectType(Hits, Surface + Ray, Surface - Ray, FCollisionObjectQueryParams(ECC_WorldStatic));
+	for (const FHitResult& Hit : Hits)
+	{
+		const AActor* Actor = Hit.GetActor();
+		if (Actor && Actor->ActorHasTag(PBG->GroundTag)) return RayHalfLengthCm - Hit.Distance;
+	}
+	return 0;
+}
+
 static bool GetWantedTiles(const ULCPositionBasedGeneration* PBG, TSet<FTile>& OutTiles, FText& OutError)
 {
 	TArray<FLCGenerationPosition> Positions;
 	if (!GetPositions(PBG, Positions, OutError)) return false;
 
+	const bool bFromGround = !PBG->GroundTag.IsNone() && (PBG->MinGenerationAltitudeKm > 0 || PBG->MaxGenerationAltitudeKm > 0);
 	for (const FLCGenerationPosition& Position : Positions)
 	{
-		const double AltitudeKm = Position.AltitudeCm / 100000.0;
+		const double AltitudeKm = (Position.AltitudeCm - (bFromGround ? GetGroundAltitudeCm(PBG, Position) : 0.0)) / 100000.0;
 		if (PBG->MaxGenerationAltitudeKm > 0 && AltitudeKm > PBG->MaxGenerationAltitudeKm) continue;
 		if (PBG->MinGenerationAltitudeKm > 0 && AltitudeKm < PBG->MinGenerationAltitudeKm) continue;
 		OutTiles.Append(GetTilesAround(GetTileAt(Position, PBG->ZoomLevel, PBG->bGeodeticTiles), PBG->GenerateAllTilesAtDistance, PBG->bGeodeticTiles));

@@ -58,6 +58,7 @@ public:
 	static bool ConvertCoordinates(FVector4d& OriginalCoordinates, bool bCrop, FVector4d& NewCoordinates, OGRSpatialReference InRs, OGRSpatialReference OutRs);
 	static bool GetPixels(FIntPoint &Pixels, FString File);
 	static bool GetMinMax(FVector2D &MinMax, TArray<FString> Files);
+	static bool HasValuesBelow(const FString &File, double Threshold);
 	static bool ConvertToPNG(FString SourceFile, FString TargetFile, int MinAltitude, int MaxAltitude, int PrecisionPercent, bool bHideNoDataFlag);
 	static bool ConvertToPNG(FString SourceFile, FString TargetFile, bool bHideNoDataFlag);
 	static bool ChangeResolution(FString SourceFile, FString TargetFile, int PrecisionPercent, FString ResamplingMethod);
