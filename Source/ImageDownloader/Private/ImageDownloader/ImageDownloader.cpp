@@ -597,7 +597,7 @@ HMFetcher* UImageDownloader::CreateFetcher(
 
 #endif
 
-	const bool bCropFollowing = AllowsParametersSelection() && (bCropFollowingParametersSelection || bCropToGeodeticTile) && !((ImageSourceKind == EImageSourceKind::LocalFolder || ImageSourceKind == EImageSourceKind::LocalFile) && ManualParametersSelection());
+	const bool bCropFollowing = CropsFollowingParametersSelection();
 
 	if (bCropCoordinates || bCropToGeodeticTile)
 	{
@@ -793,6 +793,12 @@ void UImageDownloader::SetSourceParameters()
 bool UImageDownloader::AllowsParametersSelection()
 {
 	return IsOGC() || (IsXYZ() && bGeoreferenceSlippyTiles) || ImageSourceKind == EImageSourceKind::Napoli || ImageSourceKind == EImageSourceKind::LocalFolder || ImageSourceKind == EImageSourceKind::LocalFile;
+}
+
+bool UImageDownloader::CropsFollowingParametersSelection()
+{
+	const bool bLocalSource = ImageSourceKind == EImageSourceKind::LocalFolder || ImageSourceKind == EImageSourceKind::LocalFile;
+	return AllowsParametersSelection() && (bCropFollowingParametersSelection || bCropToGeodeticTile) && !(bLocalSource && ManualParametersSelection());
 }
 
 bool UImageDownloader::CanAutoSetResolution()
