@@ -13,6 +13,7 @@
 #include "Logging/StructuredLog.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/EngineVersionComparison.h"
 #include "Engine/World.h"
 #include "Engine/Engine.h"
@@ -57,6 +58,8 @@ TObjectPtr<UBuildingConfiguration> FWeightedBuildingConfiguration::GetRandomBuil
 	if (0 <= Index && Index < Candidates.Num()) return Candidates[Index].BuildingConfiguration;
 	else return nullptr;
 }
+
+std::atomic<int32> ABuildingsFromSplines::NumGenerating = 0;
 
 ABuildingsFromSplines::ABuildingsFromSplines()
 {
@@ -106,33 +109,40 @@ bool ABuildingsFromSplines::GenerateBuildings(FName SpawnedActorsPathOverride, b
 		if (!Execute_Cleanup(this, !bIsUserInitiated)) return false;
 	}
 
-	TSet<TObjectPtr<USplineComponent>> SplineComponents;
-	
+	TArray<TWeakObjectPtr<USplineComponent>> NewSplines;
+
 	if (!Concurrency::RunOnGameThreadAndWait([&]() {
 		if (!IsValid(GetWorld())) return false;
-		SplineComponents = ULCBlueprintLibrary::FindSplineComponents(GetWorld(), bIsUserInitiated, SplinesTag, SplineComponentsTag);
+		const auto SplineComponents = ULCBlueprintLibrary::FindSplineComponents(GetWorld(), bIsUserInitiated, SplinesTag, SplineComponentsTag);
+		UE_LOG(LogBuildingsFromSplines, Log, TEXT("Found %d spline components to create buildings"), SplineComponents.Num());
+
+		for (USplineComponent* SplineComponent : SplineComponents)
+		{
+			if (!bSkipExistingBuildings || !ProcessedSplines.Contains(SplineComponent)) NewSplines.Add(SplineComponent);
+		}
 		return true;
 	}))
 		return false; // fail silently because the world has ended
 
 	if (!IsValid(GetWorld())) return false; // fail silently because the world has ended
-	
-	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false);
 
-	const int NumComponents = SplineComponents.Num();
-	UE_LOG(LogBuildingsFromSplines, Log, TEXT("Found %d spline components to create buildings"), NumComponents);
+	TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false).Get();
+	TWeakObjectPtr<ABuildingsFromSplines> WeakThis(this);
 
-	for (TObjectPtr<USplineComponent> SplineComponent : SplineComponents)
+	NumGenerating++;
+	ON_SCOPE_EXIT { NumGenerating--; };
+
+	const bool bContinue = bContinueDespiteErrors;
+	std::atomic<bool> bStop = false;
+	const bool bSuccess = Concurrency::RunManyAndWait<TWeakObjectPtr<USplineComponent>>(NewSplines, [&](TWeakObjectPtr<USplineComponent> WeakSpline)
 	{
-		if (bSkipExistingBuildings && ProcessedSplines.Contains(SplineComponent)) continue;
+		if (bStop) return false;
+		if (GenerateBuilding(WeakThis, WeakSpline, WeakCoordinates, SpawnedActorsPathOverride)) return true;
+		if (!bContinue) bStop = true;
+		return false;
+	}, IsInGameThread() ? 1 : FMath::Max(1, MaxParallelBuildings));
 
-		if (GenerateBuilding(SplineComponent, GlobalCoordinates, SpawnedActorsPathOverride, bIsUserInitiated))
-			ProcessedSplines.Add(SplineComponent);
-		else if (!bContinueDespiteErrors)
-			return false;
-	}
-
-	return true;
+	return bSuccess || bContinue;
 }
 
 void ABuildingsFromSplines::ClearBuildings()
@@ -140,10 +150,37 @@ void ABuildingsFromSplines::ClearBuildings()
 	Execute_Cleanup(this, false);
 }
 
-bool ABuildingsFromSplines::GenerateBuilding(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated)
+bool ABuildingsFromSplines::GenerateBuilding(TWeakObjectPtr<ABuildingsFromSplines> WeakThis, TWeakObjectPtr<USplineComponent> WeakSpline, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FName SpawnedActorsPathOverride)
 {
-	TWeakObjectPtr<ABuildingsFromSplines> WeakThis(this);
+	TSharedRef<TWeakObjectPtr<ABuilding>, ESPMode::ThreadSafe> Building = MakeShared<TWeakObjectPtr<ABuilding>, ESPMode::ThreadSafe>();
 
+	auto MarkProcessed = [WeakThis, WeakSpline]()
+	{
+		if (WeakThis.IsValid() && WeakSpline.IsValid()) WeakThis->ProcessedSplines.Add(WeakSpline.Get());
+	};
+
+	const bool bSpawned = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, WeakSpline, WeakCoordinates, SpawnedActorsPathOverride, Building, MarkProcessed]() {
+		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld()) || !WeakSpline.IsValid()) return false; // fail silently, the game has probably ended
+		if (!WeakThis->SpawnBuilding(WeakSpline.Get(), WeakCoordinates.Get(), SpawnedActorsPathOverride, *Building)) return false;
+		if (Building->IsExplicitlyNull()) MarkProcessed();
+		return true;
+	});
+
+	if (bSpawned && (Building->IsExplicitlyNull() || ABuilding::BuildAndFinish(*Building, SpawnedActorsPathOverride, MarkProcessed))) return true;
+
+	const bool bDestroyed = bSpawned && !Building->IsValid();
+	AsyncTask(ENamedThreads::GameThread, [WeakThis, Building]()
+	{
+		ABuilding* FailedBuilding = Building->Get();
+		if (!FailedBuilding) return;
+		if (WeakThis.IsValid()) WeakThis->Buildings.Remove(FailedBuilding);
+		FailedBuilding->Destroy();
+	});
+	return bDestroyed;
+}
+
+bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, FName SpawnedActorsPathOverride, TWeakObjectPtr<ABuilding>& OutBuilding)
+{
 	int NumPoints = SplineComponent->GetNumberOfSplinePoints();
 	if (NumPoints <= 1)
 	{
@@ -183,51 +220,48 @@ bool ABuildingsFromSplines::GenerateBuilding(USplineComponent* SplineComponent, 
 
 	const FRotator SpawnRotator = (Alignment * RotatorForLargestSegment.Quaternion()).Rotator();
 	const double AreaInSquareMeters = FMath::Abs(SignedArea) / 10000;
-	ABuilding* Building = nullptr;
-	
-	return Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, &Building, &Location, &SpawnRotator, &SpawnedActorsPathOverride, NumPoints, SplineComponent, AreaInSquareMeters]() -> bool
+
+	ABuilding* Building = GetWorld()->SpawnActor<ABuilding>(Location, SpawnRotator);
+	if (!IsValid(Building))
 	{
-		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false; // fail silently, the game has probably ended
-		Building = WeakThis->GetWorld()->SpawnActor<ABuilding>(Location, SpawnRotator);
-		if (!IsValid(Building))
-		{
-			LCReporter::ShowError(
-				LOCTEXT("CannotSpawnBuilding", "Internal Error: Cannot Spawn Building")
-			);
-			return false;
-		}
+		LCReporter::ShowError(
+			LOCTEXT("CannotSpawnBuilding", "Internal Error: Cannot Spawn Building")
+		);
+		return false;
+	}
 
-		ALevelCoordinates::InheritBody(Building, WeakThis.Get());
+	ALevelCoordinates::InheritBody(Building, this);
 
 #if WITH_EDITOR
-		ULCBlueprintLibrary::SetFolderPath2(Building, SpawnedActorsPathOverride, WeakThis->SpawnedActorsPath);
+	ULCBlueprintLibrary::SetFolderPath2(Building, SpawnedActorsPathOverride, SpawnedActorsPath);
 #endif
 
-		WeakThis->Buildings.Add(Building);
+	Buildings.Add(Building);
 
-		UOSMUserData *SplineOSMUserData = Cast<UOSMUserData>(SplineComponent->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
-		Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(WeakThis->BuildingConfigurations, SplineOSMUserData, AreaInSquareMeters);
+	UOSMUserData *SplineOSMUserData = Cast<UOSMUserData>(SplineComponent->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
+	Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(BuildingConfigurations, SplineOSMUserData, AreaInSquareMeters);
 
-		Building->SplineComponent->ClearSplinePoints();
-		for (int i = 0; i < NumPoints; i++)
-		{
-			Building->SplineComponent->AddSplinePoint(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World), ESplineCoordinateSpace::World, false);
-			Building->SplineComponent->SetSplinePointType(i, SplineComponent->GetSplinePointType(i), false);
-		}
-		Building->SplineComponent->UpdateSpline();
-		
-		if (IsValid(SplineOSMUserData) && Building->GetRootComponent())
-		{
-			UOSMUserData *BuildingOSMUserData = NewObject<UOSMUserData>(Building->GetRootComponent());
-			BuildingOSMUserData->Fields = SplineOSMUserData->Fields;
-			Building->GetRootComponent()->AddAssetUserData(BuildingOSMUserData);
-		}
+	Building->SplineComponent->ClearSplinePoints();
+	for (int i = 0; i < NumPoints; i++)
+	{
+		Building->SplineComponent->AddSplinePoint(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World), ESplineCoordinateSpace::World, false);
+		Building->SplineComponent->SetSplinePointType(i, SplineComponent->GetSplinePointType(i), false);
+	}
+	Building->SplineComponent->UpdateSpline();
+	
+	if (IsValid(SplineOSMUserData) && Building->GetRootComponent())
+	{
+		UOSMUserData *BuildingOSMUserData = NewObject<UOSMUserData>(Building->GetRootComponent());
+		BuildingOSMUserData->Fields = SplineOSMUserData->Fields;
+		Building->GetRootComponent()->AddAssetUserData(BuildingOSMUserData);
+	}
 
 #if WITH_EDITOR
-		Building->SetIsSpatiallyLoaded(WeakThis->bBuildingsSpatiallyLoaded);
+	Building->SetIsSpatiallyLoaded(bBuildingsSpatiallyLoaded);
 #endif
-		return Building->GenerateBuilding_Internal(SpawnedActorsPathOverride);
-	});
+
+	OutBuilding = Building;
+	return Building->PrepareBuilding();
 }
 
 #if WITH_EDITOR

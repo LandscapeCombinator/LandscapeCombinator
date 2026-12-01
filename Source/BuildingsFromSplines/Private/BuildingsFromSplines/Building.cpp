@@ -23,6 +23,7 @@
 #include "GeometryScript/MeshMaterialFunctions.h"
 #include "GeometryScript/MeshPolygroupFunctions.h"
 #include "GeometryScript/MeshQueryFunctions.h"
+#include "GeometryScript/MeshSelectionFunctions.h"
 #include "GeometryScript/MeshBasicEditFunctions.h"
 #include "GeometryScript/MeshNormalsFunctions.h"
 #include "GeometryScript/MeshBooleanFunctions.h"
@@ -34,6 +35,9 @@
 #include "GeometryScript/PolygonFunctions.h"
 #include "Logging/StructuredLog.h"
 #include "Polygon2.h"
+#include "Misc/ScopeLock.h"
+#include "UObject/GarbageCollection.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Algo/Reverse.h"
 #include "Stats/Stats.h"
 #include "Kismet/KismetSystemLibrary.h"
@@ -137,10 +141,13 @@ ABuilding::ABuilding() : AActor()
 
 bool ABuilding::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ABuilding::Cleanup");
+	FScopeLock Lock(&GeometryLock);
+
 	Modify();
 
 	if (!DeleteGeneratedObjects(bSkipPrompt)) return false;
+	bPrepared = false;
 
 	TArray<AActor*> AttachedActors;
 	GetAttachedActors(AttachedActors);
@@ -155,9 +162,6 @@ bool ABuilding::Cleanup_Implementation(bool bSkipPrompt)
 		DynamicMeshComponent->SetNumMaterials(0);
 		DynamicMeshComponent->GetDynamicMesh()->Reset();
 	}
-
-	if (IsValid(ScratchWallMesh))
-		ScratchWallMesh->Reset();
 
 	if (IsValid(BaseClockwiseSplineComponent))
 		BaseClockwiseSplineComponent->ClearSplinePoints();
@@ -183,6 +187,15 @@ void ABuilding::Destroyed()
 {
 	Execute_Cleanup(this, true);
 	Super::Destroyed();
+}
+
+void ABuilding::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	{
+		FScopeLock Lock(&GeometryLock);
+		bPrepared = false;
+	}
+	Super::EndPlay(EndPlayReason);
 }
 
 void ABuilding::ComputeBaseVertices()
@@ -472,11 +485,11 @@ void ABuilding::DeflateFrames(TArray<FTransform> Frames, TArray<FVector2D>& OutO
 	return;
 }
 
-static void ProjectWallUVs(UDynamicMesh* Mesh, const FVector2D& WallDirection)
+static void ProjectWallUVs(UDynamicMesh* Mesh, const FVector2D& WallDirection, const FGeometryScriptMeshSelection& Selection = FGeometryScriptMeshSelection())
 {
 	const FRotator WallYaw(0, FMath::RadiansToDegrees(FMath::Atan2(WallDirection.Y, WallDirection.X)), 0);
 	UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(
-		Mesh, 0, FTransform(WallYaw, FVector::ZeroVector, FVector(100, 100, 100)), FGeometryScriptMeshSelection()
+		Mesh, 0, FTransform(WallYaw, FVector::ZeroVector, FVector(100, 100, 100)), Selection
 	);
 }
 
@@ -497,23 +510,12 @@ void ABuilding::AppendAlongSpline(UDynamicMesh* TargetMesh, bool bInternalWall, 
 		return;
 	}
 
-	/* Reuse ScratchWallMesh instead of allocating a new UDynamicMesh per wall piece */
-
-	if (!IsValid(ScratchWallMesh))
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/NewObject");
-		ScratchWallMesh = NewObject<UDynamicMesh>(this);
-	}
-	else
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/ResetScratch");
-		ScratchWallMesh->Reset();
-	}
+	UDynamicMesh* WallMesh = AcquireScratchMesh();
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/AppendSimpleExtrudePolygon");
 		UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
-			ScratchWallMesh,
+			WallMesh,
 			FGeometryScriptPrimitiveOptions(),
 			FTransform(FVector(0, 0, ZOffset)),
 			Polygon,
@@ -525,7 +527,7 @@ void ABuilding::AppendAlongSpline(UDynamicMesh* TargetMesh, bool bInternalWall, 
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/RemapMaterialIDs");
-		UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(ScratchWallMesh, 0, MaterialID);
+		UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(WallMesh, 0, MaterialID);
 	}
 
 	/* Project UVs from position (box rotated to the wall direction) so all pieces of a wall share the same mapping */
@@ -534,15 +536,17 @@ void ABuilding::AppendAlongSpline(UDynamicMesh* TargetMesh, bool bInternalWall, 
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/UVBoxProjection");
 
 		const FVector Tangent = BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(BeginDistance + Length / 2, ESplineCoordinateSpace::Local);
-		ProjectWallUVs(ScratchWallMesh, FVector2D(Tangent));
+		ProjectWallUVs(WallMesh, FVector2D(Tangent));
 	}
 
-	/* Add ScratchWallMesh to our TargetMesh */
+	/* Add WallMesh to our TargetMesh */
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendAlongSpline/AppendMesh");
-		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, ScratchWallMesh, FTransform(), true);
+		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, WallMesh, FTransform(), true);
 	}
+
+	ReleaseScratchMesh(WallMesh);
 }
 
 static bool FindCapPolygroups(UDynamicMesh* Mesh, int& OutBottomID, int& OutTopID)
@@ -588,23 +592,12 @@ bool ABuilding::AppendFloors(UDynamicMesh* TargetMesh)
 
 	/* Create one floor tile in FloorMesh */
 
-	TObjectPtr<UDynamicMesh> FloorMesh = nullptr;
-	
-	if (!Concurrency::RunOnGameThreadAndWait([this, &FloorMesh]() {
-		FloorMesh = NewObject<UDynamicMesh>(this);
-		return IsValid(FloorMesh);
-	}))
-	{
-		LCReporter::ShowError(
-			LOCTEXT("NewObjectError", "Internal Error: Could not create new object")
-		);
-		return false;
-	}
+	UDynamicMesh* FloorMesh = AcquireScratchMesh();
 
 	if (BaseVertices2D.Num() < 3)
 	{
 		UE_LOG(LogBuildingsFromSplines, Warning, TEXT("%s has only %d base vertices, skipping its floors"), *GetName(), BaseVertices2D.Num());
-		FloorMesh->MarkAsGarbage();
+		ReleaseScratchMesh(FloorMesh);
 		return true;
 	}
 	UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(FloorMesh, FGeometryScriptPrimitiveOptions(), FTransform(), BaseVertices2D, 1);
@@ -723,7 +716,7 @@ bool ABuilding::AppendFloors(UDynamicMesh* TargetMesh)
 		);
 	}
 
-	FloorMesh->MarkAsGarbage();
+	ReleaseScratchMesh(FloorMesh);
 
 	return true;
 }
@@ -732,7 +725,7 @@ bool ABuilding::AppendBuildingWithoutInside(UDynamicMesh* TargetMesh)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendBuildingWithoutInside");
 
-	TObjectPtr<UDynamicMesh> SimpleBuildingMesh = NewObject<UDynamicMesh>(this);
+	UDynamicMesh* SimpleBuildingMesh = AcquireScratchMesh();
 
 	UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
 		SimpleBuildingMesh,
@@ -758,16 +751,32 @@ bool ABuilding::AppendBuildingWithoutInside(UDynamicMesh* TargetMesh)
 	if (!FindCapPolygroups(SimpleBuildingMesh, BottomID, TopID))
 	{
 		UE_LOG(LogBuildingsFromSplines, Error, TEXT("Internal error: something went wrong with the simple building materials"));
-		SimpleBuildingMesh->MarkAsGarbage();
+		ReleaseScratchMesh(SimpleBuildingMesh);
 		return false;
 	}
 
 	const int ExteriorMaterialID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->ExteriorMaterialExpr);
 
+	ProjectWallUVs(SimpleBuildingMesh, FVector2D(1, 0));
+
+	TMap<int, FVector2D> SideDirections;
+	for (int32 TriangleID : SimpleBuildingMesh->GetMeshRef().TriangleIndicesItr())
+	{
+		const FVector Normal = SimpleBuildingMesh->GetMeshRef().GetTriNormal(TriangleID);
+		SideDirections.Add(SimpleBuildingMesh->GetMeshRef().GetTriangleGroup(TriangleID), FVector2D(-Normal.Y, Normal.X));
+	}
+
 	bool bIsValidPolygroupID;
 	for (int SideID : PolygroupIDs)
 	{
 		if (SideID == BottomID || SideID == TopID) continue;
+
+#if !UE_VERSION_OLDER_THAN(5, 5, 0)
+		FGeometryScriptMeshSelection Side;
+		UGeometryScriptLibrary_MeshSelectionFunctions::SelectMeshElementsByPolygroup(SimpleBuildingMesh, FGeometryScriptGroupLayer(), SideID, Side);
+		ProjectWallUVs(SimpleBuildingMesh, SideDirections.FindRef(SideID), Side);
+#endif
+
 		UGeometryScriptLibrary_MeshMaterialFunctions::SetPolygroupMaterialID(
 			SimpleBuildingMesh,
 			FGeometryScriptGroupLayer(),
@@ -797,7 +806,7 @@ bool ABuilding::AppendBuildingWithoutInside(UDynamicMesh* TargetMesh)
 		FTransform(FVector(0, 0, MinHeightLocal)),
 		true
 	);
-	SimpleBuildingMesh->MarkAsGarbage();
+	ReleaseScratchMesh(SimpleBuildingMesh);
 	
 	return true;
 }
@@ -1122,15 +1131,16 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh)
 	{
 		if (!ResolvedBCfg->bCacheLevelsWithinBuilding || !LevelMeshes.Contains(LevelDescription))
 		{
-			if (LevelMeshes.Contains(LevelDescription) && IsValid(LevelMeshes[LevelDescription])) LevelMeshes[LevelDescription]->MarkAsGarbage();
+			if (LevelMeshes.Contains(LevelDescription)) ReleaseScratchMesh(LevelMeshes[LevelDescription]);
 
-			UDynamicMesh *DynamicMesh = NewObject<UDynamicMesh>(this);
+			UDynamicMesh* DynamicMesh = AcquireScratchMesh();
 			LevelMeshes.Add(LevelDescription, DynamicMesh);
 
 			if (!AppendWallsWithHoles(DynamicMesh, true, 0, FloorIndex, LevelDescription)) return false;
 			if (!AppendWallsWithHoles(DynamicMesh, false, 0, FloorIndex, LevelDescription)) return false;
 		}
 
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendWallsWithHoles3/AppendMesh");
 		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(
 			TargetMesh, LevelMeshes[LevelDescription],
 			FTransform(FVector(0, 0, CurrentHeight)),
@@ -1153,13 +1163,15 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh)
 	}
 
 	for (auto& [_, LevelMesh] : LevelMeshes)
-		if (IsValid(LevelMesh)) LevelMesh->MarkAsGarbage();
+		ReleaseScratchMesh(LevelMesh);
 
 	return true;
 }
 
 void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendRoof");
+
 	// One roll per building: a random lookup expression must not pick a different material per face
 	const int RoofMaterialID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->RoofMaterialExpr);
 	const int UnderRoofMaterialID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->UnderRoofMaterialExpr);
@@ -1167,7 +1179,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 
 	/* Allocate RoofMesh */
 
-	TObjectPtr<UDynamicMesh> RoofMesh = NewObject<UDynamicMesh>(this);
+	UDynamicMesh* RoofMesh = AcquireScratchMesh();
 	
 	/* Top of the roof */
 	
@@ -1180,7 +1192,11 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 
 	if (ResolvedBCfg->RoofKind == ERoofKind::Gable || ResolvedBCfg->RoofKind == ERoofKind::Hip)
 	{
-		if (ResolvedBCfg->ExtraWallTop > 0 || ResolvedBCfg->BuildingGeometry == EBuildingGeometry::BuildingWithoutInside)
+		if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithoutInside)
+		{
+			LastFloorExternalWallThickness = 0;
+		}
+		else if (ResolvedBCfg->ExtraWallTop > 0)
 		{
 			LastFloorExternalWallThickness = ResolvedBCfg->ExternalWallThickness;
 		}
@@ -1265,7 +1281,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 
 			for (int EdgeIndex = 0; EdgeIndex < StraightSkeleton.Edges.Num(); EdgeIndex++)
 			{
-				TObjectPtr<UDynamicMesh> RoofFace = NewObject<UDynamicMesh>(this);
+				UDynamicMesh* RoofFace = AcquireScratchMesh();
 				const FSkeletonEdgeResult &EdgeResult = StraightSkeleton.Edges[EdgeIndex];
 
 				FVector2D EdgeDir = (EdgeResult.End - EdgeResult.Begin).GetSafeNormal();
@@ -1297,7 +1313,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 					UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(RoofFace, 0, GableMaterialID);
 					ProjectWallUVs(RoofFace, EdgeDir);
 					UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, RoofFace, FTransform(), true);
-					RoofFace->MarkAsGarbage();
+					ReleaseScratchMesh(RoofFace);
 				}
 				// build roof faces
 				else if (EdgeResult.Polygon.Num() >= 3)
@@ -1334,11 +1350,11 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 					UGeometryScriptLibrary_MeshUVFunctions::ScaleMeshUVs(RoofFace, 0, FVector2D(MaxCoordinate / 100, MaxCoordinate / 100), FVector2D(), FGeometryScriptMeshSelection());
 
 					UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(RoofMesh, RoofFace, FTransform(), true);
-					RoofFace->MarkAsGarbage();
+					ReleaseScratchMesh(RoofFace);
 				}
 			}
 			UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, RoofMesh, FTransform(), true);
-			RoofMesh->MarkAsGarbage();
+			ReleaseScratchMesh(RoofMesh);
 
 			return;
 		}
@@ -1442,7 +1458,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 	/* Connection from the walls to the roof, inside */
 
 	if (
-		ResolvedBCfg->BuildingGeometry == EBuildingGeometry::BuildingWithFloorsAndEmptyInside &&
+		ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside &&
 		!InternalWallPolygons[InternalWallThickness].IsEmpty()
 	)
 	{
@@ -1480,7 +1496,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 
 	UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, RoofMesh, FTransform(), true);
 
-	RoofMesh->MarkAsGarbage();
+	ReleaseScratchMesh(RoofMesh);
 }
 
 void ABuilding::ComputeMinMaxHeight()
@@ -1738,47 +1754,14 @@ void ABuilding::GenerateBuilding()
 
 bool ABuilding::GenerateBuilding_Internal(FName SpawnedActorsPathOverride)
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GenerateBuilding");
+	TWeakObjectPtr<ABuilding> WeakThis(this);
+	return Concurrency::RunOnGameThreadAndWait([WeakThis]() { return WeakThis.IsValid() && WeakThis->PrepareBuilding(); })
+		&& BuildAndFinish(WeakThis, SpawnedActorsPathOverride);
+}
 
-	if (bIsGenerating) return false;
-
-	bIsGenerating = true;
-
-	ON_SCOPE_EXIT
-	{
-		bIsGenerating = false;
-	};
-	
-	if (!Concurrency::RunOnGameThreadAndWait([this]() -> bool { return Execute_Cleanup(this, false); }))
-	{
-		return false;
-	}
-
-	ResolvedBCfg = AssetLink::Resolve(BCfg.Get());
-	if (!IsValid(ResolvedBCfg))
-	{
-		LCReporter::ShowError(
-			LOCTEXT("NoBuildingConfiguration", "Internal Error: Building Configuration is not valid.")
-		);
-		return false;
-	}
-	
-	LastFloorExternalWallThickness = 0;
-	EffectiveExtraWallBottom = ResolvedBCfg->ExtraWallBottom;
-
-	if (IsValid(DynamicMeshComponent))
-		Concurrency::RunOnGameThreadAndWait([this]() -> bool {
-			if (IsValid(DynamicMeshComponent))
-			{
-				DynamicMeshComponent->SetCustomPrimitiveDataFloat(0, FMath::FRand());
-				DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			}
-			return true;
-		});
-
-	USceneComponent* BuildingRoot = GetRootComponent();
-	if (!IsValid(BuildingRoot)) return false;
-	UOSMUserData *BuildingOSMUserData = Cast<UOSMUserData>(BuildingRoot->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
+bool ABuilding::ResolveLevels()
+{
+	UOSMUserData* BuildingOSMUserData = Cast<UOSMUserData>(GetRootComponent()->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
 	EffectiveNumFloors = ResolvedBCfg->NumFloors;
 	bool bFetchFromUserData = ResolvedBCfg->AutoComputeNumFloors(BuildingOSMUserData, EffectiveNumFloors);
 
@@ -1804,50 +1787,188 @@ bool ABuilding::GenerateBuilding_Internal(FName SpawnedActorsPathOverride)
 
 		LevelsHeightsSum += ResolvedBCfg->GetLevel(LevelDescriptionKey)->LevelHeight;
 	}
+	return true;
+}
 
-	if (!IsValid(DynamicMeshComponent))
+bool ABuilding::PrepareBuilding()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("PrepareBuilding");
+
+	if (bIsGenerating || !Execute_Cleanup(this, false)) return false;
+
+	ResolvedBCfg = AssetLink::Resolve(BCfg.Get());
+	if (!IsValid(ResolvedBCfg))
+	{
+		LCReporter::ShowError(
+			LOCTEXT("NoBuildingConfiguration", "Internal Error: Building Configuration is not valid.")
+		);
+		return false;
+	}
+
+	if (!IsValid(DynamicMeshComponent) || !IsValid(GetRootComponent()))
 	{
 		LCReporter::ShowError(
 			LOCTEXT("InvalidDynamicMeshComponent", "Internal Error: DynamicMeshComponent is null.")
 		);
 		return false;
 	}
-	
-	if (!AppendBuilding(DynamicMeshComponent->GetDynamicMesh(), SpawnedActorsPathOverride)) return false;
 
-	SetReceivesDecals();
+	LastFloorExternalWallThickness = 0;
+	EffectiveExtraWallBottom = ResolvedBCfg->ExtraWallBottom;
+	DynamicMeshComponent->SetCustomPrimitiveDataFloat(0, FMath::FRand());
+	DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 
-	bool bPushedOutOfCollision = false;
-	Concurrency::RunOnGameThreadAndWait([&]() {
-		if (ResolvedBCfg->bEnableComplexCollision)
-		{
-			DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-			DynamicMeshComponent->SetCollisionProfileName("BlockAll");
-			DynamicMeshComponent->bEnableComplexCollision = true;
-			DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(true);
-		}
-		else if (ResolvedBCfg->bAttemptToPushOutOfCollision)
-		{
-			DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-			DynamicMeshComponent->SetCollisionProfileName("OverlapAll");
-			DynamicMeshComponent->bEnableComplexCollision = true;
-			DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(true);
-		}
-		else
-		{
-			DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		}
-		DynamicMeshComponent->SetGenerateOverlapEvents(ResolvedBCfg->bAttemptToPushOutOfCollision);
-		bPushedOutOfCollision = TryPushOutOfCollision();
-		return true;
-	});
+	if (!ResolveLevels()) return false;
 
-	if (bPushedOutOfCollision)
+	ComputeMinMaxHeight();
+	ComputeBaseVertices();
+	if (!InitializeWallSegments()) return false;
+
+	if (NeedsStairs()) PlaceStairsHandle();
+	GatherCutouts();
+
+	if (!IsValid(DetachedMesh)) DetachedMesh = NewObject<UDynamicMesh>(this);
+	DetachedMesh->Reset();
+
+	RandomSeed = FMath::Rand();
+	bPrepared = true;
+	bIsGenerating = true;
+	return true;
+}
+
+bool ABuilding::BuildMesh()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GenerateBuilding");
+
+	FScopeLock Lock(&GeometryLock);
+	if (!bPrepared || !IsValid(this)) return false;
+
+	if (!IsInGameThread()) FMath::RandInit(RandomSeed);
+	const bool bBuilt = AppendBuilding(DetachedMesh);
+
+	FGCScopeGuard Guard;
+	FreeScratchMeshes.Empty();
+	ScratchMeshes.Empty();
+	return bBuilt;
+}
+
+bool ABuilding::BuildAndFinish(TWeakObjectPtr<ABuilding> WeakThis, FName SpawnedActorsPathOverride, TFunction<void()> OnFinished)
+{
+	auto Pin = [WeakThis]()
 	{
-		bIsGenerating = false; // so that `GenerateBuilding_Internal` can continue
-		return GenerateBuilding_Internal(SpawnedActorsPathOverride);
+		FGCScopeGuard Guard;
+		return TStrongObjectPtr<ABuilding>(WeakThis.Get());
+	};
+
+	TSharedRef<bool, ESPMode::ThreadSafe> bRebuild = MakeShared<bool, ESPMode::ThreadSafe>(true);
+	while (*bRebuild)
+	{
+		*bRebuild = false;
+
+		bool bBuilt = false;
+		{
+			const TStrongObjectPtr<ABuilding> This = Pin();
+			bBuilt = This.IsValid() && This->BuildMesh();
+		}
+
+		TSharedRef<std::atomic<bool>> bHopRan = MakeShared<std::atomic<bool>>(false);
+		if (!Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, bBuilt, SpawnedActorsPathOverride, OnFinished, bRebuild, bHopRan]() {
+			*bHopRan = true;
+			ABuilding* This = WeakThis.Get();
+			if (!This) return false;
+			This->bIsGenerating = false;
+			if (!bBuilt || !This->bPrepared || !This->FinishBuilding(SpawnedActorsPathOverride, *bRebuild)) return false;
+			if (!*bRebuild && OnFinished) OnFinished();
+			return true;
+		}))
+		{
+			const TStrongObjectPtr<ABuilding> This = Pin();
+			if (!*bHopRan && This.IsValid()) This->bIsGenerating = false;
+			return false;
+		}
 	}
 	return true;
+}
+
+bool ABuilding::FinishBuilding(FName SpawnedActorsPathOverride, bool& bOutRebuild)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("FinishBuilding");
+
+	ApplyMaterials();
+	ApplyCollisionSettings();
+	PublishMesh(SpawnedActorsPathOverride);
+	SetReceivesDecals();
+
+	if (TryPushOutOfCollision() && ResolvedBCfg->bReprojectSplineOnLandscapeAfterPush)
+	{
+		bOutRebuild = PrepareBuilding();
+		return bOutRebuild;
+	}
+
+	return true;
+}
+
+UDynamicMesh* ABuilding::AcquireScratchMesh()
+{
+	if (!FreeScratchMeshes.IsEmpty())
+	{
+		UDynamicMesh* Mesh = FreeScratchMeshes.Pop();
+		Mesh->Reset();
+		return Mesh;
+	}
+
+	FGCScopeGuard Guard;
+	UDynamicMesh* Mesh = NewObject<UDynamicMesh>(this);
+	ScratchMeshes.Add(Mesh);
+	Mesh->AtomicallyClearInternalFlags(EInternalObjectFlags::Async);
+	return Mesh;
+}
+
+void ABuilding::ReleaseScratchMesh(UDynamicMesh* Mesh)
+{
+	FreeScratchMeshes.Add(Mesh);
+}
+
+void ABuilding::ApplyCollisionSettings()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ApplyCollisionSettings");
+
+	if (ResolvedBCfg->bEnableComplexCollision)
+	{
+		DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+		DynamicMeshComponent->SetCollisionProfileName("BlockAll");
+		DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(true);
+	}
+	else if (ResolvedBCfg->bAttemptToPushOutOfCollision)
+	{
+		DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+		DynamicMeshComponent->SetCollisionProfileName("OverlapAll");
+		DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(true);
+	}
+	else
+	{
+		DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	}
+	DynamicMeshComponent->SetGenerateOverlapEvents(ResolvedBCfg->bAttemptToPushOutOfCollision);
+}
+
+void ABuilding::PublishMesh(FName SpawnedActorsPathOverride)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("PublishMesh");
+
+	DynamicMeshComponent->GetDynamicMesh()->SetMesh(MoveTemp(*DetachedMesh->ExtractMesh()));
+
+	const bool bConvert = ResolvedBCfg->bConvertToStaticMesh || ResolvedBCfg->bConvertToVolume;
+
+#if WITH_EDITOR
+	if (ResolvedBCfg->bConvertToStaticMesh) GenerateStaticMesh();
+	if (ResolvedBCfg->bConvertToVolume) GenerateVolume(SpawnedActorsPathOverride);
+	if (bConvert) DynamicMeshComponent->GetDynamicMesh()->Reset();
+#else
+	if (bConvert) UE_LOG(LogBuildingsFromSplines, Warning, TEXT("Cannot convert building to static mesh or volume at runtime"));
+#endif
+
+	AddAttachments();
 }
 
 bool ABuilding::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
@@ -1996,6 +2117,7 @@ bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescripti
 						Offset2[1] *= GetSize(EAxisKind::Thickness, Extent);
 						Offset2[2] *= GetSize(EAxisKind::Height, Extent);
 						FVector Offset = Attachment.Offset + Offset2;
+						if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithoutInside) Offset.Y -= GetSize(EAxisKind::Thickness, Extent) / 2;
 						if (Attachment.bAddHoleZOffset) Offset.Z += WallSegment->HoleDistanceToFloor;
 						FVector RotatedOffset = Offset.RotateAngleAxis(AttachmentTangentAngle, FVector(0, 0, 1));
 
@@ -2103,7 +2225,7 @@ void ABuilding::AppendBuildingStructure(UDynamicMesh* TargetMesh)
 	}
 
 	if (
-		ResolvedBCfg->BuildingGeometry == EBuildingGeometry::BuildingWithFloorsAndEmptyInside ||
+		ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside ||
 		ResolvedBCfg->RoofKind == ERoofKind::Point ||
 		ResolvedBCfg->RoofKind == ERoofKind::InnerSpline
 	)
@@ -2111,7 +2233,7 @@ void ABuilding::AppendBuildingStructure(UDynamicMesh* TargetMesh)
 		ComputeOffsetPolygons();
 	}
 
-	if (ResolvedBCfg->BuildingGeometry == EBuildingGeometry::BuildingWithFloorsAndEmptyInside)
+	if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside)
 	{
 		AppendWallsWithHoles(TargetMesh);
 		
@@ -2125,56 +2247,91 @@ void ABuilding::AppendBuildingStructure(UDynamicMesh* TargetMesh)
 	{
 		AppendBuildingWithoutInside(TargetMesh);
 	}
+}
 
-	TWeakObjectPtr<ABuilding> WeakThis(this);
-	Concurrency::RunOnGameThreadThrottled([WeakThis]() {
-		if (!WeakThis.IsValid() || !IsValid(WeakThis->ResolvedBCfg) || !IsValid(WeakThis->DynamicMeshComponent)) return;
+void ABuilding::ApplyMaterials()
+{
+	TArray<TObjectPtr<UMaterialInterface>> Mats;
+	ResolvedBCfg->GetMaterialsArray(Mats);
+	for (int i = 0; i < Mats.Num(); i++)
+		DynamicMeshComponent->SetMaterial(i, Mats[i]);
+}
 
-		TArray<TObjectPtr<UMaterialInterface>> Mats;
-		WeakThis->ResolvedBCfg->GetMaterialsArray(Mats);
-		for (int i = 0; i < Mats.Num(); i++)
-				WeakThis->DynamicMeshComponent->SetMaterial(i, Mats[i]);
-	});
+void ABuilding::GatherCutouts()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GatherCutouts");
+
+	Cutouts.Reset();
+	const FTransform ToLocal = DynamicMeshComponent->GetComponentTransform().Inverse();
+
+	for (AActor* Cutout : CutoutSelection.GetAllActors(GetWorld(), false))
+	{
+		if (!IsValid(Cutout) || Cutout == this) continue;
+
+		UStaticMeshComponent* SMC = Cutout->FindComponentByClass<UStaticMeshComponent>();
+		if (!IsValid(SMC) || !IsValid(SMC->GetStaticMesh())) continue;
+
+		const FBox Box = SMC->GetStaticMesh()->GetBoundingBox();
+		Cutouts.Emplace(FTransform(Box.GetCenter()) * SMC->GetComponentTransform() * ToLocal, Box.GetSize());
+	}
 }
 
 void ABuilding::ApplyCutouts(UDynamicMesh* TargetMesh)
 {
-	Concurrency::RunOnGameThreadAndWait([this, TargetMesh]() -> bool
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ApplyCutouts");
+
+	for (const TPair<FTransform, FVector>& Cutout : Cutouts)
 	{
-		UWorld* World = GetWorld();
-		if (!IsValid(World) || !IsValid(DynamicMeshComponent)) return true;
+		UDynamicMesh* ToolMesh = AcquireScratchMesh();
+		UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendBox(
+			ToolMesh, FGeometryScriptPrimitiveOptions(), Cutout.Key,
+			Cutout.Value.X, Cutout.Value.Y, Cutout.Value.Z,
+			0, 0, 0, EGeometryScriptPrimitiveOriginMode::Center
+		);
 
-		const FTransform ToLocal = DynamicMeshComponent->GetComponentTransform().Inverse();
+		FGeometryScriptMeshBooleanOptions Options;
+		Options.bFillHoles = false;
+		Options.bSimplifyOutput = false;
 
-		for (AActor* Cutout : CutoutSelection.GetAllActors(World, false))
-		{
-			if (!IsValid(Cutout) || Cutout == this) continue;
+		UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshBoolean(
+			TargetMesh, FTransform(), ToolMesh, FTransform(),
+			EGeometryScriptBooleanOperation::Subtract, Options
+		);
+		ReleaseScratchMesh(ToolMesh);
+	}
+}
 
-			UStaticMeshComponent* SMC = Cutout->FindComponentByClass<UStaticMeshComponent>();
-			if (!IsValid(SMC) || !IsValid(SMC->GetStaticMesh())) continue;
+bool ABuilding::NeedsStairs() const
+{
+	return
+		ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside &&
+		ResolvedBCfg->HasAutoStairs() &&
+		ResolvedBCfg->bBuildFloorTiles &&
+		ExpandedLevelDescriptionsKeys.Num() >= 2;
+}
 
-			const FBox Box = SMC->GetStaticMesh()->GetBoundingBox();
-			const FTransform ToolTransform = FTransform(Box.GetCenter()) * SMC->GetComponentTransform() * ToLocal;
+void ABuilding::PlaceStairsHandle()
+{
+	if (!IsValid(StairsHandle) || !StairsHandle->GetRelativeLocation().IsNearlyZero() || !StairsHandle->GetRelativeRotation().IsNearlyZero()) return;
 
-			UDynamicMesh* ToolMesh = NewObject<UDynamicMesh>(this);
-			UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendBox(
-				ToolMesh, FGeometryScriptPrimitiveOptions(), ToolTransform,
-				Box.GetSize().X, Box.GetSize().Y, Box.GetSize().Z,
-				0, 0, 0, EGeometryScriptPrimitiveOriginMode::Center
-			);
+	const int32 N = BaseVertices2D.Num();
+	if (N == 0) return;
 
-			FGeometryScriptMeshBooleanOptions Options;
-			Options.bFillHoles = false;
-			Options.bSimplifyOutput = false;
+	int32 Longest = 0;
+	double LongestSquared = 0;
+	for (int32 i = 0; i < N; i++)
+	{
+		const double LengthSquared = FVector2D::DistSquared(BaseVertices2D[i], BaseVertices2D[(i + 1) % N]);
+		if (LengthSquared > LongestSquared) { Longest = i; LongestSquared = LengthSquared; }
+	}
 
-			UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshBoolean(
-				TargetMesh, FTransform(), ToolMesh, FTransform(),
-				EGeometryScriptBooleanOperation::Subtract, Options
-			);
-			ToolMesh->MarkAsGarbage();
-		}
-		return true;
-	});
+	// BaseVertices2D is clockwise, so the inside is on the right of each edge
+	const FTransform SplineT = BaseClockwiseSplineComponent->GetComponentTransform();
+	const FVector2D A = BaseVertices2D[Longest];
+	const FVector2D D = (BaseVertices2D[(Longest + 1) % N] - A).GetSafeNormal();
+	const FVector2D P = A + D * ResolvedBCfg->StairsEntryClearance + FVector2D(-D.Y, D.X) * (ResolvedBCfg->StairsWidth / 2 + ResolvedBCfg->StairsWallGap);
+	const FQuat Q = FVector(D.X, D.Y, 0).ToOrientationQuat();
+	StairsHandle->SetWorldLocationAndRotation(SplineT.TransformPosition(FVector(P.X, P.Y, MinHeightLocal)), SplineT.TransformRotation(Q));
 }
 
 void ABuilding::AppendStairs(UDynamicMesh* TargetMesh)
@@ -2182,50 +2339,16 @@ void ABuilding::AppendStairs(UDynamicMesh* TargetMesh)
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendStairs");
 
 	const int32 NumFloors = ExpandedLevelDescriptionsKeys.Num();
-	if (!ResolvedBCfg->bAutoStairs || !ResolvedBCfg->bBuildFloorTiles || NumFloors < 2 || !IsValid(StairsHandle)) return;
+	if (!NeedsStairs() || !IsValid(StairsHandle)) return;
 
 	const FTransform SplineT = BaseClockwiseSplineComponent->GetComponentTransform();
-
-	// first time, handle is at the start of the longest wall, inside the building
-	if (StairsHandle->GetRelativeLocation().IsNearlyZero() && StairsHandle->GetRelativeRotation().IsNearlyZero())
-	{
-		const int32 N = BaseVertices2D.Num();
-		int32 Longest = 0;
-		double LongestSquared = 0;
-		for (int32 i = 0; i < N; i++)
-		{
-			const double LengthSquared = FVector2D::DistSquared(BaseVertices2D[i], BaseVertices2D[(i + 1) % N]);
-			if (LengthSquared > LongestSquared) { Longest = i; LongestSquared = LengthSquared; }
-		}
-
-		// BaseVertices2D is clockwise, so the inside is on the right of each edge
-		const FVector2D A = BaseVertices2D[Longest];
-		const FVector2D D = (BaseVertices2D[(Longest + 1) % N] - A).GetSafeNormal();
-		const FVector2D P = A + D * ResolvedBCfg->StairsEntryClearance + FVector2D(-D.Y, D.X) * (ResolvedBCfg->StairsWidth / 2 + ResolvedBCfg->StairsWallGap);
-		const FQuat Q = FVector(D.X, D.Y, 0).ToOrientationQuat();
-		Concurrency::RunOnGameThreadAndWait([this, &SplineT, &P, &Q]() {
-			StairsHandle->SetWorldLocationAndRotation(SplineT.TransformPosition(FVector(P.X, P.Y, MinHeightLocal)), SplineT.TransformRotation(Q));
-			return true;
-		});
-	}
 
 	const FVector Start = SplineT.InverseTransformPosition(StairsHandle->GetComponentLocation());
 	const FRotator Rotation(0, SplineT.InverseTransformRotation(StairsHandle->GetComponentQuat()).Rotator().Yaw, 0);
 	auto StairsTransformAt = [&](double Z) { return FTransform(Rotation, FVector(Start.X, Start.Y, Z)); };
 
-	TObjectPtr<UDynamicMesh> StairsMesh = nullptr;
-	TObjectPtr<UDynamicMesh> HoleMesh = nullptr;
-	if (!Concurrency::RunOnGameThreadAndWait([this, &StairsMesh, &HoleMesh]() {
-		StairsMesh = NewObject<UDynamicMesh>(this);
-		HoleMesh = NewObject<UDynamicMesh>(this);
-		return IsValid(StairsMesh) && IsValid(HoleMesh);
-	}))
-	{
-		LCReporter::ShowError(
-			LOCTEXT("StairsNewObjectError", "Internal Error: Could not create new object")
-		);
-		return;
-	}
+	UDynamicMesh* StairsMesh = AcquireScratchMesh();
+	UDynamicMesh* HoleMesh = AcquireScratchMesh();
 
 	FGeometryScriptMeshBooleanOptions BoolOptions;
 	BoolOptions.bFillHoles = false;
@@ -2279,28 +2402,26 @@ void ABuilding::AppendStairs(UDynamicMesh* TargetMesh)
 			UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(HoleMesh, 0, MaterialID);
 		}
 
-		Concurrency::RunOnGameThreadAndWait([&]() {
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendStairs/ApplyMeshBoolean");
 			UGeometryScriptLibrary_MeshBooleanFunctions::ApplyMeshBoolean(
 				TargetMesh, FTransform(), HoleMesh, StairsTransformAt(UpperBottom),
 				EGeometryScriptBooleanOperation::Subtract, BoolOptions
 			);
+		}
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendStairs/AppendMesh");
 			UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, StairsMesh, StairsTransformAt(LowerTop), true);
-			return true;
-		});
+		}
 	}
 
-	StairsMesh->MarkAsGarbage();
-	HoleMesh->MarkAsGarbage();
+	ReleaseScratchMesh(StairsMesh);
+	ReleaseScratchMesh(HoleMesh);
 }
 
-bool ABuilding::AppendBuilding(UDynamicMesh* TargetMesh, FName SpawnedActorsPathOverride)
+bool ABuilding::AppendBuilding(UDynamicMesh* TargetMesh)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendBuilding");
-
-	ComputeMinMaxHeight();
-	ComputeBaseVertices();
-
-	if (!InitializeWallSegments()) return false;
 
 	AppendBuildingStructure(TargetMesh);
 		
@@ -2314,42 +2435,9 @@ bool ABuilding::AppendBuilding(UDynamicMesh* TargetMesh, FName SpawnedActorsPath
 	
 
 	ApplyCutouts(TargetMesh);
-	return Concurrency::RunOnGameThreadAndWait([this, &TargetMesh, &SpawnedActorsPathOverride]()
-	{
-		{
-			TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendBuilding/ComputeSplitNormals");
-
-			UGeometryScriptLibrary_MeshNormalsFunctions::ComputeSplitNormals(TargetMesh, FGeometryScriptSplitNormalsOptions(), FGeometryScriptCalculateNormalsOptions());
-		}
-
-	#if WITH_EDITOR
-		if (ResolvedBCfg->bConvertToStaticMesh)
-		{
-			GenerateStaticMesh();
-		}
-
-		if (ResolvedBCfg->bConvertToVolume)
-		{
-			GenerateVolume(SpawnedActorsPathOverride);
-		}
-
-		if (ResolvedBCfg->bConvertToStaticMesh || ResolvedBCfg->bConvertToVolume)
-		{
-			DynamicMeshComponent->GetDynamicMesh()->Reset();
-		}
-
-	#else
-
-		if (ResolvedBCfg->bConvertToStaticMesh || ResolvedBCfg->bConvertToVolume)
-		{
-			UE_LOG(LogBuildingsFromSplines, Warning, TEXT("Cannot convert building to static mesh or volume at runtime"));
-		}
-
-	#endif
-
-		AddAttachments();
-		return true;
-	});
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendBuilding/ComputeSplitNormals");
+	UGeometryScriptLibrary_MeshNormalsFunctions::ComputeSplitNormals(TargetMesh, FGeometryScriptSplitNormalsOptions(), FGeometryScriptCalculateNormalsOptions());
+	return true;
 }
 
 void ABuilding::PushActor(const FVector& Offset)

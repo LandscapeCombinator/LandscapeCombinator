@@ -11,6 +11,13 @@
 
 #define LOCTEXT_NAMESPACE "FConcurrencyHelpersModule"
 
+struct FScopedAllocatorCaches
+{
+	FScopedAllocatorCaches() { FMemory::SetupTLSCachesOnCurrentThread(); }
+	~FScopedAllocatorCaches() { FMemory::ClearAndDisableTLSCachesOnCurrentThread(); }
+	UE_NONCOPYABLE(FScopedAllocatorCaches)
+};
+
 class CONCURRENCYHELPERS_API Concurrency
 {
 public:
@@ -61,17 +68,28 @@ public:
 	}
 
 	template<typename T>
-	static bool RunManyAndWait(TArray<T> Elements, TFunction<bool( T Element )> Action)
+	static bool RunManyAndWait(TArray<T> Elements, TFunction<bool( T Element )> Action, int32 MaxThreads = 0)
 	{
 		TArray<int> UnusedResults;
 		return RunArrayAndWait<T, int>(Elements, UnusedResults, [Action](T Element, int &UnusedResult) {
 			return Action(Element);
-		});
+		}, MaxThreads);
 	}
 
 	template<typename A, typename B>
-	static bool RunArrayAndWait(TArray<A> Elements, TArray<B> &OutResults, TFunction<bool( A Element, B &OutResult )> Function)
+	static bool RunArrayAndWait(TArray<A> Elements, TArray<B> &OutResults, TFunction<bool( A Element, B &OutResult )> Function, int32 MaxThreads = 0)
 	{
+		if (MaxThreads == 1)
+		{
+			bool bSuccess = true;
+			OutResults.SetNum(Elements.Num());
+			for (int32 i = 0; i < Elements.Num(); i++)
+			{
+				if (IsEngineExitRequested() || !Function(Elements[i], OutResults[i])) bSuccess = false;
+			}
+			return bSuccess;
+		}
+
 		if (IsInGameThread())
 		{
 			LCReporter::ShowError(
@@ -88,7 +106,9 @@ public:
 		SharedResults->SetNum(NumberOfTasks);
 
 		TSharedRef<std::atomic<int32>> SuccessfulTasks = MakeShared<std::atomic<int32>>(0);
-		TSharedRef<std::atomic<int32>> RemainingTasks  = MakeShared<std::atomic<int32>>(NumberOfTasks);
+		const int32 NumberOfThreads = MaxThreads > 0 ? FMath::Min(MaxThreads, NumberOfTasks) : NumberOfTasks;
+		TSharedRef<std::atomic<int32>> NextTask = MakeShared<std::atomic<int32>>(0);
+		TSharedRef<std::atomic<int32>> RemainingThreads = MakeShared<std::atomic<int32>>(NumberOfThreads);
 
 		FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(false);
 		if (!SyncEvent)
@@ -99,17 +119,21 @@ public:
 			return false;
 		}
 
-		UE_LOG(LogTemp, Log, TEXT("Starting %d tasks in parallel"), NumberOfTasks);
+		UE_LOG(LogTemp, Log, TEXT("Starting %d tasks in parallel on %d threads"), NumberOfTasks, NumberOfThreads);
 
-		for (int i = 0; i < NumberOfTasks; i++)
+		for (int32 Thread = 0; Thread < NumberOfThreads; Thread++)
 		{
 			Async(EAsyncExecution::Thread,
-				[Function, SuccessfulTasks, RemainingTasks, SyncEvent, SharedElements, SharedResults, i]()
+				[Function, SuccessfulTasks, NextTask, RemainingThreads, NumberOfTasks, SyncEvent, SharedElements, SharedResults]()
 				{
-					if (!IsEngineExitRequested() && Function((*SharedElements)[i], (*SharedResults)[i]))
-						(*SuccessfulTasks)++;
+					FScopedAllocatorCaches AllocatorCaches;
+					for (int32 i = (*NextTask)++; i < NumberOfTasks; i = (*NextTask)++)
+					{
+						if (!IsEngineExitRequested() && Function((*SharedElements)[i], (*SharedResults)[i]))
+							(*SuccessfulTasks)++;
+					}
 
-					if (--(*RemainingTasks) == 0)
+					if (--(*RemainingThreads) == 0)
 						SyncEvent->Trigger();
 				}
 			);

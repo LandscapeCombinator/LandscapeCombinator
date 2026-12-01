@@ -71,6 +71,7 @@ public:
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("StartGenerationThread");
 		TWeakObjectPtr<AActor> WeakThis(Cast<AActor>(this));
 		Async(EAsyncExecution::Thread, [WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete]() {
+			FScopedAllocatorCaches AllocatorCaches;
 			ILCGenerator* Generator = Cast<ILCGenerator>(WeakThis.Get());
 			if (!Generator)
 			{
