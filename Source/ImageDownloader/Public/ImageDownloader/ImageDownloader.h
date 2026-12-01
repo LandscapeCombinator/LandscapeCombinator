@@ -116,7 +116,7 @@ public:
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "Source",
 		meta = (
-			EditCondition = "AllowsParametersSelection()",
+			EditCondition = "AllowsParametersSelection() && ((ImageSourceKind != EImageSourceKind::LocalFile && ImageSourceKind != EImageSourceKind::LocalFolder) || (bCropCoordinates && bCropFollowingParametersSelection))",
 			EditConditionHides, DisplayPriority = "-15"
 		)
 	)
@@ -856,7 +856,7 @@ public:
 	
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "CropCoordinates",
-		meta = (EditCondition = "bCropCoordinates && (!AllowsParametersSelection() || !bCropFollowingParametersSelection)", EditConditionHides, DisplayPriority = "3")
+		meta = (EditCondition = "bCropCoordinates && !CropsFollowingParametersSelection()", EditConditionHides, DisplayPriority = "3")
 	)
 	TObjectPtr<AActor> CroppingActor;
 	
@@ -946,6 +946,9 @@ public:
 
 	UFUNCTION()
 	bool AllowsParametersSelection();
+
+	UFUNCTION()
+	bool CropsFollowingParametersSelection();
 
 	UFUNCTION()
 	bool CanAutoSetResolution();
