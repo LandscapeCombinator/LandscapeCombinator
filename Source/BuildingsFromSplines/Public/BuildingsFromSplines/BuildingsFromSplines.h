@@ -8,6 +8,7 @@
 #include "ConcurrencyHelpers/LCReporter.h"
 
 #include "Components/SplineComponent.h" 
+#include <atomic>
 
 #include "BuildingsFromSplines.generated.h"
 
@@ -76,6 +77,13 @@ public:
 	)
 	bool bSkipExistingBuildings = true;
 
+	/* Maximum number of buildings generated at the same time, 1 to generate them one by one */
+	UPROPERTY(AdvancedDisplay,
+		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
+		meta = (DisplayPriority = "-5", ClampMin = "1")
+	)
+	int32 MaxParallelBuildings = 8;
+
 	/* Continue generating buildings even when some have errors */
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
@@ -135,6 +143,8 @@ public:
 
 	virtual bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
 
+	static bool IsAnyGenerating() { return NumGenerating > 0; }
+
 	virtual TArray<UObject*> GetGeneratedObjects() const {
 		TArray<UObject*> GeneratedObjects;
 		for (const TSoftObjectPtr<ABuilding>& Building : Buildings)
@@ -160,8 +170,10 @@ public:
 
 protected:
 
-	bool GenerateBuilding(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, FName SpawnedActorsPathOverride, bool bIsUserInitiated);
+	static bool GenerateBuilding(TWeakObjectPtr<ABuildingsFromSplines> WeakThis, TWeakObjectPtr<USplineComponent> WeakSpline, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FName SpawnedActorsPathOverride);
+	bool SpawnBuilding(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, FName SpawnedActorsPathOverride, TWeakObjectPtr<ABuilding>& OutBuilding);
 	TSet<USplineComponent*> ProcessedSplines;
+	static std::atomic<int32> NumGenerating;
 };
 
 #undef LOCTEXT_NAMESPACE

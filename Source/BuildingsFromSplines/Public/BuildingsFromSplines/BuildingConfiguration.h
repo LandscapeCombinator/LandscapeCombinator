@@ -355,6 +355,9 @@ public:
 
 	UBuildingConfiguration();
 
+	virtual EBuildingGeometry GetBuildingGeometry() const { return BuildingGeometry; }
+	virtual bool HasAutoStairs() const { return bAutoStairs; }
+
 	/** Structural Settings */
 
 	/* Choose whether you want geometry inside your building, and holes for windows  */

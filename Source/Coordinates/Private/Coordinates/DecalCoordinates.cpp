@@ -99,6 +99,7 @@ bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, T
 
 	if (!Concurrency::RunOnGameThreadAndWait([&]()
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("PlaceDecal::FindCoordinates");
 		const UDecalCoordinates* This = WeakThis.Get();
 		if (!This) return false;
 
@@ -118,6 +119,15 @@ bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, T
 		}
 
 		Image = This->PathToGeoreferencedImage;
+		WeakCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(DecalActor, true).Get();
+		return WeakCoordinates.IsValid();
+	}))
+	{
+		return false;
+	}
+
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("PlaceDecal::FileExists");
 		if (!FPaths::FileExists(Image))
 		{
 			LCReporter::ShowError(FText::Format(
@@ -126,12 +136,6 @@ bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, T
 			));
 			return false;
 		}
-
-		WeakCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(DecalActor, true).Get();
-		return WeakCoordinates.IsValid();
-	}))
-	{
-		return false;
 	}
 
 	FVector4d Coordinates;
