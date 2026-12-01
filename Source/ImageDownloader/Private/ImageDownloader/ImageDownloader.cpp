@@ -733,6 +733,7 @@ bool UImageDownloader::IsOGC()
 		ImageSourceKind == EImageSourceKind::Moon_Elevation ||
 		ImageSourceKind == EImageSourceKind::Moon_Imagery ||
 		ImageSourceKind == EImageSourceKind::Australia_LiDAR5m || 
+		ImageSourceKind == EImageSourceKind::Uruguay_Imagery ||
 		ImageSourceKind == EImageSourceKind::IGN ||
 		ImageSourceKind == EImageSourceKind::SHOM ||
 		ImageSourceKind == EImageSourceKind::EOX_Satellite ||
@@ -1236,6 +1237,13 @@ void UImageDownloader::OnImageSourceChanged()
 	else if (ImageSourceKind == EImageSourceKind::USGS_Topo)
 	{
 		CapabilitiesURL = "https://basemap.nationalmap.gov/arcgis/services/USGSTopo/MapServer/WMSServer?request=GetCapabilities&service=WMS";
+		ResetOGCProvider();
+		OGC_X_IsLong = true;
+	}
+	else if (ImageSourceKind == EImageSourceKind::Uruguay_Imagery)
+	{
+		CapabilitiesURL = "https://mapas.ide.uy/geoserver-raster/ortofotos/ows?service=WMS&version=1.1.1&request=GetCapabilities";
+		PreferredLayerTitle = "Mosaico nacional (ortofoto_nacional)";
 		ResetOGCProvider();
 		OGC_X_IsLong = true;
 	}

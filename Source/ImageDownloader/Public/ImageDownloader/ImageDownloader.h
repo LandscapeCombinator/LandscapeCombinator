@@ -31,6 +31,7 @@ enum class EImageSourceKind : uint8
 	EOX_Satellite UMETA(DisplayName = "EOX Satellite (Sentinel-2 / Blue Marble)"),
 	SHOM,
 	Australia_LiDAR5m UMETA(DisplayName = "Australia LiDAR 5m"),
+	Uruguay_Imagery UMETA(DisplayName = "Uruguay Imagery 32cm (IDEuy)"),
 	GenericWMS,
 	GenericWCS UMETA(DisplayName = "Generic WCS"),
 	
