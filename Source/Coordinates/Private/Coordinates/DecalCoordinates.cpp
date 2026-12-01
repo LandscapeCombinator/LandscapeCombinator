@@ -9,6 +9,8 @@
 
 #include "Components/DecalComponent.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "HAL/FileManager.h"
+#include "Internationalization/TextLocalizationResource.h"
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
 #include "Misc/MessageDialog.h"
@@ -196,7 +198,9 @@ FString UDecalCoordinates::ReprojectedImagePath() const
 
 FString UDecalCoordinates::ReprojectedPath(const FString& Image)
 {
-	return FPaths::GetPath(Image) / (FPaths::GetBaseFilename(Image) + "-reprojected.tif");
+	const FString ReprojectedDir = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir()) / TEXT("Coordinates") / TEXT("Reprojected");
+	const uint32 Hash = FTextLocalizationResource::HashString(FPaths::ConvertRelativePathToFull(Image));
+	return ReprojectedDir / FString::Printf(TEXT("%s_%u.tif"), *FPaths::GetBaseFilename(Image), Hash);
 }
 
 bool UDecalCoordinates::ReprojectImage(const FString& Image, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FVector4d& OutCRSBounds, FVector4d& OutWorldBounds)
@@ -215,6 +219,15 @@ bool UDecalCoordinates::ReprojectImage(const FString& Image, TWeakObjectPtr<UGlo
 	}
 
 	const FString ReprojectedImage = ReprojectedPath(Image);
+	const FString ReprojectedDir = FPaths::GetPath(ReprojectedImage);
+	if (!IFileManager::Get().MakeDirectory(*ReprojectedDir, true))
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("UDecalCoordinates::ReprojectImage::MakeDirectory", "Could not create directory {0}."),
+			FText::FromString(ReprojectedDir)
+		));
+		return false;
+	}
 	if (!GDALInterface::Warp(Image, ReprojectedImage, "", CRS, true, 0)) return false;
 	if (!GDALInterface::GetCoordinates(OutCRSBounds, { ReprojectedImage })) return false;
 
