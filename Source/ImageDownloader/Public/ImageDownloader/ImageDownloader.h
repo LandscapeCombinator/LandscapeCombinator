@@ -34,6 +34,7 @@ enum class EImageSourceKind : uint8
 	Uruguay_Imagery UMETA(DisplayName = "Uruguay Imagery 32cm (IDEuy)"),
 	GenericWMS,
 	GenericWCS UMETA(DisplayName = "Generic WCS"),
+	GenericArcGIS UMETA(DisplayName = "Generic ArcGIS Image Service"),
 	
 	MapTiler_Heightmaps UMETA(DisplayName = "MapTiler Heightmaps"),
 	MapTiler_Satellite UMETA(DisplayName = "MapTiler Satellite"),
@@ -41,6 +42,7 @@ enum class EImageSourceKind : uint8
 	Mapbox_Satellite UMETA(DisplayName = "Mapbox Satellite"),
 	NextZen_Heightmaps UMETA(DisplayName = "NextZen Heightmaps"),
 	AWS_TerrainTiles UMETA(DisplayName = "AWS Terrain Tiles"),
+	Meta_CanopyHeight UMETA(DisplayName = "Meta Canopy Height 1m v2"),
 	GenericXYZ,
 
 	Napoli,
@@ -89,6 +91,8 @@ class IMAGEDOWNLOADER_API UImageDownloader : public UActorComponent
 
 public:
 	UImageDownloader();
+
+	static constexpr int MetaCanopyHeightZoom = 10;
 
 	bool ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY, int MaxY, int PaddingPx = 0, bool bGeodetic = false);
 	bool IsTileOutsideCoverage() const { return bTileOutsideCoverage; }
@@ -178,7 +182,7 @@ public:
 
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "Source",
-		meta = (EditCondition = "IsXYZ()", EditConditionHides, DisplayPriority = "7")
+		meta = (EditCondition = "IsXYZ() && ImageSourceKind != EImageSourceKind::Meta_CanopyHeight", EditConditionHides, DisplayPriority = "7")
 	)
 	int XYZ_Zoom = 10;
 

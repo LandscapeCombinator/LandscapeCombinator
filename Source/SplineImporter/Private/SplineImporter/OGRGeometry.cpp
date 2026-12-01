@@ -105,6 +105,30 @@ void AOGRGeometry::SetOverpassShortQuery()
 	{
 		OverpassShortQuery = "nwr[\"landuse\"=\"grass\"];nwr[\"natural\"=\"grassland\"];";
 	}
+	else if (Source == EVectorSource::OSM_Farmland)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"farmland\"];";
+	}
+	else if (Source == EVectorSource::OSM_Orchards)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"orchard\"];";
+	}
+	else if (Source == EVectorSource::OSM_Vineyards)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"vineyard\"];";
+	}
+	else if (Source == EVectorSource::OSM_Meadows)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"meadow\"];";
+	}
+	else if (Source == EVectorSource::OSM_Water)
+	{
+		OverpassShortQuery = "nwr[\"natural\"=\"water\"];";
+	}
+	else if (Source == EVectorSource::OSM_Wetlands)
+	{
+		OverpassShortQuery = "nwr[\"natural\"=\"wetland\"];";
+	}
 
 	Super::SetOverpassShortQuery();
 }
@@ -217,6 +241,11 @@ if (Added > 0) NumGeometries++;
 	Tags.AddUnique(AreaTag);
 	SetGeometry(Geometry);
 	if (!MaskAssetPath.IsEmpty()) ExportMask(bIsUserInitiated);
+
+	if (NumGeometries == 0 && bIsUserInitiated && IsRaster() && BoundingMethod == EBoundingMethod::BoundingActor)
+	{
+		LCReporter::ShowError(LOCTEXT("AOGRGeometry::OnGenerate::NoPolygon", "No new polygon was found in this area."));
+	}
 
 	if (NumGeometries > 0)
 	{

@@ -14,7 +14,7 @@ public:
 		int Zoom0, int MinX0, int MaxX0, int MinY0, int MaxY0,
 		bool bMaxY_IsNorth0, bool bGeoreferenceSlippyTiles0, bool bDecodeMapbox0,
 		bool bUseTerrariumFormula0,
-		FString CRS0)
+		FString CRS0, bool bAllowMissingTiles0)
 	{
 		Name = Name0;
 		Layer = Layer0;
@@ -31,6 +31,7 @@ public:
 		bDecodeMapbox = bDecodeMapbox0;
 		bUseTerrariumFormula = bUseTerrariumFormula0;
 		bAllowInvalidTiles = bAllowInvalidTiles0;
+		bAllowMissingTiles = bAllowMissingTiles0;
 		bEnableParallelDownload = bEnableParallelDownload0;
 	};
 
@@ -42,6 +43,7 @@ public:
 
 protected:
 	bool bAllowInvalidTiles;
+	bool bAllowMissingTiles;
 	bool bEnableParallelDownload;
 	FString Name;
 	FString Layer;

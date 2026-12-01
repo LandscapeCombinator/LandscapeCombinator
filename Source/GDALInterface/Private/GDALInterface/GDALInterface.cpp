@@ -14,6 +14,9 @@
 #include "GenericPlatform/GenericPlatformHttp.h"
 #include "Misc/Paths.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/Guid.h"
+#include "Misc/ScopeExit.h"
+#include "Polygon2.h"
 
 #include "HAL/FileManager.h"
 
@@ -697,7 +700,7 @@ bool GDALInterface::Translate(FString SourceFile, FString TargetFile, TArray<FSt
 	return true;
 }
 
-bool GDALInterface::Merge(TArray<FString> SourceFiles, FString TargetFile)
+bool GDALInterface::Merge(TArray<FString> SourceFiles, FString TargetFile, bool bStrict)
 {
 	UE_LOG(LogGDALInterface, Log, TEXT("Merging %s into %s"), *FString::Join(SourceFiles, TEXT(", ")), *TargetFile);
 	const int NumFiles = SourceFiles.Num();
@@ -708,15 +711,20 @@ bool GDALInterface::Merge(TArray<FString> SourceFiles, FString TargetFile)
 		papszSrcDSNames = CSLAddString(papszSrcDSNames, TCHAR_TO_UTF8(*SourceFiles[i]));
 	}
 
+	char** papszArgv = bStrict ? CSLAddString(nullptr, "-strict") : nullptr;
+	GDALBuildVRTOptions* Options = GDALBuildVRTOptionsNew(papszArgv, nullptr);
+	CSLDestroy(papszArgv);
+
 	int pbUsageError;
 	GDALDatasetH DatasetVRT = GDALBuildVRT(
 		TCHAR_TO_UTF8(*TargetFile),
 		SourceFiles.Num(),
 		NULL,
 		papszSrcDSNames,
-		NULL,
+		Options,
 		&pbUsageError
 	);
+	GDALBuildVRTOptionsFree(Options);
 	
 	if (!DatasetVRT)
 	{
@@ -1214,6 +1222,223 @@ TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FStri
 	for (auto& Pair : LayerTransforms) OGRCoordinateTransformation::DestroyCT(Pair.Value);
 
 	return PointLists;
+}
+
+namespace
+{
+	struct FGDALDatasetCloser
+	{
+		void operator()(GDALDataset* Dataset) const { GDALClose(Dataset); }
+	};
+
+	struct FCoordinateTransformationDestroyer
+	{
+		void operator()(OGRCoordinateTransformation* Transformation) const { OGRCoordinateTransformation::DestroyCT(Transformation); }
+	};
+
+	using FCoordinateTransformationPtr = TUniquePtr<OGRCoordinateTransformation, FCoordinateTransformationDestroyer>;
+	using FGDALDatasetPtr = TUniquePtr<GDALDataset, FGDALDatasetCloser>;
+
+	GDALDataset* PolygonizeError(const FText& Message)
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("PolygonizeRasterError", "Could not extract polygons from the image.\n{0}\n{1}"),
+			Message,
+			FText::FromString(FString(UTF8_TO_TCHAR(CPLGetLastErrorMsg())))
+		));
+		return nullptr;
+	}
+
+	bool GetPixelWindow(const OGREnvelope& Bounds, const double (&GeoTransform)[6], int SizeX, int SizeY, FIntRect& OutWindow)
+	{
+		const double X0 = (Bounds.MinX - GeoTransform[0]) / GeoTransform[1];
+		const double X1 = (Bounds.MaxX - GeoTransform[0]) / GeoTransform[1];
+		const double Y0 = (Bounds.MinY - GeoTransform[3]) / GeoTransform[5];
+		const double Y1 = (Bounds.MaxY - GeoTransform[3]) / GeoTransform[5];
+		OutWindow.Min.X = FMath::FloorToInt32(FMath::Clamp(FMath::Min(X0, X1), 0.0, (double) SizeX));
+		OutWindow.Max.X = FMath::CeilToInt32(FMath::Clamp(FMath::Max(X0, X1), 0.0, (double) SizeX));
+		OutWindow.Min.Y = FMath::FloorToInt32(FMath::Clamp(FMath::Min(Y0, Y1), 0.0, (double) SizeY));
+		OutWindow.Max.Y = FMath::CeilToInt32(FMath::Clamp(FMath::Max(Y0, Y1), 0.0, (double) SizeY));
+		return OutWindow.Width() > 0 && OutWindow.Height() > 0;
+	}
+
+	bool ReadMatchingPixels(GDALDataset* Raster, const FIntRect& Window, const FPolygonizeParameters& Parameters, GDALRasterBand* Mask)
+	{
+		const int Width = Window.Width();
+		const int NumBands = Parameters.bMatchColor ? 3 : 1;
+		const double Color[3] = { (double) Parameters.Color.R, (double) Parameters.Color.G, (double) Parameters.Color.B };
+
+		TArray<double> Values;
+		TArray<uint8> Matches, Valid, BandValid;
+		Values.SetNumUninitialized(Width);
+		Matches.SetNumUninitialized(Width);
+		Valid.SetNumUninitialized(Width);
+		BandValid.SetNumUninitialized(Width);
+
+		for (int Y = 0; Y < Window.Height(); Y++)
+		{
+			FMemory::Memset(Matches.GetData(), 1, Width);
+			FMemory::Memzero(Valid.GetData(), Width);
+			for (int Band = 0; Band < NumBands; Band++)
+			{
+				const double Min = Parameters.bMatchColor ? Color[Band] - Parameters.Tolerance : Parameters.MinValue;
+				const double Max = Parameters.bMatchColor ? Color[Band] + Parameters.Tolerance : Parameters.MaxValue;
+				GDALRasterBand* RasterBand = Raster->GetRasterBand(Band + 1);
+				if (
+					RasterBand->RasterIO(GF_Read, Window.Min.X, Window.Min.Y + Y, Width, 1, Values.GetData(), Width, 1, GDT_Float64, 0, 0) != CE_None ||
+					RasterBand->GetMaskBand()->RasterIO(GF_Read, Window.Min.X, Window.Min.Y + Y, Width, 1, BandValid.GetData(), Width, 1, GDT_Byte, 0, 0) != CE_None
+				)
+				{
+					return false;
+				}
+
+				for (int X = 0; X < Width; X++)
+				{
+					Matches[X] &= Values[X] >= Min && Values[X] <= Max;
+					Valid[X] |= BandValid[X];
+				}
+			}
+			for (int X = 0; X < Width; X++) Matches[X] &= Valid[X] != 0;
+			if (Mask->RasterIO(GF_Write, 0, Y, Width, 1, Matches.GetData(), Width, 1, GDT_Byte, 0, 0) != CE_None) return false;
+		}
+
+		return true;
+	}
+
+	bool SimplifyRing(OGRLinearRing* Ring, const FVector2d& PixelSize, double SimplifyPixels)
+	{
+		FPolygon2d Polygon;
+		for (int i = 0; i < Ring->getNumPoints() - 1; i++)
+		{
+			Polygon.AppendVertex(FVector2d(Ring->getX(i), Ring->getY(i)) / PixelSize);
+		}
+
+		Polygon.Simplify(0, SimplifyPixels);
+		if (Polygon.VertexCount() < 3) return false;
+
+		Ring->empty();
+		for (const FVector2d& Vertex : Polygon.GetVertices()) Ring->addPoint(Vertex.X * PixelSize.X, Vertex.Y * PixelSize.Y);
+		Ring->closeRings();
+		return true;
+	}
+
+	bool SimplifyPolygon(OGRPolygon* Polygon, const FVector2d& PixelSize, double SimplifyPixels)
+	{
+		if (SimplifyPixels <= 0) return true;
+		if (!SimplifyRing(Polygon->getExteriorRing(), PixelSize, SimplifyPixels)) return false;
+
+		for (int i = Polygon->getNumInteriorRings() - 1; i >= 0; i--)
+		{
+			if (!SimplifyRing(Polygon->getInteriorRing(i), PixelSize, SimplifyPixels)) Polygon->removeRing(i + 1);
+		}
+		return true;
+	}
+}
+
+GDALDataset* GDALInterface::PolygonizeRaster(const TArray<FString>& Files, const FString& DefaultCRS, const double* Bounds4326, const FPolygonizeParameters& Parameters)
+{
+	CPLErrorReset();
+	GDALDriver* Driver = GetGDALDriverManager()->GetDriverByName("MEM");
+	FGDALDatasetPtr Polygons(Driver ? Driver->Create("", 0, 0, 0, GDT_Unknown, nullptr) : nullptr);
+	if (!Polygons) return PolygonizeError(LOCTEXT("PolygonizeRaster::Memory", "Could not create the in-memory dataset."));
+
+	if (Files.IsEmpty())
+	{
+		UE_LOG(LogGDALInterface, Warning, TEXT("There is no image to polygonize"));
+		return Polygons.Release();
+	}
+
+	FString File = Files[0];
+	FString MergedFile;
+	ON_SCOPE_EXIT { if (!MergedFile.IsEmpty()) VSIUnlink(TCHAR_TO_UTF8(*MergedFile)); };
+	if (Files.Num() > 1)
+	{
+		MergedFile = FString::Printf(TEXT("/vsimem/%s.vrt"), *FGuid::NewGuid().ToString());
+		if (!Merge(Files, MergedFile, true)) return nullptr;
+		File = MergedFile;
+	}
+
+	FGDALDatasetPtr Raster((GDALDataset*) GDALOpenEx(TCHAR_TO_UTF8(*File), GDAL_OF_RASTER, nullptr, nullptr, nullptr));
+	if (!Raster) return PolygonizeError(FText::FromString(File));
+
+	double GeoTransform[6];
+	if (Raster->GetGeoTransform(GeoTransform) != CE_None || GeoTransform[1] == 0 || GeoTransform[5] == 0 || GeoTransform[2] != 0 || GeoTransform[4] != 0)
+	{
+		return PolygonizeError(LOCTEXT("PolygonizeRaster::GeoTransform", "The image must be georeferenced and not rotated."));
+	}
+
+	if (Raster->GetRasterCount() < (Parameters.bMatchColor ? 3 : 1))
+	{
+		return PolygonizeError(LOCTEXT("PolygonizeRaster::Bands", "The image doesn't have enough bands, matching a color requires 3 bands."));
+	}
+
+	OGRSpatialReference WGS84, RasterSRS;
+	if (!SetWellKnownGeogCRS(WGS84, "WGS84")) return nullptr;
+	if (Raster->GetSpatialRef()) RasterSRS = *Raster->GetSpatialRef();
+	else if (!SetCRSFromUserInput(RasterSRS, DefaultCRS)) return nullptr;
+	RasterSRS.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+
+	FCoordinateTransformationPtr FromWGS84(OGRCreateCoordinateTransformation(&WGS84, &RasterSRS));
+	FCoordinateTransformationPtr ToWGS84(OGRCreateCoordinateTransformation(&RasterSRS, &WGS84));
+	const double South = Bounds4326[0], West = Bounds4326[1], North = Bounds4326[2], East = Bounds4326[3];
+	OGREnvelope Bounds;
+	if (!FromWGS84 || !ToWGS84 || !FromWGS84->TransformBounds(West, South, East, North, &Bounds.MinX, &Bounds.MinY, &Bounds.MaxX, &Bounds.MaxY, 21))
+	{
+		return PolygonizeError(LOCTEXT("PolygonizeRaster::Transform", "Could not convert the bounds to the CRS of the image."));
+	}
+
+	FIntRect Window;
+	if (!GetPixelWindow(Bounds, GeoTransform, Raster->GetRasterXSize(), Raster->GetRasterYSize(), Window))
+	{
+		UE_LOG(LogGDALInterface, Warning, TEXT("The image %s does not overlap the bounds"), *File);
+		return Polygons.Release();
+	}
+
+	FGDALDatasetPtr Mask(Driver->Create("", Window.Width(), Window.Height(), 1, GDT_Byte, nullptr));
+	if (!Mask) return PolygonizeError(LOCTEXT("PolygonizeRaster::Mask", "Could not create the in-memory mask."));
+
+	GeoTransform[0] += Window.Min.X * GeoTransform[1];
+	GeoTransform[3] += Window.Min.Y * GeoTransform[5];
+	Mask->SetGeoTransform(GeoTransform);
+
+	OGRLayer* Layer = Polygons->CreateLayer("polygons", &RasterSRS, wkbPolygon, nullptr);
+	GDALRasterBand* MaskBand = Mask->GetRasterBand(1);
+	if (
+		!Layer ||
+		!ReadMatchingPixels(Raster.Get(), Window, Parameters, MaskBand) ||
+		GDALPolygonize(MaskBand, MaskBand, OGRLayer::ToHandle(Layer), -1, nullptr, nullptr, nullptr) != CE_None
+	)
+	{
+		return PolygonizeError(LOCTEXT("PolygonizeRaster::Polygonize", "Could not read or polygonize the image."));
+	}
+
+	OGRLayer* ResultLayer = Polygons->CreateLayer("result", &WGS84, wkbPolygon, nullptr);
+	if (!ResultLayer) return PolygonizeError(LOCTEXT("PolygonizeRaster::Memory2", "Could not create the in-memory layer."));
+
+	const FVector2d PixelSize(FMath::Abs(GeoTransform[1]), FMath::Abs(GeoTransform[5]));
+	for (auto& Feature : Layer)
+	{
+		OGRGeometry* Geometry = Feature->GetGeometryRef();
+		if (!Geometry || wkbFlatten(Geometry->getGeometryType()) != wkbPolygon) continue;
+
+		OGRPolygon* Polygon = Geometry->toPolygon();
+		const double PixelArea = Polygon->get_Area();
+		if (!SimplifyPolygon(Polygon, PixelSize, Parameters.SimplifyPixels)) continue;
+
+		const double SimplifiedArea = Polygon->get_Area();
+		if (SimplifiedArea <= 0 || Polygon->transform(ToWGS84.Get()) != OGRERR_NONE) continue;
+		if (Polygon->get_GeodesicArea(&WGS84) * PixelArea / SimplifiedArea < Parameters.MinAreaM2) continue;
+
+		OGRFeature ResultFeature(ResultLayer->GetLayerDefn());
+		ResultFeature.SetGeometry(Polygon);
+		if (ResultLayer->CreateFeature(&ResultFeature) != OGRERR_NONE)
+		{
+			return PolygonizeError(LOCTEXT("PolygonizeRaster::Feature", "Could not store a polygon."));
+		}
+	}
+
+	Polygons->DeleteLayer(0);
+	return Polygons.Release();
 }
 
 GDALDataset* GDALInterface::LoadGDALVectorDatasetFromFile(const FString &File)

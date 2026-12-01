@@ -100,17 +100,25 @@ bool HMXYZ::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 			int X = i % (MaxX - MinX + 1) + MinX;
 			int Y = i / (MaxX - MinX + 1) + MinY;
 
+			FString QuadKey;
+			for (int Bit = Zoom - 1; Bit >= 0; Bit--)
+			{
+				QuadKey.AppendInt(((X >> Bit) & 1) + 2 * ((Y >> Bit) & 1));
+			}
+
 			FString ReplacedURL =
 				URL.Replace(TEXT("{z}"), *FString::FromInt(Zoom))
 				   .Replace(TEXT("{x}"), *FString::FromInt(X))
-				   .Replace(TEXT("{y}"), *FString::FromInt(Y));
+				   .Replace(TEXT("{y}"), *FString::FromInt(Y))
+				   .Replace(TEXT("{q}"), *QuadKey);
 			FString DownloadFile = FPaths::Combine(DownloadDir, FString::Format(TEXT("{0}-{1}-{2}-{3}.{4}"), { Layer, Zoom, X, Y, Format }));
 			int XOffset = X - MinX;
 			int YOffset = bMaxY_IsNorth ? MaxY - Y : Y - MinY;
 
 			FString FileName = FString::Format(TEXT("{0}_x{1}_y{2}"), { Name, XOffset, YOffset });
 
-			if (!Download::SynchronousFromURL(ReplacedURL, DownloadFile)) return false;
+			bool bMissing = false;
+			if (!Download::SynchronousFromURL(ReplacedURL, DownloadFile, false, &bMissing)) return bMissing && bAllowMissingTiles;
 			
 			FString DecodedFile = DownloadFile;
 

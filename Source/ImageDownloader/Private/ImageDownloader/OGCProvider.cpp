@@ -7,6 +7,10 @@
 #include "FileDownloader/Download.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
+#include "Dom/JsonObject.h"
+#include "GenericPlatform/GenericPlatformHttp.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonSerializer.h"
 #include "XmlFile.h"
 #include "XmlNode.h"
 #include "Internationalization/Regex.h"
@@ -19,7 +23,12 @@
 
 FString FOGCProvider::ServiceName() const
 {
-	return Service == EOGCService::WCS ? TEXT("WCS") : TEXT("WMS");
+	switch (Service)
+	{
+		case EOGCService::WCS: return TEXT("WCS");
+		case EOGCService::ArcGIS: return TEXT("ArcGIS");
+		default: return TEXT("WMS");
+	}
 }
 
 static bool DownloadOrShowError(const FString& URL, const FString& File)
@@ -35,6 +44,20 @@ static bool DownloadOrShowError(const FString& URL, const FString& File)
 	return false;
 }
 
+static void SplitArcGISURL(const FString& URL, FString& OutBase, FString& OutQuery)
+{
+	FString Parameters;
+	if (!URL.Split(TEXT("?"), &OutBase, &Parameters)) OutBase = URL;
+	OutBase.RemoveFromEnd(TEXT("/"));
+
+	TArray<FString> Elements;
+	Parameters.ParseIntoArray(Elements, TEXT("&"));
+	for (const FString& Element : Elements)
+	{
+		if (!Element.StartsWith(TEXT("f="))) OutQuery += Element + TEXT("&");
+	}
+}
+
 bool FOGCProvider::LoadFromURL(EOGCService InService, const FString& URL)
 {
 	*this = FOGCProvider();
@@ -45,6 +68,15 @@ bool FOGCProvider::LoadFromURL(EOGCService InService, const FString& URL)
 	if (DownloadDir.IsEmpty()) return false;
 
 	CapabilitiesFile = FPaths::Combine(DownloadDir, FString::Format(TEXT("capabilities_{0}.xsd"), { FTextLocalizationResource::HashString(URL) }));
+
+	if (Service == EOGCService::ArcGIS)
+	{
+		FString Base, Query;
+		SplitArcGISURL(URL, Base, Query);
+		const FString JsonURL = FString::Format(TEXT("{0}?{1}f=json"), { Base, Query });
+		return DownloadOrShowError(JsonURL, CapabilitiesFile) && LoadArcGISCapabilities();
+	}
+
 	if (!DownloadOrShowError(URL, CapabilitiesFile)) return false;
 
 	// The WCS capabilities only list the coverage identifiers: the CRS and bounds come from DescribeCoverage
@@ -395,6 +427,11 @@ bool FOGCProvider::CreateURL(
 		return CreateWCSURL(Width, Height, Name, MinLong, MaxLong, MinLat, MaxLat, URL, bGeoTiff, FileExt);
 	}
 
+	if (Service == EOGCService::ArcGIS)
+	{
+		return CreateArcGISURL(Width, Height, Name, CRS, MinLong, MaxLong, MinLat, MaxLat, URL, bGeoTiff, FileExt);
+	}
+
 	int32 GeoTiffIndex = CapabilitiesContent.Find("image/geotiff");
 	int32 TiffIndex = CapabilitiesContent.Find("image/tiff");
 	bGeoTiff = GeoTiffIndex != INDEX_NONE;
@@ -710,6 +747,114 @@ bool FOGCProvider::CreateWCSURL(
 	URL = FString::Format(
 		TEXT("{0}SERVICE=WCS&VERSION=2.0.1&REQUEST=GetCoverage&COVERAGEID={1}&FORMAT={2}&SUBSET={3}({4},{5})&SUBSET={6}({7},{8})&SCALESIZE={3}({9}),{6}({10})"),
 		{ RequestURL, Name, ImageFormat, XAxis, MinLong, MaxLong, YAxis, MinLat, MaxLat, Width, Height }
+	);
+
+	bGeoTiff = true;
+	FileExt = "tif";
+	return true;
+}
+
+bool FOGCProvider::LoadArcGISCapabilities()
+{
+	TSharedPtr<FJsonObject> Json;
+	if (
+		!FFileHelper::LoadFileToString(CapabilitiesContent, *CapabilitiesFile) ||
+		!FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(CapabilitiesContent), Json) ||
+		!Json.IsValid()
+	)
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("FOGCProvider::LoadArcGISCapabilities::Json", "Could not parse the ArcGIS image service description in {0}."),
+			FText::FromString(CapabilitiesFile)
+		));
+		return false;
+	}
+
+	const TSharedPtr<FJsonObject>* Extent = nullptr;
+	const TSharedPtr<FJsonObject>* SpatialReference = nullptr;
+	double MinX = 0, MinY = 0, MaxX = 0, MaxY = 0;
+	int32 WKID = 0;
+	if (
+		!Json->TryGetObjectField(TEXT("extent"), Extent) ||
+		!(*Extent)->TryGetNumberField(TEXT("xmin"), MinX) ||
+		!(*Extent)->TryGetNumberField(TEXT("ymin"), MinY) ||
+		!(*Extent)->TryGetNumberField(TEXT("xmax"), MaxX) ||
+		!(*Extent)->TryGetNumberField(TEXT("ymax"), MaxY) ||
+		!(*Extent)->TryGetObjectField(TEXT("spatialReference"), SpatialReference) ||
+		(
+			!(*SpatialReference)->TryGetNumberField(TEXT("latestWkid"), WKID) &&
+			!(*SpatialReference)->TryGetNumberField(TEXT("wkid"), WKID)
+		)
+	)
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("FOGCProvider::LoadArcGISCapabilities::Extent", "Could not find the extent and the CRS of the ArcGIS image service in file {0}."),
+			FText::FromString(CapabilitiesFile)
+		));
+		return false;
+	}
+
+	const FString CRS = FString::Printf(TEXT("%s:%d"), WKID > 32767 ? TEXT("ESRI") : TEXT("EPSG"), WKID);
+	auto AddLayer = [this, &CRS, MinX, MinY, MaxX, MaxY](const FString& Name, const FString& Abstract)
+	{
+		Names.Add(Name);
+		Titles.Add(Name);
+		Abstracts.Add(Abstract);
+		CRSs.Add(CRS);
+		MinXs.Add(MinX);
+		MinYs.Add(MinY);
+		MaxXs.Add(MaxX);
+		MaxYs.Add(MaxY);
+	};
+
+	FString Description;
+	Json->TryGetStringField(TEXT("serviceDescription"), Description);
+	AddLayer(TEXT("None"), Description);
+
+	const TArray<TSharedPtr<FJsonValue>>* RasterFunctions = nullptr;
+	if (Json->TryGetArrayField(TEXT("rasterFunctionInfos"), RasterFunctions))
+	{
+		for (const TSharedPtr<FJsonValue>& RasterFunction : *RasterFunctions)
+		{
+			const TSharedPtr<FJsonObject>* Info = nullptr;
+			FString Name, Abstract;
+			if (!RasterFunction->TryGetObject(Info) || !(*Info)->TryGetStringField(TEXT("name"), Name) || Names.Contains(Name)) continue;
+
+			(*Info)->TryGetStringField(TEXT("description"), Abstract);
+			AddLayer(Name, Abstract);
+		}
+	}
+
+	Json->TryGetNumberField(TEXT("maxImageWidth"), MaxWidth);
+	Json->TryGetNumberField(TEXT("maxImageHeight"), MaxHeight);
+
+	FString Base, Query;
+	SplitArcGISURL(CapabilitiesURL, Base, Query);
+	RequestURL = FString::Format(TEXT("{0}/exportImage?{1}"), { Base, Query });
+
+	return true;
+}
+
+bool FOGCProvider::CreateArcGISURL(
+	int Width, int Height, FString Name, FString CRS,
+	double MinLong, double MaxLong, double MinLat, double MaxLat,
+	FString &URL, bool &bGeoTiff, FString &FileExt
+)
+{
+	FString Authority, WKID;
+	if (!CRS.Split(TEXT(":"), &Authority, &WKID))
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("FOGCProvider::CreateArcGISURL::CRS", "The CRS '{0}' must have the form EPSG:<number> or ESRI:<number>."),
+			FText::FromString(CRS)
+		));
+		return false;
+	}
+
+	const FString RenderingRule = FGenericPlatformHttp::UrlEncode(FString::Printf(TEXT("{\"rasterFunction\":\"%s\"}"), *Name));
+	URL = FString::Format(
+		TEXT("{0}bbox={1},{2},{3},{4}&bboxSR={5}&imageSR={5}&size={6},{7}&adjustAspectRatio=false&format=tiff&renderingRule={8}&f=image"),
+		{ RequestURL, MinLong, MinLat, MaxLong, MaxLat, WKID, Width, Height, RenderingRule }
 	);
 
 	bGeoTiff = true;

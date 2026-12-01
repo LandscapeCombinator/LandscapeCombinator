@@ -6,6 +6,7 @@
 #include "LCCommon/ActorSelection.h"
 #include "SplineImporter/SplineCollection.h"
 #include "Coordinates/LevelCoordinates.h"
+#include "ImageDownloader/ImageDownloader.h"
 #include "LCCommon/LCGenerator.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 
@@ -31,9 +32,33 @@ enum class EVectorSource: uint8 {
 	OSM_Parks,
 	OSM_SkiSlopes,
 	OSM_Grass,
+	OSM_Farmland,
+	OSM_Orchards,
+	OSM_Vineyards,
+	OSM_Meadows,
+	OSM_Water,
+	OSM_Wetlands,
 	OverpassShortQuery,
 	OverpassQuery,
-	LocalFile
+	LocalFile,
+	Meta_Trees UMETA(DisplayName = "Meta Canopy Height: Trees 1m"),
+	WorldCover_Trees UMETA(DisplayName = "ESA WorldCover: Trees 10m"),
+	WorldCover_Shrubland UMETA(DisplayName = "ESA WorldCover: Shrubland"),
+	WorldCover_Grassland UMETA(DisplayName = "ESA WorldCover: Grassland"),
+	WorldCover_Cropland UMETA(DisplayName = "ESA WorldCover: Cropland"),
+	WorldCover_BuiltUp UMETA(DisplayName = "ESA WorldCover: Built-up"),
+	WorldCover_Bare UMETA(DisplayName = "ESA WorldCover: Bare and Sparse Vegetation"),
+	WorldCover_SnowIce UMETA(DisplayName = "ESA WorldCover: Snow and Ice"),
+	WorldCover_Water UMETA(DisplayName = "ESA WorldCover: Permanent Water"),
+	WorldCover_Wetlands UMETA(DisplayName = "ESA WorldCover: Wetlands and Mangroves"),
+	WorldCover_MossLichen UMETA(DisplayName = "ESA WorldCover: Moss and Lichen"),
+	Raster
+};
+
+UENUM(BlueprintType)
+enum class ERasterMatch: uint8 {
+	ValueRange,
+	Color
 };
 
 UENUM(BlueprintType)
@@ -141,6 +166,51 @@ public:
 
 	bool bBoundingZoneGeodetic = false;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Meta_Trees", EditConditionHides, DisplayPriority = "20", ClampMin = "0")
+	)
+	double MinTreeHeight = 3;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Raster", EditConditionHides, DisplayPriority = "20")
+	)
+	ERasterMatch RasterMatch = ERasterMatch::ValueRange;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Raster && RasterMatch == ERasterMatch::ValueRange", EditConditionHides, DisplayPriority = "21")
+	)
+	double MinValue = 0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Raster && RasterMatch == ERasterMatch::ValueRange", EditConditionHides, DisplayPriority = "22")
+	)
+	double MaxValue = 0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Raster && RasterMatch == ERasterMatch::Color", EditConditionHides, DisplayPriority = "21")
+	)
+	FColor Color = FColor(19, 36, 33);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Raster && RasterMatch == ERasterMatch::Color", EditConditionHides, DisplayPriority = "22", ClampMin = "0", ClampMax = "255")
+	)
+	int ColorTolerance = 18;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "IsRaster()", EditConditionHides, DisplayPriority = "23", ClampMin = "0")
+	)
+	double MinAreaM2 = 50;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "IsRaster()", EditConditionHides, DisplayPriority = "24", ClampMin = "0")
+	)
+	double SimplifyPixels = 1;
+
+	UPROPERTY(VisibleAnywhere, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::Raster", EditConditionHides, DisplayPriority = "30")
+	)
+	TObjectPtr<UImageDownloader> ImageDownloader = nullptr;
+
 	UPROPERTY(
 		AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (DisplayPriority = "4")
@@ -161,9 +231,12 @@ public:
 	
 	UFUNCTION()
 	bool IsOverpass(); 
+
+	UFUNCTION()
+	bool IsRaster();
 	
 	UFUNCTION()
-	virtual bool NeedsBoundingMethod() { return Source == EVectorSource::OverpassShortQuery || IsOverpassPreset() || Source == EVectorSource::LocalFile; }
+	virtual bool NeedsBoundingMethod() { return Source == EVectorSource::OverpassShortQuery || IsOverpassPreset() || Source == EVectorSource::LocalFile || IsRaster(); }
 
 #if WITH_EDITOR
 	virtual AActor* Duplicate(FName FromName, FName ToName) { return nullptr; };
@@ -179,6 +252,10 @@ protected:
 
 	GDALDataset* LoadGDALDataset(bool bIsUserInitiated);
 	GDALDataset* LoadGDALDatasetFromShortQuery(FString ShortQuery, bool bIsUserInitiated);
+	GDALDataset* LoadGDALDatasetFromRaster(bool bIsUserInitiated);
+	bool GetWorldCoverRange(double& MinClass, double& MaxClass);
+	bool DownloadWorldCoverTiles(const double (&Bounds)[4], TArray<FString>& OutFiles);
+	bool DownloadRasterImages(const double (&Bounds)[4], bool bIsUserInitiated, TArray<FString>& OutFiles, FString& OutCRS);
 	bool GetBounds4326(double& South, double& West, double& North, double& East);
 	/* Local files only: gets the WGS84 crop bounds {South, West, North, East}. Returns false (with a warning if the bounds are unavailable) when the file must be imported without cropping. */
 	bool GetLocalFileCropBounds(double (&Bounds)[4]);

@@ -31,6 +31,7 @@ public class SplineImporter : ModuleRules
 				"ConcurrencyHelpers",
 				"Coordinates",
 				"GDALInterface",
+				"ImageDownloader",
 				"LCCommon"
 			}
 		);

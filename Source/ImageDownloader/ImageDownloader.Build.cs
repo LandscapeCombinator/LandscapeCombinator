@@ -37,6 +37,7 @@ public class ImageDownloader : ModuleRules
 				"Slate",
 				"SlateCore",
 				"HTTP",
+				"Json",
 				"XmlParser",
 				"Projects",
 

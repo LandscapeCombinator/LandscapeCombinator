@@ -46,6 +46,32 @@ Heightmap and Imagery Providers
 
 * [MapTiler](https://www.maptiler.com/)
 
+* [NextZen](https://www.nextzen.org/)
+
+* [Canopy Height Maps v2](https://registry.opendata.aws/dataforgood-fb-forestsv2/) by Meta and World Resources Institute (WRI), 2026, source imagery © 2016 [Vantor](https://vantor.com/product/vivid/mosaic/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/))
+
+* [ESA WorldCover](https://esa-worldcover.org/) 10 m 2021 v200, © ESA WorldCover project 2021 / Contains modified Copernicus Sentinel data (2021) processed by ESA WorldCover consortium ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), [doi:10.5281/zenodo.7254221](https://doi.org/10.5281/zenodo.7254221)
+
+* [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/)
+
+* [EOX Sentinel-2 cloudless](https://s2maps.eu/) by EOX IT Services GmbH, contains modified Copernicus Sentinel data
+
+* [USGS The National Map](https://www.usgs.gov/the-national-map-data-delivery) (3DEP elevation, topographic maps and imagery)
+
+* [USGS Astrogeology](https://astrogeology.usgs.gov/) for the Moon, Mars and other planetary bodies
+
+* [NASA GIBS](https://www.earthdata.nasa.gov/gibs) (Blue Marble)
+
+* [Infraestructura de Datos Espaciales de Uruguay (IDEuy)](https://www.gub.uy/infraestructura-datos-espaciales/) for the Uruguay imagery
+
+* [Geoscience Australia](https://elevation.fsdf.org.au/) for the Australia LiDAR 5m
+
+* [AHN](https://www.ahn.nl/), served by [PDOK](https://www.pdok.nl/), for the Netherlands DTM
+
+* [Instituto Geográfico Nacional](https://pnoa.ign.es/) for the Spain MDT 5m
+
+* [Città Metropolitana di Napoli](https://sit.cittametropolitana.na.it/) for the Napoli LiDAR DTM
+
 
 Data for Splines and Procedural Foliage
 ---------------------------------------

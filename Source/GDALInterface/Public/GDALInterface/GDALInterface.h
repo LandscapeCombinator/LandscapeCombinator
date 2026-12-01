@@ -23,6 +23,17 @@ struct FPointList
 	TMap<FString, FString> Fields;
 };
 
+struct FPolygonizeParameters
+{
+	bool bMatchColor = false;
+	double MinValue = 0;
+	double MaxValue = 0;
+	FColor Color = FColor::Black;
+	int Tolerance = 0;
+	double MinAreaM2 = 0;
+	double SimplifyPixels = 0;
+};
+
 #define LOCTEXT_NAMESPACE "FGDALInterfaceModule"
 
 class GDALINTERFACE_API GDALInterface
@@ -54,7 +65,7 @@ public:
 	static bool Warp(FString SourceFile, FString TargetFile, FString InCRS, FString OutCRS, bool bCrop, int NoData);
 	static bool Warp(TArray<FString> SourceFiles, FString TargetFolder, FString InCRS, FString OutCRS, bool bCrop, int NoData);
 	static bool Warp(FString SourceFile, FString TargetFile, TArray<FString> Args);
-	static bool Merge(TArray<FString> SourceFiles, FString TargetFile);
+	static bool Merge(TArray<FString> SourceFiles, FString TargetFile, bool bStrict = false);
 	static bool AddGeoreference(FString InputFile, FString OutputFile, FString CRS, double MinLong, double MaxLong, double MinLat, double MaxLat, TArray<FString> OpenOptions = {});
 	static FString GetColorInterpretation(const FString &File);
 
@@ -73,6 +84,7 @@ public:
 	static void XYZTileToEPSG3857(double X, double Y, int Zoom, double &OutLong, double &OutLat);
 	static void EPSG3857ToXYZTile(double Long, double Lat, int Zoom, int &OutX, int &OutY);
 
+	static GDALDataset* PolygonizeRaster(const TArray<FString>& Files, const FString& DefaultCRS, const double* Bounds4326, const FPolygonizeParameters& Parameters);
 	static GDALDataset* LoadGDALVectorDatasetFromFile(const FString &File);
 	static GDALDataset* LoadGDALVectorDatasetFromQuery(FString Query, bool bIsUserInitiated);
 
