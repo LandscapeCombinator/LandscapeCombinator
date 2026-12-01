@@ -96,6 +96,30 @@ void ASplineImporter::SetOverpassShortQuery()
 	{
 		OverpassShortQuery = "way[\"landuse\"=\"grass\"];way[\"natural\"=\"grassland\"];";
 	}
+	else if (Source == EVectorSource::OSM_Farmland)
+	{
+		OverpassShortQuery = "way[\"landuse\"=\"farmland\"];";
+	}
+	else if (Source == EVectorSource::OSM_Orchards)
+	{
+		OverpassShortQuery = "way[\"landuse\"=\"orchard\"];";
+	}
+	else if (Source == EVectorSource::OSM_Vineyards)
+	{
+		OverpassShortQuery = "way[\"landuse\"=\"vineyard\"];";
+	}
+	else if (Source == EVectorSource::OSM_Meadows)
+	{
+		OverpassShortQuery = "way[\"landuse\"=\"meadow\"];";
+	}
+	else if (Source == EVectorSource::OSM_Water)
+	{
+		OverpassShortQuery = "way[\"natural\"=\"water\"];";
+	}
+	else if (Source == EVectorSource::OSM_Wetlands)
+	{
+		OverpassShortQuery = "way[\"natural\"=\"wetland\"];";
+	}
 
 	Super::SetOverpassShortQuery();
 }

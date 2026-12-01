@@ -13,7 +13,8 @@ UENUM()
 enum class EOGCService : uint8
 {
 	WMS,
-	WCS
+	WCS,
+	ArcGIS
 };
 
 /**
@@ -113,6 +114,9 @@ private:
 	bool CreateWCSURL(int Width, int Height, FString Name, double MinLong, double MaxLong, double MinLat, double MaxLat, FString &URL, bool &bGeoTiff, FString &FileExt);
 
 	FString DescribeCoverageURL;
+
+	bool LoadArcGISCapabilities();
+	bool CreateArcGISURL(int Width, int Height, FString Name, FString CRS, double MinLong, double MaxLong, double MinLat, double MaxLat, FString &URL, bool &bGeoTiff, FString &FileExt);
 };
 
 #undef LOCTEXT_NAMESPACE

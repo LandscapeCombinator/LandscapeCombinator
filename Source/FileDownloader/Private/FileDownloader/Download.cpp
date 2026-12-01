@@ -213,7 +213,7 @@ static bool SaveResponse(const FString& URL, const FString& File, const FHttpRes
 	return true;
 }
 
-bool Download::SynchronousFromURL(const FString& URL, const FString& File, bool bProgress)
+bool Download::SynchronousFromURL(const FString& URL, const FString& File, bool bProgress, bool* bOutMissing)
 {
 	if (IsInGameThread())
 	{
@@ -264,6 +264,8 @@ bool Download::SynchronousFromURL(const FString& URL, const FString& File, bool 
 	UE_LOG(LogFileDownloader, Log, TEXT("Waiting for download to complete (%.0fs timeout)"), TimeoutSeconds);
 	const FHttpResponsePtr Response = RequestAndWait("GET", URL, TimeoutSeconds, Progress);
 	UE_LOG(LogFileDownloader, Log, TEXT("Finished waiting for download to complete"));
+
+	if (bOutMissing) *bOutMissing = Response && Response->GetResponseCode() == EHttpResponseCodes::NotFound;
 
 	return SaveResponse(URL, File, Response);
 }

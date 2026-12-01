@@ -92,6 +92,15 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 	if (MinX != MaxX || MinY != MaxY) TileSuffix += FString::Printf(TEXT("-%d-%d"), MaxX, MaxY);
 	if (IsXYZ())
 	{
+		if (ImageSourceKind == EImageSourceKind::Meta_CanopyHeight && Zoom != MetaCanopyHeightZoom)
+		{
+			LCReporter::ShowError(FText::Format(
+				NSLOCTEXT("FImageDownloaderModule", "ConfigureForTilesMetaZoom", "Meta Canopy Height requires Position Based Generation to use zoom level {0}."),
+				FText::AsNumber(MetaCanopyHeightZoom)
+			));
+			return false;
+		}
+
 		if (bGeodetic)
 		{
 			if (!bGeoreferenceSlippyTiles)
@@ -371,6 +380,7 @@ HMFetcher* UImageDownloader::CreateInitialFetcher(bool bIsUserInitiated, FString
 				FString URL2;
 				bool bGeoreferenceSlippyTiles2;
 				bool bMaxY_IsNorth2;
+				FString XYZ_CRS2 = XYZ_CRS;
 
 
 				if (IsMapbox())
@@ -468,6 +478,16 @@ HMFetcher* UImageDownloader::CreateInitialFetcher(bool bIsUserInitiated, FString
 					bGeoreferenceSlippyTiles2 = true;
 					bMaxY_IsNorth2 = false;
 				}
+				else if (ImageSourceKind == EImageSourceKind::Meta_CanopyHeight)
+				{
+					Layer = "MetaCanopyHeightV2";
+					Format = "tif";
+					URL2 = "https://dataforgood-fb-data.s3.amazonaws.com/forests/v2/global/dinov3_global_chm_v2_ml3/chm/{q}.tif";
+
+					bGeoreferenceSlippyTiles2 = false;
+					bMaxY_IsNorth2 = false;
+					XYZ_CRS2 = "EPSG:3857";
+				}
 				else if (IsNextZen())
 				{
 					FString NextZenToken2 = GetNextZenToken();
@@ -514,7 +534,8 @@ HMFetcher* UImageDownloader::CreateInitialFetcher(bool bIsUserInitiated, FString
 							ImageSourceKind == EImageSourceKind::AWS_TerrainTiles,
 							ImageSourceKind == EImageSourceKind::NextZen_Heightmaps ||
 							ImageSourceKind == EImageSourceKind::AWS_TerrainTiles,
-						XYZ_CRS
+						XYZ_CRS2,
+						ImageSourceKind == EImageSourceKind::Meta_CanopyHeight
 					),
 					true
 				);
@@ -695,11 +716,16 @@ FString UImageDownloader::GetNextZenToken()
 
 bool UImageDownloader::IsGenericOGC()
 {
-	return ImageSourceKind == EImageSourceKind::GenericWMS || ImageSourceKind == EImageSourceKind::GenericWCS;
+	return
+		ImageSourceKind == EImageSourceKind::GenericWMS ||
+		ImageSourceKind == EImageSourceKind::GenericWCS ||
+		ImageSourceKind == EImageSourceKind::GenericArcGIS;
 }
 
 EOGCService UImageDownloader::GetOGCService()
 {
+	if (ImageSourceKind == EImageSourceKind::GenericArcGIS) return EOGCService::ArcGIS;
+
 	return
 		ImageSourceKind == EImageSourceKind::GenericWCS ||
 		ImageSourceKind == EImageSourceKind::Netherlands_AHN4 ||
@@ -733,6 +759,7 @@ bool UImageDownloader::IsOGC()
 		ImageSourceKind == EImageSourceKind::Moon_Elevation ||
 		ImageSourceKind == EImageSourceKind::Moon_Imagery ||
 		ImageSourceKind == EImageSourceKind::Australia_LiDAR5m || 
+		ImageSourceKind == EImageSourceKind::GenericArcGIS ||
 		ImageSourceKind == EImageSourceKind::Uruguay_Imagery ||
 		ImageSourceKind == EImageSourceKind::IGN ||
 		ImageSourceKind == EImageSourceKind::SHOM ||
@@ -770,7 +797,7 @@ bool UImageDownloader::IsAWSTerrainTiles()
 
 bool UImageDownloader::IsXYZ()
 {
-	return IsMapbox() || IsMapTiler() || IsNextZen() || IsAWSTerrainTiles() || ImageSourceKind == EImageSourceKind::GenericXYZ;
+	return IsMapbox() || IsMapTiler() || IsNextZen() || IsAWSTerrainTiles() || ImageSourceKind == EImageSourceKind::Meta_CanopyHeight || ImageSourceKind == EImageSourceKind::GenericXYZ;
 }
 
 bool UImageDownloader::HasMultipleLayers()
@@ -913,10 +940,10 @@ bool UImageDownloader::SetSourceParametersFromEPSG4326Box(bool bDialog)
 		double MaxLatRad = FMath::DegreesToRadians(ParametersSelection.MaxLat);
 		double n = 1 << XYZ_Zoom;
 		XYZ_MinX = (ParametersSelection.MinLong + 180) / 360 * n;
-		XYZ_MaxX = (ParametersSelection.MaxLong + 180) / 360 * n;
+		XYZ_MaxX = FMath::Min((ParametersSelection.MaxLong + 180) / 360 * n, n - 1);
 		
-		XYZ_MinY = (1.0 - asinh(FMath::Tan(MaxLatRad)) / UE_PI) / 2.0 * n;
-		XYZ_MaxY = (1.0 - asinh(FMath::Tan(MinLatRad)) / UE_PI) / 2.0 * n;
+		XYZ_MinY = FMath::Max((1.0 - asinh(FMath::Tan(MaxLatRad)) / UE_PI) / 2.0 * n, 0.0);
+		XYZ_MaxY = FMath::Min((1.0 - asinh(FMath::Tan(MinLatRad)) / UE_PI) / 2.0 * n, n - 1);
 
 		return true;
 	}
@@ -1074,7 +1101,7 @@ void UImageDownloader::OnLayerChanged()
 	OGC_Help = "Please enter the coordinates using the following CRS:";
 	OGC_CRS = OGC_Provider.CRSs[LayerIndex];
 	// The WCS provider already orders the bounds as (long, lat)
-	if (OGC_X_IsLong || OGC_Provider.Service == EOGCService::WCS)
+	if (OGC_X_IsLong || OGC_Provider.Service != EOGCService::WMS)
 	{
 		OGC_MinAllowedLong = OGC_Provider.MinXs[LayerIndex];
 		OGC_MaxAllowedLong = OGC_Provider.MaxXs[LayerIndex];
@@ -1282,6 +1309,11 @@ void UImageDownloader::OnImageSourceChanged()
 		else if (IsMapTiler())
 		{
 			if (!ShowMapTilerFreeTierWarning()) return;
+		}
+		else if (ImageSourceKind == EImageSourceKind::Meta_CanopyHeight)
+		{
+			XYZ_Zoom = MetaCanopyHeightZoom;
+			bGeoreferenceSlippyTiles = true;
 		}
 		CapabilitiesURL.Empty();
 		ResetOGCProvider();
