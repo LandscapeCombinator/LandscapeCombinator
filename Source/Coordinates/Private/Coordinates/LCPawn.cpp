@@ -148,8 +148,20 @@ UInputAction* ALCPawn::MakeAxis(UEnhancedInputComponent& Input, TFunction<void(f
 {
 	UInputAction* Action = NewObject<UInputAction>(this);
 	Action->ValueType = EInputActionValueType::Axis1D;
-	Input.BindActionValueLambda(Action, ETriggerEvent::Triggered, [Handler](const FInputActionValue& Value) { Handler(Value.Get<float>()); });
+	Input.BindAction(Action, ETriggerEvent::Triggered, this, &ALCPawn::HandleAxis, MoveTemp(Handler));
 	return Action;
+}
+
+void ALCPawn::HandleAxis(const FInputActionValue& Value, TFunction<void(float)> Handler)
+{
+	Handler(Value.Get<float>());
+}
+
+void ALCPawn::HandleLook(const FInputActionValue& Value)
+{
+	const FVector2D Delta = Value.Get<FVector2D>();
+	AddControllerYawInput(Delta.X);
+	AddControllerPitchInput(-Delta.Y);
 }
 
 void ALCPawn::SetupInputMappings(UEnhancedInputComponent& Input, UInputMappingContext& Context)
@@ -178,12 +190,7 @@ void ALCPawn::SetupInputMappings(UEnhancedInputComponent& Input, UInputMappingCo
 	UInputAction* Look = NewObject<UInputAction>(this);
 	Look->ValueType = EInputActionValueType::Axis2D;
 	Context.MapKey(Look, EKeys::Mouse2D);
-	Input.BindActionValueLambda(Look, ETriggerEvent::Triggered, [this](const FInputActionValue& Value)
-	{
-		const FVector2D Delta = Value.Get<FVector2D>();
-		AddControllerYawInput(Delta.X);
-		AddControllerPitchInput(-Delta.Y);
-	});
+	Input.BindAction(Look, ETriggerEvent::Triggered, this, &ALCPawn::HandleLook);
 }
 
 void ALCPawn::ScaleSpeed(float Factor)
