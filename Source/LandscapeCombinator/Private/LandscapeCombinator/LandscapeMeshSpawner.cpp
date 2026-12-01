@@ -291,6 +291,13 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 
 	for (auto &OutputFile : Files)
 	{
+		const double LowestValidAltitude = -12000;
+		if (GDALInterface::HasValuesBelow(OutputFile, LowestValidAltitude))
+		{
+			UE_LOG(LogLandscapeCombinator, Error, TEXT("Skipping heightmap '%s', it has void pixels below %.0f m"), *OutputFile, LowestValidAltitude);
+			continue;
+		}
+
 		FVector4d ThisFileCoordinates = FVector4d();
 		if (!GDALInterface::GetCoordinates(ThisFileCoordinates, OutputFile)) return false;
 

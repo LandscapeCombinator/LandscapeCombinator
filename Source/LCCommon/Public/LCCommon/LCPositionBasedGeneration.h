@@ -90,6 +90,9 @@ public:
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Skip the generation while the player is higher than this altitude, in km."))
 	double MaxGenerationAltitudeKm = 0;
 
+	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ToolTip = "Measure the minimum and maximum generation altitudes from the actors with this tag, where there is one below or above the position. None: always from the reference surface. Spherical bodies only. Leave it empty on the generators that create these actors."))
+	FName GroundTag;
+
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Maximum number of tiles kept generated, 0 for no limit. Above it, the tiles outside the generation range are destroyed."))
 	int MaxTiles = 0;
 
