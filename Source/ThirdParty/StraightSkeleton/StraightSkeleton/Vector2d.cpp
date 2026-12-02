@@ -135,5 +135,5 @@ bool Vector2d::IsEmpty() const
 
 bool Vector2d::operator < (const Vector2d& right) const
 {
-	return this->hash() < right.hash();
+	return X < right.X || (X == right.X && Y < right.Y);
 }
