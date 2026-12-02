@@ -183,6 +183,17 @@ void ABuilding::DeleteBuilding()
 	Execute_Cleanup(this, true);
 }
 
+void ABuilding::PreRegisterAllComponents()
+{
+	Super::PreRegisterAllComponents();
+
+	if (GetWorld()->IsGameWorld())
+	{
+		SplineComponent->SetDrawDebug(false);
+		BaseClockwiseSplineComponent->SetDrawDebug(false);
+	}
+}
+
 void ABuilding::Destroyed()
 {
 	Execute_Cleanup(this, true);

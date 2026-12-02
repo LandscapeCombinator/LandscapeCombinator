@@ -30,6 +30,7 @@ class BUILDINGSFROMSPLINES_API ABuilding : public AActor, public ILCGenerator
 public:
 	ABuilding();
 
+	virtual void PreRegisterAllComponents() override;
 	virtual void Destroyed() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	

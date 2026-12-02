@@ -505,6 +505,7 @@ bool ASplineImporter::AddRegularSpline(
 			return false;
 		}
 		SplineCollection->SplineComponents.Add(SplineComponent);
+		SplineComponent->SetDrawDebug(!SplineOwner->GetWorld()->IsGameWorld());
 		SplineComponent->RegisterComponent();
 		SplineComponent->ClearSplinePoints();
 		SplineComponent->SetMobility(EComponentMobility::Static);
