@@ -1,6 +1,5 @@
-#include "LineLinear2d.h"
 #include <limits>
-#include <float.h>
+#include "LineLinear2d.h"
 
 LineLinear2d::LineLinear2d()
 {
@@ -51,7 +50,6 @@ Vector2d LineLinear2d::Collide(LineLinear2d pLine)
 bool LineLinear2d::Contains(Vector2d point)
 {
 	return fabs((point.X * A + point.Y * B + C)) < DBL_EPSILON;
-	// return fabs((point.X * A + point.Y * B + C)) < 1;
 }
 
 std::string LineLinear2d::ToString() const

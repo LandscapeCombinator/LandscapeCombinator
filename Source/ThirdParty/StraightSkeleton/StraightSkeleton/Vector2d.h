@@ -1,8 +1,12 @@
 #pragma once
-#include "HAL/Platform.h"
 #include <cmath>
 #include <string>
 #include <limits>
+
+#ifndef STRAIGHTSKELETON_API
+#define STRAIGHTSKELETON_API
+#endif
+
 class STRAIGHTSKELETON_API Vector2d
 {
 public:
