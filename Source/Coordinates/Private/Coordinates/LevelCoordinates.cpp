@@ -250,14 +250,18 @@ void ALevelCoordinates::ApplySunDirection(const FVector& DirectionToSun)
 
 	for (TActorIterator<ADirectionalLight> It(World); It; ++It)
 	{
-		const ULightComponent* Light = It->GetLightComponent();
+		ULightComponent* Light = It->GetLightComponent();
 		if (!IsValid(Light) || !Light->IsUsedAsAtmosphereSunLight() || Light->GetAtmosphereSunLightIndex() != 0) continue;
 
 		ALevelCoordinates* LightBody = GetBoundBody(*It);
 		if (LightBody && LightBody != this) continue;
 
 		// In the editor the change is recorded; the running game updates the sun every frame
-		if (!World->IsGameWorld()) It->Modify();
+		if (!World->IsGameWorld())
+		{
+			It->Modify();
+			Light->SetMobility(EComponentMobility::Movable);
+		}
 		It->SetActorRotation((-DirectionToSun).Rotation());
 	}
 }
