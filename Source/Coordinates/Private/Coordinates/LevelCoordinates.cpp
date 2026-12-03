@@ -274,6 +274,16 @@ void ALevelCoordinates::MatchSkyAtmosphereToBody()
 	int32 Count = 0;
 	SyncBodyLocation();
 
+	// Atmosphere ground below sphere facets and sea level, air rescaled to keep sea level density
+	const double BodyRadiusKm = GlobalCoordinates->BodyRadiusCm / 100000.0;
+	const double OffsetKm = SphereRadiusOffsetCm / 100000.0;
+	// Cube-sphere facets sag about R / Steps^2 below the sphere (largest at face centers)
+	const double SagKm = (BodyRadiusKm + OffsetKm) / FMath::Square((double) FMath::Max(SphereSteps, 1));
+	const double DepthMarginKm = 0.5;
+	const double DropKm = FMath::Max(0.0, 1.1 * SagKm + DepthMarginKm - OffsetKm);
+	UE_LOG(LogTemp, Verbose, TEXT("MatchSkyAtmosphereToBody: sag %.3f km, ground drop %.3f km"), SagKm, DropKm);
+	const USkyAtmosphereComponent* DefaultSky = GetDefault<USkyAtmosphereComponent>();
+
 	for (TActorIterator<AActor> It(World); It; ++It)
 	{
 		USkyAtmosphereComponent* Sky = It->FindComponentByClass<USkyAtmosphereComponent>();
@@ -284,16 +294,13 @@ void ALevelCoordinates::MatchSkyAtmosphereToBody()
 		if (SkyBody && SkyBody != this) continue;
 
 		Sky->Modify();
-		if (GlobalCoordinates->BodyLocation.IsNearlyZero())
-		{
-			Sky->TransformMode = ESkyAtmosphereTransformMode::PlanetTopAtAbsoluteWorldOrigin;
-		}
-		else
-		{
-			Sky->TransformMode = ESkyAtmosphereTransformMode::PlanetCenterAtComponentTransform;
-			Sky->SetWorldLocation(GlobalCoordinates->SphereCenter());
-		}
-		Sky->BottomRadius = GlobalCoordinates->BodyRadiusCm / 100000.0;
+		Sky->TransformMode = ESkyAtmosphereTransformMode::PlanetCenterAtComponentTransform;
+		Sky->SetWorldLocation(GlobalCoordinates->SphereCenter());
+		Sky->BottomRadius = BodyRadiusKm - DropKm;
+		Sky->AtmosphereHeight = DefaultSky->AtmosphereHeight + DropKm;
+		Sky->RayleighScatteringScale = DefaultSky->RayleighScatteringScale * FMath::Exp(DropKm / Sky->RayleighExponentialDistribution);
+		Sky->MieScatteringScale = DefaultSky->MieScatteringScale * FMath::Exp(DropKm / Sky->MieExponentialDistribution);
+		Sky->MieAbsorptionScale = DefaultSky->MieAbsorptionScale * FMath::Exp(DropKm / Sky->MieExponentialDistribution);
 		Sky->MarkRenderStateDirty();
 		Count++;
 	}
