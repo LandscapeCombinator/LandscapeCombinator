@@ -5,6 +5,8 @@
 
 #ifndef STRAIGHTSKELETON_API
 #define STRAIGHTSKELETON_API
+#else
+#include "HAL/Platform.h"
 #endif
 
 class STRAIGHTSKELETON_API Vector2d

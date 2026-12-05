@@ -1,4 +1,5 @@
 #include "LineLinear2d.h"
+#include <cfloat>
 #include <limits>
 
 LineLinear2d::LineLinear2d()
