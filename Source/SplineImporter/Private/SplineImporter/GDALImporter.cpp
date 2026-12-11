@@ -2,7 +2,7 @@
 
 #include "SplineImporter/GDALImporter.h"
 #include "SplineImporter/LogSplineImporter.h"
-#include "SplineImporter/Overpass.h"
+#include "GDALInterface/Overpass.h"
 #include "FileDownloader/Download.h"
 #include "ImageDownloader/Directories.h"
 #include "LandscapeUtils/LandscapeUtils.h"

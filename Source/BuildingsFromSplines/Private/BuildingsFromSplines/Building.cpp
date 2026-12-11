@@ -1772,7 +1772,7 @@ bool ABuilding::GenerateBuilding_Internal(FName SpawnedActorsPathOverride)
 
 bool ABuilding::ResolveLevels()
 {
-	UOSMUserData* BuildingOSMUserData = Cast<UOSMUserData>(GetRootComponent()->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
+	UOSMUserData* BuildingOSMUserData = UOSMUserData::Get(GetRootComponent());
 	EffectiveNumFloors = ResolvedBCfg->NumFloors;
 	bool bFetchFromUserData = ResolvedBCfg->AutoComputeNumFloors(BuildingOSMUserData, EffectiveNumFloors);
 
@@ -2740,10 +2740,7 @@ void ABuilding::GenerateVolume(FName SpawnedActorsPathOverride)
 	
 	ULCBlueprintLibrary::SetFolderPath2(Volume.Get(), SpawnedActorsPathOverride, SpawnedActorsPath);
 
-	UOSMUserData *BuildingOSMUserData = Cast<UOSMUserData>(this->GetRootComponent()->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
-	UOSMUserData *VolumeOSMUserData = NewObject<UOSMUserData>(Volume->GetRootComponent());
-	VolumeOSMUserData->Fields = BuildingOSMUserData->Fields;
-	Volume->GetRootComponent()->AddAssetUserData(VolumeOSMUserData);
+	UOSMUserData::Copy(GetRootComponent(), Volume->GetRootComponent());
 }
 
 void ABuilding::PostInitProperties()

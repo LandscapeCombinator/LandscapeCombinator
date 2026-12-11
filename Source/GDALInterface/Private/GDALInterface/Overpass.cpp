@@ -1,6 +1,6 @@
 // Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
 
-#include "SplineImporter/Overpass.h"
+#include "GDALInterface/Overpass.h"
 
 FString Overpass::QueryFromShortQuery(FString OverpassServer, double South, double West, double North, double East, FString ShortQuery)
 {

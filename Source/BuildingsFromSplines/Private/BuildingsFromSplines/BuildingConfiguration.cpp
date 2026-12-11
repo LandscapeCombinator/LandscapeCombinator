@@ -70,19 +70,15 @@ bool UBuildingConfiguration::AutoComputeNumFloors(UOSMUserData *BuildingOSMUserD
 		}
 	}
 
-	if (BuildingOSMUserData->Fields.Contains(HeightTag))
+	const TOptional<double> Height = UOSMUserData::GetMeters(BuildingOSMUserData, *HeightTag);
+	if (Height && *Height > 0)
 	{
-		FString HeightString = BuildingOSMUserData->Fields[HeightTag];
-		double Height = FCString::Atod(*HeightString);
-		if (Height > 0)
-		{
-			OutNumFloors = FMath::Max(1, Height * 100 / 300);
-			return true;
-		}
-		else if (!HeightString.IsEmpty())
-		{
-			UE_LOG(LogBuildingsFromSplines, Warning, TEXT("Ignoring height field: '%s'"), *HeightString);
-		}
+		OutNumFloors = FMath::Max(1, *Height * 100 / 300);
+		return true;
+	}
+	if (const FString* HeightString = UOSMUserData::FindField(BuildingOSMUserData, *HeightTag); HeightString && !HeightString->IsEmpty())
+	{
+		UE_LOG(LogBuildingsFromSplines, Warning, TEXT("Ignoring height field: '%s'"), **HeightString);
 	}
 
 	return false;

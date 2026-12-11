@@ -4,7 +4,7 @@
 
 #include "CoreMinimal.h"
 
-class SPLINEIMPORTER_API Overpass
+class GDALINTERFACE_API Overpass
 {
 public:
 	static FString QueryFromShortQuery(FString OverpassServer, double South, double West, double North, double East, FString ShortQuery);

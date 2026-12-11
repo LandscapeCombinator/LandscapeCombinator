@@ -30,7 +30,7 @@
 
 bool FWeightedBuildingConfiguration::MatchesTag(const UOSMUserData* OSMUserData) const
 {
-	const FString* Value = IsValid(OSMUserData) ? OSMUserData->Fields.Find(Tag) : nullptr;
+	const FString* Value = UOSMUserData::FindField(OSMUserData, *Tag);
 	return Value && TagValues.Contains(*Value);
 }
 
@@ -238,7 +238,7 @@ bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, con
 
 	Buildings.Add(Building);
 
-	UOSMUserData *SplineOSMUserData = Cast<UOSMUserData>(SplineComponent->GetAssetUserDataOfClass(UOSMUserData::StaticClass()));
+	UOSMUserData* SplineOSMUserData = UOSMUserData::Get(SplineComponent);
 	Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(BuildingConfigurations, SplineOSMUserData, AreaInSquareMeters);
 
 	Building->SplineComponent->ClearSplinePoints();
@@ -249,12 +249,7 @@ bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, con
 	}
 	Building->SplineComponent->UpdateSpline();
 	
-	if (IsValid(SplineOSMUserData) && Building->GetRootComponent())
-	{
-		UOSMUserData *BuildingOSMUserData = NewObject<UOSMUserData>(Building->GetRootComponent());
-		BuildingOSMUserData->Fields = SplineOSMUserData->Fields;
-		Building->GetRootComponent()->AddAssetUserData(BuildingOSMUserData);
-	}
+	UOSMUserData::Copy(SplineComponent, Building->GetRootComponent());
 
 #if WITH_EDITOR
 	Building->SetIsSpatiallyLoaded(bBuildingsSpatiallyLoaded);

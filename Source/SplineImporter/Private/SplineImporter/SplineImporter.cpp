@@ -2,7 +2,7 @@
 
 #include "SplineImporter/SplineImporter.h"
 #include "SplineImporter/LogSplineImporter.h"
-#include "SplineImporter/Overpass.h"
+#include "GDALInterface/Overpass.h"
 #include "LandscapeUtils/LandscapeUtils.h"
 #include "GDALInterface/GDALInterface.h"
 #include "OSMUserData/OSMUserData.h"
@@ -527,9 +527,7 @@ bool ASplineImporter::AddRegularSpline(
 
 	SplineComponent->ComponentTags.Add(SplineComponentsTag);
 
-	UOSMUserData *OSMUserData = NewObject<UOSMUserData>(SplineComponent);
-	OSMUserData->Fields = PointList.Fields;
-	SplineComponent->AddAssetUserData(OSMUserData);
+	UOSMUserData::Set(SplineComponent, PointList.Fields);
 
 	SplineComponent->ClearSplinePoints();
 

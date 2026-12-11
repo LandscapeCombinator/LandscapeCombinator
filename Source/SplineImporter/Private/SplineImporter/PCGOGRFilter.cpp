@@ -3,7 +3,6 @@
 #include "SplineImporter/PCGOGRFilter.h"
 #include "SplineImporter/LogSplineImporter.h"
 #include "SplineImporter/OGRArealIndex.h"
-#include "SplineImporter/Overpass.h"
 #include "FileDownloader/Download.h"
 #include "Coordinates/LevelCoordinates.h"
 
