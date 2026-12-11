@@ -144,11 +144,13 @@ function Get-UnixGdalArgs {
 function Add-OsmAttributes([string]$GdalShare) {
   $ini = Join-Path $GdalShare 'osmconf.ini'
   $text = [IO.File]::ReadAllText($ini)
+  $common = 'height','building:levels'
+  $extra = @{ lines = 'width','depth'; multipolygons = 'water','waterway','ele','depth' }
   foreach ($section in 'lines','multipolygons','multilinestrings','other_relations') {
     $m = [regex]::Match($text, "(?ms)^\[$section\](?:(?!^\[).)*?^attributes=([^\r\n]*)")
     if (-not $m.Success) { throw "no attributes in section [$section] of $ini" }
     $old = $m.Groups[1]
-    $new = (($old.Value -split ',') + 'height' + 'building:levels' | Select-Object -Unique) -join ','
+    $new = (@($old.Value -split ',') + $common + $extra[$section] | Where-Object { $_ } | Select-Object -Unique) -join ','
     $text = $text.Remove($old.Index, $old.Length).Insert($old.Index, $new)
   }
   [IO.File]::WriteAllText($ini, $text)
