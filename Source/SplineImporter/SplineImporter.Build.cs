@@ -32,6 +32,7 @@ public class SplineImporter : ModuleRules
 				"Coordinates",
 				"GDALInterface",
 				"ImageDownloader",
+				"LandscapeUtils",
 				"LCCommon"
 			}
 		);
@@ -45,7 +46,6 @@ public class SplineImporter : ModuleRules
 
 				// Landscape Combinator Dependencies
 				"AssetRegistry",
-				"LandscapeUtils",
 				"FileDownloader",
 				"OSMUserData",
 			}

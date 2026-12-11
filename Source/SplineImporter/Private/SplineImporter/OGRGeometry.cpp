@@ -242,7 +242,7 @@ if (Added > 0) NumGeometries++;
 	SetGeometry(Geometry);
 	if (!MaskAssetPath.IsEmpty()) ExportMask(bIsUserInitiated);
 
-	if (NumGeometries == 0 && bIsUserInitiated && IsRaster() && BoundingMethod == EBoundingMethod::BoundingActor)
+	if (NumGeometries == 0 && bIsUserInitiated && IsRaster() && BoundingZone.Method == EBoundingMethod::BoundingActor)
 	{
 		LCReporter::ShowError(LOCTEXT("AOGRGeometry::OnGenerate::NoPolygon", "No new polygon was found in this area."));
 	}
@@ -467,12 +467,12 @@ bool AOGRGeometry::ExportMask(bool bIsUserInitiated)
 
 	double WorldMinX = 0, WorldMaxX = 0, WorldMinY = 0, WorldMaxY = 0;
 	int32 SizeX = 0, SizeY = 0;
-	if (BoundingMethod != EBoundingMethod::BoundingActor)
+	if (BoundingZone.Method != EBoundingMethod::BoundingActor)
 	{
 		LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::NeedActor", "Mask export requires Bounding Method = Bounding Actor."));
 		return false;
 	}
-	const FActorSelection Selection = BoundingActorSelection;
+	const FActorSelection Selection = BoundingZone.ActorSelection;
 	const int32 Resolution = FMath::Clamp(MaskResolution, 2, 16384);
 
 	if (!Concurrency::RunOnGameThreadAndWait([&]() {
@@ -647,7 +647,7 @@ bool AOGRGeometry::ApplyMaskToMaterial()
 			LCReporter::ShowError(LOCTEXT("AOGRGeometry::ApplyMaskToMaterial::NoLayer", "Please set the Mask Layer Name."));
 			return false;
 		}
-		if (BoundingMethod != EBoundingMethod::BoundingActor)
+		if (BoundingZone.Method != EBoundingMethod::BoundingActor)
 		{
 			LCReporter::ShowError(LOCTEXT("AOGRGeometry::ApplyMaskToMaterial::NeedActor", "Applying the mask to a material requires Bounding Method = Bounding Actor."));
 			return false;
@@ -661,7 +661,7 @@ bool AOGRGeometry::ApplyMaskToMaterial()
 			return false;
 		}
 
-		AActor* Target = BoundingActorSelection.GetActor(GetWorld());
+		AActor* Target = BoundingZone.ActorSelection.GetActor(GetWorld());
 		if (!IsValid(Target)) return false;
 
 		return ULCMaterialBinding::BindTexture(Target, ULCMaterialBinding::GetSourceKeyOf(this), MaskLayerName, Texture, MaskWorldBoundsMin, MaskWorldBoundsMax, /*bMask=*/true);
@@ -685,7 +685,7 @@ void AOGRGeometry::RemoveMaskBinding()
 {
 	Concurrency::RunOnGameThreadAndWait([this]()
 	{
-		AActor* Target = BoundingActorSelection.GetActor(GetWorld());
+		AActor* Target = BoundingZone.ActorSelection.GetActor(GetWorld());
 		if (IsValid(Target)) ULCMaterialBinding::RemoveSource(Target, ULCMaterialBinding::GetSourceKeyOf(this));
 		return true;
 	});
@@ -791,9 +791,9 @@ AActor *AOGRGeometry::Duplicate(FName FromName, FName ToName)
 	if (AOGRGeometry *NewOGRGeometry =
 		Cast<AOGRGeometry>(GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(this)))
 	{
-		NewOGRGeometry->BoundingActorSelection.ActorTag =
+		NewOGRGeometry->BoundingZone.ActorSelection.ActorTag =
 			ULCBlueprintLibrary::ReplaceName(
-				BoundingActorSelection.ActorTag,
+				BoundingZone.ActorSelection.ActorTag,
 				FromName,
 				ToName
 			);

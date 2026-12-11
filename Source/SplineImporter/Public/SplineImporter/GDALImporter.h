@@ -4,6 +4,7 @@
 
 #include "LogSplineImporter.h"
 #include "LCCommon/ActorSelection.h"
+#include "LandscapeUtils/LCBoundingZone.h"
 #include "SplineImporter/SplineCollection.h"
 #include "Coordinates/LevelCoordinates.h"
 #include "ImageDownloader/ImageDownloader.h"
@@ -61,12 +62,6 @@ enum class ERasterMatch: uint8 {
 	Color
 };
 
-UENUM(BlueprintType)
-enum class EBoundingMethod: uint8 {
-	BoundingActor,
-	TileNumbers
-};
-
 UCLASS()
 class SPLINEIMPORTER_API AGDALImporter : public AActor, public ILCGenerator
 {
@@ -77,13 +72,7 @@ public:
 	
 	virtual bool ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY, int MaxY) override
 	{
-		bBoundingZoneGeodetic = bGeodeticTiles;
-		BoundingMethod = EBoundingMethod::TileNumbers;
-		BoundingZoneZoom = Zoom;
-		BoundingZoneMinX = MinX;
-		BoundingZoneMaxX = MaxX;
-		BoundingZoneMinY = MinY;
-		BoundingZoneMaxY = MaxY;
+		BoundingZone.SetTiles(Zoom, MinX, MaxX, MinY, MaxY, bGeodeticTiles);
 		return true;
 	}
 
@@ -131,40 +120,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (EditCondition = "NeedsBoundingMethod()", EditConditionHides, DisplayPriority = "10")
 	)
-	EBoundingMethod BoundingMethod = EBoundingMethod::BoundingActor;
+	FLCBoundingZone BoundingZone;
 
-	/* Use a volume, a landscape, or another rectangular actor to specify the area on which you want to import vector data. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
-		meta = (EditCondition = "NeedsBoundingMethod() && BoundingMethod == EBoundingMethod::BoundingActor", EditConditionHides, DisplayPriority = "11")
-	)
-	FActorSelection BoundingActorSelection;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
-		meta = (EditCondition = "NeedsBoundingMethod() && BoundingMethod == EBoundingMethod::TileNumbers", EditConditionHides, DisplayPriority = "12")
-	)
-	int BoundingZoneZoom = 14;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
-		meta = (EditCondition = "NeedsBoundingMethod() && BoundingMethod == EBoundingMethod::TileNumbers", EditConditionHides, DisplayPriority = "12")
-	)
-	int BoundingZoneMinX = 0;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
-		meta = (EditCondition = "NeedsBoundingMethod() && BoundingMethod == EBoundingMethod::TileNumbers", EditConditionHides, DisplayPriority = "13")
-	)
-	int BoundingZoneMaxX = 0;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
-		meta = (EditCondition = "NeedsBoundingMethod() && BoundingMethod == EBoundingMethod::TileNumbers", EditConditionHides, DisplayPriority = "14")
-	)
-	int BoundingZoneMinY = 0;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
-		meta = (EditCondition = "NeedsBoundingMethod() && BoundingMethod == EBoundingMethod::TileNumbers", EditConditionHides, DisplayPriority = "15")
-	)
-	int BoundingZoneMaxY = 0;
-
-	bool bBoundingZoneGeodetic = false;
+	virtual void PostLoad() override;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (EditCondition = "Source == EVectorSource::Meta_Trees", EditConditionHides, DisplayPriority = "20", ClampMin = "0")
@@ -264,6 +222,28 @@ protected:
 
 	// Shows an error and returns true if the dataset had features, but all were already handled
 	bool ReportAllFeaturesHandled(bool bHadHandledFeatures);
+
+private:
+	UPROPERTY()
+	EBoundingMethod BoundingMethod_DEPRECATED = EBoundingMethod::BoundingActor;
+
+	UPROPERTY()
+	FActorSelection BoundingActorSelection_DEPRECATED;
+
+	UPROPERTY()
+	int BoundingZoneZoom_DEPRECATED = 14;
+
+	UPROPERTY()
+	int BoundingZoneMinX_DEPRECATED = 0;
+
+	UPROPERTY()
+	int BoundingZoneMaxX_DEPRECATED = 0;
+
+	UPROPERTY()
+	int BoundingZoneMinY_DEPRECATED = 0;
+
+	UPROPERTY()
+	int BoundingZoneMaxY_DEPRECATED = 0;
 };
 
 #undef LOCTEXT_NAMESPACE

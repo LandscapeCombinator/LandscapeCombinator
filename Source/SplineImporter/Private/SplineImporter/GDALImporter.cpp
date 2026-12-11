@@ -80,61 +80,31 @@ bool AGDALImporter::IsOverpass()
 
 bool AGDALImporter::GetBounds4326(double& South, double& West, double& North, double& East)
 {
-	if (BoundingMethod == EBoundingMethod::BoundingActor)
+	return BoundingZone.GetBounds4326(GetWorld(), South, West, North, East);
+}
+
+void AGDALImporter::PostLoad()
+{
+	Super::PostLoad();
+
+	auto Migrate = [](auto& Old, auto& New, const auto& Default)
 	{
-		FVector4d Coordinates;
-		AActor *BoundingActor = nullptr;
-		Concurrency::RunOnGameThreadAndWait([&BoundingActor, this]() {
-			BoundingActor = BoundingActorSelection.GetActor(this->GetWorld());
-			return true;
-		});
+		if (Old == Default) return;
+		New = Old;
+		Old = Default;
+	};
+	Migrate(BoundingMethod_DEPRECATED, BoundingZone.Method, EBoundingMethod::BoundingActor);
+	Migrate(BoundingZoneZoom_DEPRECATED, BoundingZone.Zoom, 14);
+	Migrate(BoundingZoneMinX_DEPRECATED, BoundingZone.MinX, 0);
+	Migrate(BoundingZoneMaxX_DEPRECATED, BoundingZone.MaxX, 0);
+	Migrate(BoundingZoneMinY_DEPRECATED, BoundingZone.MinY, 0);
+	Migrate(BoundingZoneMaxY_DEPRECATED, BoundingZone.MaxY, 0);
 
-		if (!IsValid(BoundingActor)) return false;
-
-		if (!BoundingActor->IsA<ALandscape>())
-		{
-			FVector Origin, BoxExtent;
-			BoundingActor->GetActorBounds(true, Origin, BoxExtent);
-			if (!ALevelCoordinates::GetCRSCoordinatesFromOriginExtent(BoundingActor->GetWorld(), Origin, BoxExtent, "EPSG:4326", Coordinates, this))
-			{
-				LCReporter::ShowError(
-					LOCTEXT("LoadGDALDatasetFromShortQuery2", "Internal error while reading coordinates. Make sure that your level coordinates are valid.")
-				);
-				return false;
-			}
-		}
-		else
-		{
-			ALandscape *Landscape = Cast<ALandscape>(BoundingActor);
-
-			if (!Concurrency::RunOnGameThreadAndWait([Landscape, &Coordinates]() {
-				return LandscapeUtils::GetLandscapeCRSBounds(Landscape, "EPSG:4326", Coordinates);
-			}))
-			{
-				return false;
-			}
-		}
-
-		// EPSG 4326
-		South = Coordinates[2];
-		West = Coordinates[0];
-		North = Coordinates[3];
-		East = Coordinates[1];
-		return true;
-	}
-	else if (BoundingMethod == EBoundingMethod::TileNumbers)
+	const FActorSelection& OldSelection = BoundingActorSelection_DEPRECATED;
+	if (OldSelection.ActorSelectionMode != EActorSelectionMode::ActorTag || !OldSelection.Actor.IsNull() || !OldSelection.ActorTag.IsNone())
 	{
-		const double n = 1 << BoundingZoneZoom;
-		West = BoundingZoneMinX / n * 360.0 - 180;
-		East = (BoundingZoneMaxX + 1) / n * 360.0 - 180;
-		North = bBoundingZoneGeodetic ? 90.0 - BoundingZoneMinY / n * 360.0 : FMath::RadiansToDegrees(FMath::Atan(FMath::Sinh(UE_PI * (1 - 2 * BoundingZoneMinY / n))));
-		South = bBoundingZoneGeodetic ? 90.0 - (BoundingZoneMaxY + 1) / n * 360.0 : FMath::RadiansToDegrees(FMath::Atan(FMath::Sinh(UE_PI * (1 - 2 * (BoundingZoneMaxY + 1) / n))));
-		return true;
-	}
-	else
-	{
-		check(false);
-		return false;
+		BoundingZone.ActorSelection = OldSelection;
+		BoundingActorSelection_DEPRECATED = FActorSelection();
 	}
 }
 

@@ -982,9 +982,9 @@ AActor *ASplineImporter::Duplicate(FName FromName, FName ToName)
 				FromName,
 				ToName
 			);
-		NewSplineImporter->BoundingActorSelection.ActorTag =
+		NewSplineImporter->BoundingZone.ActorSelection.ActorTag =
 			ULCBlueprintLibrary::ReplaceName(
-				BoundingActorSelection.ActorTag,
+				BoundingZone.ActorSelection.ActorTag,
 				FromName,
 				ToName
 			);
