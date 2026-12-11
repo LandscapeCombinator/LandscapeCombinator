@@ -367,6 +367,7 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 		FillComponent->bEnableComplexCollision = true;
 		FillComponent->SetComplexAsSimpleCollisionEnabled(true);
 		FillComponent->SetTangentsType(EDynamicMeshComponentTangentsMode::AutoCalculated);
+		FillComponent->bReceivesDecals = bRoadsReceiveDecals;
 		FillComponent->SetRelativeLocationAndRotation(Pivot, Frame);
 		FillComponent->RegisterComponent();
 		AddInstanceComponent(FillComponent);
@@ -748,6 +749,7 @@ USplineMeshComponent* ARoadsFromSplines::SpawnSplineMeshComponent(const FEdgeSpl
 	MeshComponent->SetEndScale(FVector2D(WidthScale, HeightScale), false);
 	MeshComponent->SetCollisionProfileName(bDisableCollision ? TEXT("NoCollision") : TEXT("BlockAll"));
 	MeshComponent->SetGenerateOverlapEvents(true);
+	MeshComponent->bReceivesDecals = bRoadsReceiveDecals;
 	MeshComponent->MarkRenderStateDirty();
 	MeshComponent->CreationMethod = EComponentCreationMethod::Instance;
 	MeshComponent->RegisterComponent();

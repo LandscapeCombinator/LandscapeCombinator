@@ -235,6 +235,12 @@ public:
 	/* Disable collision on the spawned road meshes. */
 	bool bDisableCollision = false;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Other",
+		meta = (DisplayPriority = "0")
+	)
+	/* Let roads receive decals */
+	bool bRoadsReceiveDecals = false;
+
 	/** Push Out Of Collision */
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Other",
