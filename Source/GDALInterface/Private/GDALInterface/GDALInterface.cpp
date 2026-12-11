@@ -1470,6 +1470,19 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromFile(const FString &File)
 	return Dataset;
 }
 
+static bool HasOverpassRuntimeError(const FString& File)
+{
+	TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*File));
+	if (!Reader) return false;
+	const int64 Size = Reader->TotalSize();
+	const int64 TailSize = FMath::Min<int64>(Size, 4096);
+	TArray<ANSICHAR> Tail;
+	Tail.SetNumZeroed(TailSize + 1);
+	Reader->Seek(Size - TailSize);
+	Reader->Serialize(Tail.GetData(), TailSize);
+	return FCStringAnsi::Strstr(Tail.GetData(), "runtime error") != nullptr;
+}
+
 GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool bIsUserInitiated)
 {
 	UE_LOG(LogGDALInterface, Log, TEXT("Loading dataset from Overpass query: '%s'"), *Query);
@@ -1480,8 +1493,15 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool b
 	uint32 Hash = FTextLocalizationResource::HashString(Query);
 	FString XmlFilePath = FPaths::Combine(DownloadDir, FString::Format(TEXT("overpass_query_{0}.xml"), { Hash }));
 
-	if (!Download::SynchronousFromURL(Query.Replace(TEXT(" "), TEXT("+")), XmlFilePath))
+	const bool bDownloaded = Download::SynchronousFromURL(Query.Replace(TEXT(" "), TEXT("+")), XmlFilePath);
+	const bool bRuntimeError = bDownloaded && HasOverpassRuntimeError(XmlFilePath);
+	if (!bDownloaded || bRuntimeError)
 	{
+		if (bRuntimeError)
+		{
+			UE_LOG(LogGDALInterface, Warning, TEXT("Overpass returned a runtime error (incomplete result), deleting '%s'"), *XmlFilePath);
+			IFileManager::Get().Delete(*XmlFilePath);
+		}
 		if (bIsUserInitiated)
 		{
 			LCReporter::ShowError(FText::Format(
@@ -1491,8 +1511,10 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool b
 		}
 		return nullptr;
 	}
-	
-	return LoadGDALVectorDatasetFromFile(XmlFilePath);
+
+	GDALDataset* Dataset = LoadGDALVectorDatasetFromFile(XmlFilePath);
+	if (!Dataset) IFileManager::Get().Delete(*XmlFilePath);
+	return Dataset;
 }
 
 bool GDALInterface::ExportMesh(const FDynamicMesh3 &Mesh, const FString &File)

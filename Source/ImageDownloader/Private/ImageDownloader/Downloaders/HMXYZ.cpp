@@ -1,13 +1,13 @@
 // Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
 
 #include "ImageDownloader/Downloaders/HMXYZ.h"
+#include "ImageDownloader/RasterDownload.h"
 #include "ImageDownloader/Directories.h"
 #include "ImageDownloader/LogImageDownloader.h"
 
 #include "ConsoleHelpers/Console.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
-#include "FileDownloader/Download.h"
 #include "GDALInterface/GDALInterface.h"
 #include "MapboxHelpers/MapboxHelpers.h"
 #include "LCCommon/LCSettings.h"
@@ -118,7 +118,7 @@ bool HMXYZ::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 			FString FileName = FString::Format(TEXT("{0}_x{1}_y{2}"), { Name, XOffset, YOffset });
 
 			bool bMissing = false;
-			if (!Download::SynchronousFromURL(ReplacedURL, DownloadFile, false, &bMissing)) return bMissing && bAllowMissingTiles;
+			if (!RasterDownload::FromURL(ReplacedURL, DownloadFile, &bMissing)) return bMissing && bAllowMissingTiles;
 			
 			FString DecodedFile = DownloadFile;
 

@@ -3,10 +3,10 @@
 #include "ImageDownloader/Downloaders/HMOGC.h"
 #include "ImageDownloader/Directories.h"
 #include "ImageDownloader/LogImageDownloader.h"
+#include "ImageDownloader/RasterDownload.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
-#include "FileDownloader/Download.h"
 #include "GDALInterface/GDALInterface.h"
 
 #include "HAL/FileManagerGeneric.h"
@@ -158,7 +158,7 @@ bool HMOGC::OnFetch(FString InputCRS, TArray<FString> InputFiles)
 		[this, DownloadURLs, Bounds, FileNames, bGeoTiff, &OutputFilesQueue](int i)
 		{
 			const FString FileName = FPaths::Combine(DownloadDir, FileNames[i]);
-			if (!Download::SynchronousFromURL(DownloadURLs[i], FileName)) return false;
+			if (!RasterDownload::FromURL(DownloadURLs[i], FileName)) return false;
 
 			if (!bGeoTiff || !GDALInterface::HasCRS(FileName))
 			{
