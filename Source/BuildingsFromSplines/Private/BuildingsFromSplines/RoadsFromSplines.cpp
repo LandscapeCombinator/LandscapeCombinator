@@ -549,7 +549,7 @@ TArray<UObject*> ARoadsFromSplines::GetGeneratedObjects() const
 
 bool ARoadsFromSplines::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
 	TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);

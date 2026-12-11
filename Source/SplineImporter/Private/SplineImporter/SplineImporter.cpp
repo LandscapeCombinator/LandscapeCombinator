@@ -740,7 +740,7 @@ bool ASplineImporter::GetUECoordinates(
 
 bool ASplineImporter::Cleanup_Implementation(bool bSkipPrompt) 
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	Modify();
 
 	if (DeleteGeneratedObjects(bSkipPrompt))

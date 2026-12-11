@@ -693,7 +693,7 @@ void AOGRGeometry::RemoveMaskBinding()
 
 bool AOGRGeometry::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	TWeakObjectPtr<AOGRGeometry> WeakThis(this);
 
 	if (!Concurrency::RunOnGameThreadAndWait([WeakThis]() {

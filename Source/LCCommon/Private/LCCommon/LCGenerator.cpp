@@ -242,7 +242,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 	Self = Cast<AActor>(this);
 	if (!Self.IsValid()) return false;
 
-	if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	CurrentStatus = EGeneratorStatus::Generating;
 
 	const TWeakObjectPtr<AActor> WeakSelf = Self;

@@ -52,7 +52,7 @@ void ALandscapeMeshSpawner::DeleteLandscape()
 
 bool ALandscapeMeshSpawner::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	Modify();
 
 	if (!DeleteGeneratedObjects(bSkipPrompt)) return false;

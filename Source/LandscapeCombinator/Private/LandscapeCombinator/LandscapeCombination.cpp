@@ -128,7 +128,7 @@ bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 
 bool ALandscapeCombination::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	Modify();
 
 	for (auto &GeneratorWrapper: Generators)

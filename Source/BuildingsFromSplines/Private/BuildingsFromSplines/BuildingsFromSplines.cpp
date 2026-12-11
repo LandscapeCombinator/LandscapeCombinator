@@ -77,7 +77,7 @@ bool ABuildingsFromSplines::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 
 bool ABuildingsFromSplines::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	Modify();
 	
 	if (DeleteGeneratedObjects(bSkipPrompt))

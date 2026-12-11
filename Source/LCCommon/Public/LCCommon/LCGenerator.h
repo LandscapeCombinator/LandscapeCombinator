@@ -110,6 +110,7 @@ public:
 protected:
 	EGeneratorStatus CurrentStatus = EGeneratorStatus::Idle;
 	EGeneratorStatus FailedStatus() const { return Concurrency::IsCancelRequested() ? EGeneratorStatus::Idle : EGeneratorStatus::Error; }
+	void ResetCancelIfIdle() const { if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false); }
 	TWeakObjectPtr<AActor> Self;
 
 	void GenerationFinished(bool bSuccess)

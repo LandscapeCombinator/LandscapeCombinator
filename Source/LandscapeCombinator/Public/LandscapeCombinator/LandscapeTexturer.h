@@ -137,7 +137,7 @@ public:
 
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override
 	{
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 		Modify();
 
 		if (DeleteGeneratedObjects(bSkipPrompt))

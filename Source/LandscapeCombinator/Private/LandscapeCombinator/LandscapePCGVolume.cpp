@@ -77,7 +77,7 @@ void ALandscapePCGVolume::PostRegisterAllComponents()
 
 bool ALandscapePCGVolume::Cleanup_Implementation(bool bSkipPrompt)
 {
-	if (GetGeneratorStatus() != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+	ResetCancelIfIdle();
 	Modify();
 	
 	if (!IsValid(PCGComponent)) return false;
