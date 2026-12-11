@@ -38,6 +38,7 @@
 #include "ImageDownloader/Transformers/HMFunction.h"
 
 #include "LCCommon/LCSettings.h"
+#include "LCCommon/LCTile.h"
 #include "Coordinates/LevelCoordinates.h"
 #include "LandscapeUtils/LandscapeUtils.h"
 #include "ConcurrencyHelpers/Concurrency.h"
@@ -88,6 +89,7 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 {
 	bTileOutsideCoverage = false;
 	bCropToGeodeticTile = false;
+	TileBoundsWGS84 = FTile::Bounds(Zoom, MinX, MaxX, MinY, MaxY, bGeodetic);
 	TileSuffix = FString::Printf(TEXT("-%d-%d-%d"), Zoom, MinX, MinY);
 	if (MinX != MaxX || MinY != MaxY) TileSuffix += FString::Printf(TEXT("-%d-%d"), MaxX, MaxY);
 	if (IsXYZ())
@@ -108,12 +110,11 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 				LCReporter::ShowError(NSLOCTEXT("FImageDownloaderModule", "ConfigureForTilesGeodeticXYZNotGeoreferenced", "The geodetic tile grid of Position Based Generation requires XYZ sources with Georeference Slippy Tiles enabled."));
 				return false;
 			}
-			const double TileDegrees = 360.0 / (1 << Zoom);
 			const double MaxMercatorLat = 85.0511;
-			ParametersSelection.MinLong = -180.0 + MinX * TileDegrees + 1e-9;
-			ParametersSelection.MaxLong = -180.0 + (MaxX + 1) * TileDegrees - 1e-9;
-			ParametersSelection.MinLat = FMath::Max(90.0 - (MaxY + 1) * TileDegrees, -MaxMercatorLat) + 1e-9;
-			ParametersSelection.MaxLat = FMath::Min(90.0 - MinY * TileDegrees, MaxMercatorLat);
+			ParametersSelection.MinLong = TileBoundsWGS84[0] + 1e-9;
+			ParametersSelection.MaxLong = TileBoundsWGS84[1] - 1e-9;
+			ParametersSelection.MinLat = FMath::Max(TileBoundsWGS84[2], -MaxMercatorLat) + 1e-9;
+			ParametersSelection.MaxLat = FMath::Min(TileBoundsWGS84[3], MaxMercatorLat);
 			bTileOutsideCoverage = ParametersSelection.MinLat >= ParametersSelection.MaxLat;
 			bCropToGeodeticTile = true;
 			XYZ_Zoom = Zoom;
@@ -136,8 +137,7 @@ bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY,
 		FVector4d GridCoordinates;
 		if (bGeodetic)
 		{
-			const double TileDegrees = 360.0 / (1 << Zoom);
-			GridCoordinates = FVector4d(-180.0 + MinX * TileDegrees, -180.0 + (MaxX + 1) * TileDegrees, 90.0 - (MaxY + 1) * TileDegrees, 90.0 - MinY * TileDegrees);
+			GridCoordinates = TileBoundsWGS84;
 		}
 		else
 		{
@@ -936,14 +936,12 @@ bool UImageDownloader::SetSourceParametersFromEPSG4326Box(bool bDialog)
 	}
 	else if (IsXYZ() && bGeoreferenceSlippyTiles)
 	{
-		double MinLatRad = FMath::DegreesToRadians(ParametersSelection.MinLat);
-		double MaxLatRad = FMath::DegreesToRadians(ParametersSelection.MaxLat);
 		double n = 1 << XYZ_Zoom;
 		XYZ_MinX = (ParametersSelection.MinLong + 180) / 360 * n;
 		XYZ_MaxX = FMath::Min((ParametersSelection.MaxLong + 180) / 360 * n, n - 1);
 		
-		XYZ_MinY = FMath::Max((1.0 - asinh(FMath::Tan(MaxLatRad)) / UE_PI) / 2.0 * n, 0.0);
-		XYZ_MaxY = FMath::Min((1.0 - asinh(FMath::Tan(MinLatRad)) / UE_PI) / 2.0 * n, n - 1);
+		XYZ_MinY = FMath::Max(FTile::FractionY(ParametersSelection.MaxLat, false) * n, 0.0);
+		XYZ_MaxY = FMath::Min(FTile::FractionY(ParametersSelection.MinLat, false) * n, n - 1);
 
 		return true;
 	}

@@ -988,6 +988,8 @@ protected:
 
 	HMFetcher* CreateInitialFetcher(bool bIsUserInitiated, FString Name);
 
+	FVector4d TileBoundsWGS84;
+
 	UFUNCTION()
 	bool HasMultipleLayers();
 	

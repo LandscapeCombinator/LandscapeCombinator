@@ -2,49 +2,11 @@
 
 #pragma once
 
-#include "Components/ActorComponent.h" 
+#include "LCCommon/LCTile.h"
+
+#include "Components/ActorComponent.h"
+
 #include "LCPositionBasedGeneration.generated.h"
-
-USTRUCT(BlueprintType)
-struct LCCOMMON_API FTile
-{
-	GENERATED_BODY()
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tile")
-	int Zoom;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tile")
-	int X;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Tile")
-	int Y;
-
-	FTile()
-		: Zoom(0)
-		, X(0)
-		, Y(0)
-	{}
-
-	FTile(int InZoom, int InX, int InY)
-		: Zoom(InZoom)
-		, X(InX)
-		, Y(InY)
-	{}
-
-	bool operator==(const FTile& Other) const
-	{
-		return Zoom == Other.Zoom && X == Other.X && Y == Other.Y;
-	}
-
-	friend uint32 GetTypeHash(const FTile& Other)
-	{
-		uint32 Hash = 0;
-		Hash = FCrc::MemCrc32(&Other.Zoom, sizeof(int));
-		Hash = FCrc::MemCrc32(&Other.X, sizeof(int), Hash);
-		Hash = FCrc::MemCrc32(&Other.Y, sizeof(int), Hash);
-		return Hash;
-	}
-};
 
 USTRUCT(BlueprintType)
 struct LCCOMMON_API FTileRecord

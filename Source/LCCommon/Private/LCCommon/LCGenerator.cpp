@@ -43,23 +43,10 @@ static bool GetPositions(const ULCPositionBasedGeneration* PBG, TArray<FLCGenera
 	return true;
 }
 
-static int GetNumRows(int Zoom, bool bGeodeticTiles)
-{
-	return bGeodeticTiles ? FMath::Max(1, (1 << Zoom) / 2) : 1 << Zoom;
-}
-
-static FTile GetTileAt(const FLCGenerationPosition& Position, int Zoom, bool bGeodeticTiles)
-{
-	const double FractionX = (Position.Longitude + 180.0) / 360.0;
-	const double FractionY = bGeodeticTiles ? (90.0 - Position.Latitude) / 180.0 : (1.0 - asinh(FMath::Tan(FMath::DegreesToRadians(Position.Latitude))) / UE_PI) / 2.0;
-	const int NumRows = GetNumRows(Zoom, bGeodeticTiles);
-	return FTile(Zoom, FMath::FloorToInt(FractionX * (1 << Zoom)), FMath::Clamp(FMath::FloorToInt(FractionY * NumRows), 0, NumRows - 1));
-}
-
 static TArray<FTile> GetTilesAround(const FTile& Center, int Distance, bool bGeodeticTiles)
 {
 	const int NumColumns = 1 << Center.Zoom;
-	const int NumRows = GetNumRows(Center.Zoom, bGeodeticTiles);
+	const int NumRows = FTile::NumRows(Center.Zoom, bGeodeticTiles);
 
 	TArray<FTile> Tiles;
 	for (int X = Center.X - Distance; X <= Center.X + Distance; X++)
@@ -98,7 +85,7 @@ static bool GetWantedTiles(const ULCPositionBasedGeneration* PBG, TSet<FTile>& O
 		const double AltitudeKm = (Position.AltitudeCm - (bFromGround ? GetGroundAltitudeCm(PBG, Position) : 0.0)) / 100000.0;
 		if (PBG->MaxGenerationAltitudeKm > 0 && AltitudeKm > PBG->MaxGenerationAltitudeKm) continue;
 		if (PBG->MinGenerationAltitudeKm > 0 && AltitudeKm < PBG->MinGenerationAltitudeKm) continue;
-		OutTiles.Append(GetTilesAround(GetTileAt(Position, PBG->ZoomLevel, PBG->bGeodeticTiles), PBG->GenerateAllTilesAtDistance, PBG->bGeodeticTiles));
+		OutTiles.Append(GetTilesAround(FTile::At(PBG->ZoomLevel, Position.Longitude, Position.Latitude, PBG->bGeodeticTiles), PBG->GenerateAllTilesAtDistance, PBG->bGeodeticTiles));
 	}
 	return true;
 }
