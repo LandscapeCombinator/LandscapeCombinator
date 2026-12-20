@@ -662,7 +662,12 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 			if (!SplineToEdgeIndices.Contains(SplineComponent)) NewSplines.Emplace(SplineComponent);
 		}
 		if (bAdaptSplineMeshRollToLandscape)
-			return LandscapeUtils::CustomCollisionQueryParams(World, LandscapeSelection, LandscapeCollisionQueryParams);
+		{
+			FLCSurfaceFilter Filter = FLCSurfaceFilter::FromSelection(World, LandscapeSelection);
+			if (!Filter.IsValid()) return false;
+			LandscapeSurfaceFilter = MakeShared<FLCSurfaceFilter>(MoveTemp(Filter));
+			return true;
+		}
 		else
 			return true;
 	}))
@@ -996,7 +1001,7 @@ bool ARoadsFromSplines::ComputeLandscapeRoll(const FVector& LocationWorld, const
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
 	UWorld* World = GetWorld();
-	if (!IsValid(World)) return false;
+	if (!IsValid(World) || !LandscapeSurfaceFilter.IsValid()) return false;
 
 	const FVector Up = UGlobalCoordinates::Up(GlobalCoordinates.Get(), LocationWorld);
 	const FVector Forward = (TangentWorld - FVector::DotProduct(TangentWorld, Up) * Up).GetSafeNormal();
@@ -1015,8 +1020,8 @@ bool ARoadsFromSplines::ComputeLandscapeRoll(const FVector& LocationWorld, const
 	FVector HitLeft, HitRight;
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ComputeLandscapeRoll::LineTrace");
-		if (!LandscapeUtils::GetSurfaceLocation(World, LandscapeCollisionQueryParams, GlobalCoordinates.Get(), LocationWorld - Right * HalfWidth, HitLeft, false) ||
-			!LandscapeUtils::GetSurfaceLocation(World, LandscapeCollisionQueryParams, GlobalCoordinates.Get(), LocationWorld + Right * HalfWidth, HitRight, false))
+		if (!LandscapeUtils::GetSurfaceLocation(World, *LandscapeSurfaceFilter, GlobalCoordinates.Get(), LocationWorld - Right * HalfWidth, HitLeft, false) ||
+			!LandscapeUtils::GetSurfaceLocation(World, *LandscapeSurfaceFilter, GlobalCoordinates.Get(), LocationWorld + Right * HalfWidth, HitRight, false))
 		{
 			return false;
 		}

@@ -215,11 +215,12 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 		return false;
 	}
 
-	FCollisionQueryParams CollisionQueryParams;
-	
-	if (!Concurrency::RunOnGameThreadAndWait([&]() {
-		return LandscapeUtils::CustomCollisionQueryParams(ActorsOrLandscapesToPlaceSplines, CollisionQueryParams);
-	}))
+	FLCSurfaceFilter SurfaceFilter;
+	Concurrency::RunOnGameThreadAndWait([this, &SurfaceFilter]() {
+		SurfaceFilter = FLCSurfaceFilter::FromActors(ActorsOrLandscapesToPlaceSplines);
+		return true;
+	});
+	if (!SurfaceFilter.IsValid())
 	{
 		return false;
 	}
@@ -252,12 +253,12 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 	if (bUseLandscapeSplines)
 	{
 		return Concurrency::RunOnGameThreadThrottledAndWait([&]() {
-			return GenerateLandscapeSplines(bIsUserInitiated, Landscape, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
+			return GenerateLandscapeSplines(bIsUserInitiated, Landscape, SurfaceFilter, OGRTransform, GlobalCoordinates, PointLists);
 		});
 	}
 	else
 	{
-		return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
+		return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, SurfaceFilter, OGRTransform, GlobalCoordinates, PointLists);
 	}
 #else
 
@@ -266,7 +267,7 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 		UE_LOG(LogSplineImporter, Error, TEXT("Cannot create landscape splines at runtime"));
 		return false;
 	}
-	return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
+	return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, SurfaceFilter, OGRTransform, GlobalCoordinates, PointLists);
 
 #endif
 }
@@ -274,7 +275,7 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 bool ASplineImporter::GenerateRegularSplines(
 	bool bIsUserInitiated,
 	FName SpawnedActorsPathOverride,
-	FCollisionQueryParams CollisionQueryParams,
+	const FLCSurfaceFilter& SurfaceFilter,
 	OGRCoordinateTransformation *OGRTransform,
 	UGlobalCoordinates *GlobalCoordinates,
 	TArray<FPointList> &PointLists
@@ -386,7 +387,7 @@ bool ASplineImporter::GenerateRegularSplines(
 			SplineOwners.Add(SplineOwner);
 		}
 
-		if (AddRegularSpline(SplineOwner, CollisionQueryParams, OGRTransform, WeakCoordinates.Get(), PointList))
+		if (AddRegularSpline(SplineOwner, SurfaceFilter, OGRTransform, WeakCoordinates.Get(), PointList))
 		{
 			const TArray<FString> FeatureIds = GDALInterface::GetFeatureIds(PointList.Fields);
 			AlreadyHandledFeatures.Append(FeatureIds);
@@ -417,7 +418,7 @@ bool ASplineImporter::GenerateRegularSplines(
 
 bool ASplineImporter::AddRegularSpline(
 	AActor* SplineOwner,
-	FCollisionQueryParams CollisionQueryParams,
+	const FLCSurfaceFilter& SurfaceFilter,
 	OGRCoordinateTransformation *OGRTransform,
 	UGlobalCoordinates *GlobalCoordinates,
 	FPointList &PointList
@@ -554,7 +555,7 @@ bool ASplineImporter::AddRegularSpline(
 	for (auto &UEPoint: UEPoints)
 	{
 		FVector SurfaceLocation;
-		if (LandscapeUtils::GetSurfaceLocation(World, CollisionQueryParams, GlobalCoordinates, UEPoint, SurfaceLocation, bDebugLineTraces))
+		if (LandscapeUtils::GetSurfaceLocation(World, SurfaceFilter, GlobalCoordinates, UEPoint, SurfaceLocation, bDebugLineTraces))
 		{
 			FVector Location = SurfaceLocation + GlobalCoordinates->Alignment(SurfaceLocation).RotateVector(SplinePointsOffset);
 			SplinePoints.Add(Location);
@@ -703,7 +704,7 @@ bool ASplineImporter::Cleanup_Implementation(bool bSkipPrompt)
 bool ASplineImporter::GenerateLandscapeSplines(
 	bool bIsUserInitiated,
 	ALandscape* Landscape,
-	FCollisionQueryParams CollisionQueryParams,
+	const FLCSurfaceFilter& SurfaceFilter,
 	OGRCoordinateTransformation* OGRTransform,
 	UGlobalCoordinates* GlobalCoordinates,
 	TArray<FPointList>& PointLists
@@ -768,7 +769,7 @@ bool ASplineImporter::GenerateLandscapeSplines(
 
 	for (auto& PointList : PointLists)
 	{
-		AddLandscapeSplinesPoints(CollisionQueryParams, OGRTransform, GlobalCoordinates, LandscapeSplinesComponent, PointList, Points);
+		AddLandscapeSplinesPoints(SurfaceFilter, OGRTransform, GlobalCoordinates, LandscapeSplinesComponent, PointList, Points);
 	}
 
 	UE_LOG(LogSplineImporter, Log, TEXT("Found %d control points"), Points.Num());
@@ -820,7 +821,7 @@ bool ASplineImporter::GenerateLandscapeSplines(
 }
 
 void ASplineImporter::AddLandscapeSplinesPoints(
-	FCollisionQueryParams CollisionQueryParams,
+	const FLCSurfaceFilter& SurfaceFilter,
 	OGRCoordinateTransformation* OGRTransform,
 	UGlobalCoordinates* GlobalCoordinates,
 	ULandscapeSplinesComponent* LandscapeSplinesComponent,
@@ -843,7 +844,7 @@ void ASplineImporter::AddLandscapeSplinesPoints(
 		if (!GetUECoordinates(Longitude, Latitude, OGRTransform, GlobalCoordinates, x, y)) return;
 
 		double z = 0;
-		if (LandscapeUtils::GetZ(World, CollisionQueryParams, x, y, z, bDebugLineTraces))
+		if (LandscapeUtils::GetZ(World, SurfaceFilter, x, y, z, bDebugLineTraces))
 		{
 			FVector Location = FVector(x, y, z) + SplinePointsOffset;
 			FVector LocalLocation = LandscapeSplinesComponent->GetComponentToWorld().InverseTransformPosition(Location);

@@ -15,6 +15,8 @@
 
 #include "RoadsFromSplines.generated.h"
 
+struct FLCSurfaceFilter;
+
 struct FEdgeSplinePoints
 {
 	FVector StartLocal = FVector::ZeroVector;
@@ -341,7 +343,7 @@ protected:
 	TMap<TWeakObjectPtr<USplineComponent>, TArray<int32>> SplineToEdgeIndices;
 	TMap<int32, FRoadEdgeSplineData> EdgeSplineData;
 
-	FCollisionQueryParams LandscapeCollisionQueryParams;
+	TSharedPtr<FLCSurfaceFilter> LandscapeSurfaceFilter;
 
 	TWeakObjectPtr<UGlobalCoordinates> GlobalCoordinates;
 

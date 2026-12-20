@@ -11,6 +11,19 @@
 
 using namespace UE::Geometry;
 
+class UPrimitiveComponent;
+
+struct LANDSCAPEUTILS_API FLCSurfaceFilter
+{
+	TArray<TWeakObjectPtr<UPrimitiveComponent>> Components;
+
+	bool IsValid() const { return !Components.IsEmpty(); }
+
+	static FLCSurfaceFilter FromSelection(const UWorld* World, const FActorSelection& Selection, bool bShowDialog = true);
+	static FLCSurfaceFilter FromActors(const TArray<AActor*>& Actors);
+	static FLCSurfaceFilter FromActor(const AActor* Actor);
+};
+
 class LANDSCAPEUTILS_API LandscapeUtils
 {
 public:
@@ -24,10 +37,12 @@ public:
 	static bool CustomCollisionQueryParams(const TArray<AActor*>& CollidingActors, FCollisionQueryParams &CollisionQueryParams);
 	static bool CustomCollisionQueryParams(const UWorld *World, const FActorSelection &ActorSelection, FCollisionQueryParams &CollisionQueryParams);
 
-	static bool GetZ(UWorld* World, FCollisionQueryParams CollisionQueryParams, double x, double y, double &OutZ, bool bDrawDebugLine = false);
+	static bool GetZ(UWorld* World, const FCollisionQueryParams& CollisionQueryParams, double x, double y, double &OutZ, bool bDrawDebugLine = false);
+	static bool GetZ(UWorld* World, const FLCSurfaceFilter& SurfaceFilter, double x, double y, double &OutZ, bool bDrawDebugLine = false);
 	static bool GetZ(AActor* Actor, double x, double y, double &OutZ, bool bDrawDebugLine = false);
 
-	static bool GetSurfaceLocation(UWorld* World, FCollisionQueryParams CollisionQueryParams, const UGlobalCoordinates* G, const FVector& Location, FVector &OutLocation, bool bDrawDebugLine = false);
+	static bool GetSurfaceLocation(UWorld* World, const FCollisionQueryParams& CollisionQueryParams, const UGlobalCoordinates* G, const FVector& Location, FVector &OutLocation, bool bDrawDebugLine = false);
+	static bool GetSurfaceLocation(UWorld* World, const FLCSurfaceFilter& SurfaceFilter, const UGlobalCoordinates* G, const FVector& Location, FVector &OutLocation, bool bDrawDebugLine = false, FHitResult* OutHit = nullptr);
 
 	static bool CreateMeshFromHeightmap(
 		int Width, int Height, const TArray<float>& Heightmap, const FVector2D & TopLeftCorner, const FVector2D & BottomRightCorner, double ZScale,

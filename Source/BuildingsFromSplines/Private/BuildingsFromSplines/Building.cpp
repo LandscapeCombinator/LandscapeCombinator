@@ -2482,10 +2482,11 @@ void ABuilding::ReprojectSplineOnLandscape()
 	UWorld *World = GetWorld();
 	if (!IsValid(World) || !IsValid(SplineComponent) || !IsValid(ResolvedBCfg)) return;
 
-	FCollisionQueryParams CollisionQueryParams;
+	FLCSurfaceFilter SurfaceFilter;
 
-	if (!Concurrency::RunOnGameThreadAndWait([this, World, &CollisionQueryParams]() {
-		return LandscapeUtils::CustomCollisionQueryParams(World, ResolvedBCfg->ReprojectionActorSelection, CollisionQueryParams);
+	if (!Concurrency::RunOnGameThreadAndWait([this, World, &SurfaceFilter]() {
+		SurfaceFilter = FLCSurfaceFilter::FromSelection(World, ResolvedBCfg->ReprojectionActorSelection, false);
+		return SurfaceFilter.IsValid();
 	}))
 		return;
 
@@ -2497,7 +2498,7 @@ void ABuilding::ReprojectSplineOnLandscape()
 		FVector WorldLocation = SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World);
 
 		FVector NewLocation;
-		if (LandscapeUtils::GetSurfaceLocation(World, CollisionQueryParams, GlobalCoordinates, WorldLocation, NewLocation, false))
+		if (LandscapeUtils::GetSurfaceLocation(World, SurfaceFilter, GlobalCoordinates, WorldLocation, NewLocation, false))
 		{
 			SplineComponent->SetLocationAtSplinePoint(
 				i,

@@ -9,6 +9,10 @@
 #include "GDALInterface/GDALInterface.h"
 
 #include "Components/ModelComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Physics/Experimental/ChaosScopedSceneLock.h"
+#include "Physics/Experimental/PhysScene_Chaos.h"
+#include "UObject/GarbageCollection.h"
 #include "Kismet/KismetMathLibrary.h"
 #include "Internationalization/Regex.h"
 #include "Kismet/GameplayStatics.h"
@@ -17,6 +21,7 @@
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/EngineVersionComparison.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
 #include "Framework/Docking/TabManager.h"
 #include "Misc/Guid.h"
 
@@ -25,6 +30,94 @@
 #endif
 
 #define LOCTEXT_NAMESPACE "FLandscapeUtilsModule"
+
+namespace
+{
+	void CollectActorSurfaceComponents(const AActor* Actor, TArray<TWeakObjectPtr<UPrimitiveComponent>>& OutComponents)
+	{
+		if (!IsValid(Actor)) return;
+		TInlineComponentArray<UPrimitiveComponent*> Primitives(Actor);
+		for (UPrimitiveComponent* Comp : Primitives)
+		{
+			if (IsValid(Comp)) OutComponents.Add(Comp);
+		}
+	}
+
+	bool ClipSegmentToBox(const FVector& Start, const FVector& End, const FBox& Box, FVector& OutStart, FVector& OutEnd)
+	{
+		if (!Box.IsValid) return false;
+		const FVector Dir = End - Start;
+		double TMin = 0.0;
+		double TMax = 1.0;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const double D = Dir[Axis];
+			const double S = Start[Axis];
+			if (FMath::Abs(D) < UE_DOUBLE_KINDA_SMALL_NUMBER)
+			{
+				if (S < Box.Min[Axis] || S > Box.Max[Axis]) return false;
+			}
+			else
+			{
+				const double InvD = 1.0 / D;
+				double T0 = (Box.Min[Axis] - S) * InvD;
+				double T1 = (Box.Max[Axis] - S) * InvD;
+				if (T0 > T1) Swap(T0, T1);
+				TMin = FMath::Max(TMin, T0);
+				TMax = FMath::Min(TMax, T1);
+				if (TMin > TMax) return false;
+			}
+		}
+		OutStart = Start + Dir * TMin;
+		OutEnd = Start + Dir * TMax;
+		return true;
+	}
+}
+
+FLCSurfaceFilter FLCSurfaceFilter::FromSelection(const UWorld* World, const FActorSelection& Selection, bool bShowDialog)
+{
+	return ::IsValid(World) ? FromActors(Selection.GetAllActors(World, bShowDialog)) : FLCSurfaceFilter();
+}
+
+FLCSurfaceFilter FLCSurfaceFilter::FromActors(const TArray<AActor*>& Actors)
+{
+	FLCSurfaceFilter Filter;
+	TSet<const AActor*> Seen;
+	TSet<const AActor*> Landscapes;
+	const UWorld* World = nullptr;
+
+	Seen.Reserve(Actors.Num());
+	for (const AActor* Actor : Actors)
+	{
+		if (!::IsValid(Actor)) continue;
+		bool bAlreadySeen = false;
+		Seen.Add(Actor, &bAlreadySeen);
+		if (bAlreadySeen) continue;
+		if (!World) World = Actor->GetWorld();
+		CollectActorSurfaceComponents(Actor, Filter.Components);
+		if (const ALandscape* Landscape = Cast<ALandscape>(Actor)) Landscapes.Add(Landscape);
+	}
+
+	if (!Landscapes.IsEmpty() && ::IsValid(World) && IsInGameThread())
+	{
+		for (TActorIterator<ALandscapeStreamingProxy> It(World); It; ++It)
+		{
+			const ALandscapeStreamingProxy* Proxy = *It;
+			if (::IsValid(Proxy) && Landscapes.Contains(Proxy->GetLandscapeActor()) && !Seen.Contains(Proxy))
+			{
+				Seen.Add(Proxy);
+				CollectActorSurfaceComponents(Proxy, Filter.Components);
+			}
+		}
+	}
+
+	return Filter;
+}
+
+FLCSurfaceFilter FLCSurfaceFilter::FromActor(const AActor* Actor)
+{
+	return ::IsValid(Actor) ? FromActors({ const_cast<AActor*>(Actor) }) : FLCSurfaceFilter();
+}
 
 void LandscapeUtils::MakeDataRelativeTo(int SizeX, int SizeY, uint16* Data, uint16* Base)
 {
@@ -171,36 +264,7 @@ bool LandscapeUtils::CustomCollisionQueryParams(AActor *Actor, FCollisionQueryPa
 		return false;
 	}
 
-	UWorld *World = Actor->GetWorld();
-	TArray<AActor*> Actors;
-	UGameplayStatics::GetAllActorsOfClass(World, AActor::StaticClass(), Actors);
-	CollisionQueryParams = FCollisionQueryParams();
-	CollisionQueryParams.bTraceComplex = true;
-
-	if (Actor->IsA<ALandscape>())
-	{
-		ALandscape *Landscape = Cast<ALandscape>(Actor);
-		TArray<ALandscapeStreamingProxy*> LandscapeStreamingProxies = GetLandscapeStreamingProxies(Landscape);
-		for (auto &SomeActor : Actors)
-		{
-			if (SomeActor != Landscape && !LandscapeStreamingProxies.Contains(SomeActor))
-			{
-				CollisionQueryParams.AddIgnoredActor(SomeActor);
-			}
-		}
-	}
-	else
-	{
-		for (auto &SomeActor : Actors)
-		{
-			if (SomeActor != Actor)
-			{
-				CollisionQueryParams.AddIgnoredActor(SomeActor);
-			}
-		}
-	}
-
-	return true;
+	return CustomCollisionQueryParams(TArray<AActor*>{ Actor }, CollisionQueryParams);
 }
 
 // Parameters to collide with these actors only, ignoring all other actors
@@ -214,43 +278,48 @@ bool LandscapeUtils::CustomCollisionQueryParams(const TArray<AActor*>& Colliding
 		return false;
 	}
 
-	TSet<TWeakObjectPtr<AActor>> CollidingActorsSet;
+	TSet<const AActor*> CollidingActorsSet;
+	CollidingActorsSet.Reserve(CollidingActors.Num());
+	UWorld* World = nullptr;
 	for (AActor* Actor : CollidingActors)
 	{
-		if (!Actor || !Actor->IsValidLowLevelFast()) continue;
+		if (!IsValid(Actor)) continue;
 		CollidingActorsSet.Add(Actor);
+		if (!World) World = Actor->GetWorld();
 
 		if (ALandscape* Landscape = Cast<ALandscape>(Actor))
 		{
 			TArray<ALandscapeStreamingProxy*> LandscapeStreamingProxies = GetLandscapeStreamingProxies(Landscape);
 			for (ALandscapeStreamingProxy* Proxy : LandscapeStreamingProxies)
 			{
-				if (TWeakObjectPtr<AActor> WeakProxy(Proxy); WeakProxy.IsValid())
-					CollidingActorsSet.Add(WeakProxy);
+				if (IsValid(Proxy))
+				{
+					CollidingActorsSet.Add(Proxy);
+					if (!World) World = Proxy->GetWorld();
+				}
 			}
 		}
 	}
 
-	UWorld* World = nullptr;
-	for (const TWeakObjectPtr<AActor>& WeakActor : CollidingActorsSet)
-	{
-		if (!WeakActor.IsValid()) continue;
-		World = WeakActor->GetWorld();
-		if (IsValid(World)) break;
-	}
-
 	if (!IsValid(World)) return false;
-	
-	TArray<AActor*> Actors;
-	UGameplayStatics::GetAllActorsOfClass(World, AActor::StaticClass(), Actors);
+
 	CollisionQueryParams = FCollisionQueryParams();
 	CollisionQueryParams.bTraceComplex = true;
 
-	for (auto &SomeActor : Actors)
+	for (TActorIterator<AActor> It(World); It; ++It)
 	{
-		if (!CollidingActorsSet.Contains(SomeActor))
+		AActor* SomeActor = *It;
+		if (IsValid(SomeActor) && !CollidingActorsSet.Contains(SomeActor))
 		{
 			CollisionQueryParams.AddIgnoredActor(SomeActor);
+		}
+	}
+
+	for (ULevel* Level : World->GetLevels())
+	{
+		for (UModelComponent* ModelComponent : Level->ModelComponents)
+		{
+			CollisionQueryParams.AddIgnoredComponent(ModelComponent);
 		}
 	}
 
@@ -262,26 +331,17 @@ bool LandscapeUtils::CustomCollisionQueryParams(const UWorld *World, const FActo
 	return CustomCollisionQueryParams(ActorSelection.GetAllActors(World), CollisionQueryParams);
 }
 
-bool LandscapeUtils::GetSurfaceLocation(UWorld* World, FCollisionQueryParams CollisionQueryParams, const UGlobalCoordinates* G, const FVector& Location, FVector &OutLocation, bool bDrawDebugLine)
+bool LandscapeUtils::GetSurfaceLocation(UWorld* World, const FCollisionQueryParams& CollisionQueryParams, const UGlobalCoordinates* G, const FVector& Location, FVector &OutLocation, bool bDrawDebugLine)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("LandscapeUtils::GetSurfaceLocation");
+	FGCScopeGuard GCGuard;
+	if (!IsValid(World) || World->bIsTearingDown || IsEngineExitRequested() || Location.ContainsNaN()) return false;
 	const bool bSphere = UGlobalCoordinates::IsSphere(G);
 	const FVector Up = UGlobalCoordinates::Up(G, Location);
 	const FVector Base = bSphere ? Location : FVector(Location.X, Location.Y, 0);
 	const double RayHalfLength = bSphere ? 10000000.0 : HALF_WORLD_MAX;
 	const FVector StartLocation = Base + Up * RayHalfLength;
 	const FVector EndLocation = Base - Up * RayHalfLength;
-
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE_STR("GetSurfaceLocation::IgnoreBSP");
-		for (ULevel* Level : World->GetLevels())
-		{
-			for (UModelComponent* ModelComponent : Level->ModelComponents)
-			{
-				CollisionQueryParams.AddIgnoredComponent(ModelComponent);
-			}
-		}
-	}
 
 	FHitResult HitResult;
 	bool bLineTrace;
@@ -303,7 +363,7 @@ bool LandscapeUtils::GetSurfaceLocation(UWorld* World, FCollisionQueryParams Col
 	}
 	bool bHit = bLineTrace && bValidActor;
 
-	if (bDrawDebugLine)
+	if (bDrawDebugLine && IsInGameThread())
 	{
 		DrawDebugLine(
 			World,
@@ -328,7 +388,114 @@ bool LandscapeUtils::GetSurfaceLocation(UWorld* World, FCollisionQueryParams Col
 	}
 }
 
-bool LandscapeUtils::GetZ(UWorld* World, FCollisionQueryParams CollisionQueryParams, double x, double y, double &OutZ, bool bDrawDebugLine)
+bool LandscapeUtils::GetSurfaceLocation(UWorld* World, const FLCSurfaceFilter& SurfaceFilter, const UGlobalCoordinates* G, const FVector& Location, FVector& OutLocation, bool bDrawDebugLine, FHitResult* OutHit)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("LandscapeUtils::GetSurfaceLocation");
+	FGCScopeGuard GCGuard;
+	if (!IsValid(World) || World->bIsTearingDown || IsEngineExitRequested() || Location.ContainsNaN() || !SurfaceFilter.IsValid()) return false;
+
+	const bool bSphere = UGlobalCoordinates::IsSphere(G);
+	const FVector Up = UGlobalCoordinates::Up(G, Location);
+	if (Up.ContainsNaN() || Up.IsNearlyZero()) return false;
+	const FVector Base = bSphere ? Location : FVector(Location.X, Location.Y, 0);
+	const double RayHalfLength = bSphere ? 10000000.0 : HALF_WORLD_MAX;
+	const FVector StartLocation = Base + Up * RayHalfLength;
+	const FVector EndLocation = Base - Up * RayHalfLength;
+
+	FCollisionQueryParams LocalParams;
+	LocalParams.bTraceComplex = true;
+
+	FHitResult HitResult;
+	bool bHit = false;
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("GetSurfaceLocation::LineTrace");
+		struct FClippedCandidate
+		{
+			UPrimitiveComponent* Comp = nullptr;
+			FVector Start = FVector::ZeroVector;
+			FVector End = FVector::ZeroVector;
+			double StartUpProj = -MAX_dbl;
+		};
+		TArray<FClippedCandidate, TInlineAllocator<4>> Candidates;
+		for (const TWeakObjectPtr<UPrimitiveComponent>& WeakComp : SurfaceFilter.Components)
+		{
+			UPrimitiveComponent* Comp = WeakComp.Get();
+			if (!IsValid(Comp) || !Comp->IsRegistered() || !Comp->IsQueryCollisionEnabled()) continue;
+			if (Comp->GetCollisionResponseToChannel(ECollisionChannel::ECC_Visibility) != ECollisionResponse::ECR_Block) continue;
+
+			const FBox Bounds = Comp->Bounds.GetBox();
+			if (!Bounds.IsValid || Bounds.Min.ContainsNaN() || Bounds.Max.ContainsNaN()) continue;
+			const FBox ExpandedBox = Bounds.ExpandBy(100.0);
+
+			FVector ClippedStart, ClippedEnd;
+			if (!ClipSegmentToBox(StartLocation, EndLocation, ExpandedBox, ClippedStart, ClippedEnd)) continue;
+			if (ClippedStart.ContainsNaN() || ClippedEnd.ContainsNaN() || FVector::DistSquared(ClippedStart, ClippedEnd) < KINDA_SMALL_NUMBER) continue;
+
+			Candidates.Add({ Comp, ClippedStart, ClippedEnd, FVector::DotProduct(ClippedStart - Base, Up) });
+		}
+
+		if (Candidates.Num() > 1)
+		{
+			Candidates.Sort([](const FClippedCandidate& A, const FClippedCandidate& B)
+			{
+				return A.StartUpProj > B.StartUpProj;
+			});
+		}
+
+		FScopedSceneLock_Chaos SceneLock(World->GetPhysicsScene(), EPhysicsInterfaceScopedLockType::Read);
+		double BestUpProj = -MAX_dbl;
+		for (const FClippedCandidate& Candidate : Candidates)
+		{
+			if (World->bIsTearingDown || IsEngineExitRequested()) break;
+			if (bHit && Candidate.StartUpProj <= BestUpProj) continue;
+			if (!IsValid(Candidate.Comp) || !Candidate.Comp->IsRegistered() || !Candidate.Comp->IsQueryCollisionEnabled()) continue;
+
+			FHitResult CandidateHit;
+			if (!Candidate.Comp->LineTraceComponent(CandidateHit, Candidate.Start, Candidate.End, LocalParams)) continue;
+
+			const double CandidateUpProj = FVector::DotProduct(CandidateHit.ImpactPoint - Base, Up);
+			if (!bHit || CandidateUpProj > BestUpProj)
+			{
+				bHit = true;
+				BestUpProj = CandidateUpProj;
+				HitResult = CandidateHit;
+				if (!HitResult.Component.IsValid()) HitResult.Component = Candidate.Comp;
+			}
+		}
+
+		if (bHit)
+		{
+			HitResult.TraceStart = StartLocation;
+			HitResult.TraceEnd = EndLocation;
+			HitResult.Distance = static_cast<float>(FVector::Dist(StartLocation, HitResult.ImpactPoint));
+			HitResult.bBlockingHit = true;
+		}
+	}
+
+	if (bDrawDebugLine && IsInGameThread())
+	{
+		DrawDebugLine(
+			World,
+			StartLocation,
+			EndLocation,
+			bHit ? FColor::Green : FColor::Red,
+			false,
+			10,
+			0,
+			50
+		);
+	}
+
+	if (bHit)
+	{
+		OutLocation = HitResult.ImpactPoint;
+		if (OutHit) *OutHit = HitResult;
+		return true;
+	}
+	return false;
+}
+
+bool LandscapeUtils::GetZ(UWorld* World, const FCollisionQueryParams& CollisionQueryParams, double x, double y, double &OutZ, bool bDrawDebugLine)
 {
 	FVector Location;
 	if (!GetSurfaceLocation(World, CollisionQueryParams, nullptr, FVector(x, y, 0), Location, bDrawDebugLine)) return false;
@@ -337,21 +504,20 @@ bool LandscapeUtils::GetZ(UWorld* World, FCollisionQueryParams CollisionQueryPar
 	return true;
 }
 
+bool LandscapeUtils::GetZ(UWorld* World, const FLCSurfaceFilter& SurfaceFilter, double x, double y, double &OutZ, bool bDrawDebugLine)
+{
+	FVector Location;
+	if (!GetSurfaceLocation(World, SurfaceFilter, nullptr, FVector(x, y, 0), Location, bDrawDebugLine)) return false;
+
+	OutZ = Location.Z;
+	return true;
+}
+
 bool LandscapeUtils::GetZ(AActor *Actor, double x, double y, double &OutZ, bool bDrawDebugLine)
 {
-	if (!IsValid(Actor))
-	{
-		UE_LOG(LogLandscapeUtils, Error, TEXT("LandscapeUtils::GetZ: Actor is invalid"));
-		return false;
-	}
-
-	UWorld *World = Actor->GetWorld();
-	FCollisionQueryParams CollisionQueryParams;
-	TArray<AActor*> Actors;
-	UGameplayStatics::GetAllActorsOfClass(World, AActor::StaticClass(), Actors);
-	Actors.Remove(Actor);
-	CollisionQueryParams.AddIgnoredActors(Actors);
-	return GetZ(World, CollisionQueryParams, x, y, OutZ, bDrawDebugLine);
+	if (!IsValid(Actor)) return false;
+	const FLCSurfaceFilter SurfaceFilter = FLCSurfaceFilter::FromActor(Actor);
+	return SurfaceFilter.IsValid() && GetZ(Actor->GetWorld(), SurfaceFilter, x, y, OutZ, bDrawDebugLine);
 }
 
 bool LandscapeUtils::CreateMeshFromHeightmap(

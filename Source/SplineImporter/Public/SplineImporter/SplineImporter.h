@@ -17,6 +17,8 @@ THIRD_PARTY_INCLUDES_END
 
 #include "SplineImporter.generated.h"
 
+struct FLCSurfaceFilter;
+
 #define LOCTEXT_NAMESPACE "FSplineImporterModule"
 
 UENUM(BlueprintType)
@@ -230,7 +232,7 @@ protected:
 	bool GenerateRegularSplines(
 		bool bIsUserInitiated,
 		FName SpawnedActorsPathOverride,
-		FCollisionQueryParams CollisionQueryParams,
+		const FLCSurfaceFilter& SurfaceFilter,
 		OGRCoordinateTransformation *OGRTransform,
 		UGlobalCoordinates *GlobalCoordinates,
 		TArray<FPointList> &PointLists
@@ -238,7 +240,7 @@ protected:
 
 	bool AddRegularSpline(
 		AActor* SplineOwner,
-		FCollisionQueryParams CollisionQueryParams,
+		const FLCSurfaceFilter& SurfaceFilter,
 		OGRCoordinateTransformation *OGRTransform,
 		UGlobalCoordinates *GlobalCoordinates,
 		FPointList &PointList
@@ -248,14 +250,14 @@ protected:
 	bool GenerateLandscapeSplines(
 		bool bIsUserInitiated,
 		ALandscape* Landscape,
-		FCollisionQueryParams CollisionQueryParams,
+		const FLCSurfaceFilter& SurfaceFilter,
 		OGRCoordinateTransformation* OGRTransform,
 		UGlobalCoordinates* GlobalCoordinates,
 		TArray<FPointList>& PointLists
 	);
 
 	void AddLandscapeSplinesPoints(
-		FCollisionQueryParams CollisionQueryParams,
+		const FLCSurfaceFilter& SurfaceFilter,
 		OGRCoordinateTransformation* OGRTransform,
 		UGlobalCoordinates* GlobalCoordinates,
 		ULandscapeSplinesComponent* LandscapeSplinesComponent,

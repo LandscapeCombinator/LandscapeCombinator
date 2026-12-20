@@ -333,7 +333,7 @@ struct FOGRSurfaceSamplerState
 	int32 NextExcludeCandidate = 0;
 	int32 WriteCandidateIndex = 0;
 
-	FCollisionQueryParams QueryParams;
+	FLCSurfaceFilter SurfaceFilter;
 	TArray<FCandidate> Candidates;
 	int32 NextCandidate = 0;
 };
@@ -666,7 +666,8 @@ namespace
 		const UGlobalCoordinates* G = S.Coordinates.Get();
 		if (!World || !G) return false;
 
-		if (!LandscapeUtils::CustomCollisionQueryParams(World, Settings->SurfaceSelection, S.QueryParams))
+		S.SurfaceFilter = FLCSurfaceFilter::FromSelection(World, Settings->SurfaceSelection);
+		if (!S.SurfaceFilter.IsValid())
 		{
 			PCGE_LOG_C(Error, GraphAndLog, Context, LOCTEXT("NoSurface", "Unable to get the surface actors. Please check the Surface Selection."));
 			return false;
@@ -787,7 +788,7 @@ namespace
 
 			const FVector Start = G->ToWorld(Candidate.LonDeg, Candidate.LatDeg, 0.0);
 			FVector Hit;
-			if (LandscapeUtils::GetSurfaceLocation(World, S.QueryParams, G, Start, Hit) && IsInsideHalfOpen(S.CellBox, Hit))
+			if (LandscapeUtils::GetSurfaceLocation(World, S.SurfaceFilter, G, Start, Hit) && IsInsideHalfOpen(S.CellBox, Hit))
 			{
 				FPCGPoint& Point = Points.Emplace_GetRef(FTransform(G->Alignment(Hit), Hit), 1.0f, Candidate.Seed);
 				Point.BoundsMin = FVector(-50.0);
