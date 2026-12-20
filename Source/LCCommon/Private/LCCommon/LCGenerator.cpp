@@ -164,11 +164,13 @@ TFunction<bool()> ILCGenerator::PrepareTiles(TWeakObjectPtr<ULCPositionBasedGene
 	const int Zoom = Tiles[0].Zoom;
 	const FString Description = DescribeTiles(Zoom, Min, Max);
 
-	if (!ConfigureForTiles(Zoom, Min.X, Max.X, Min.Y, Max.Y))
-	{
+	const bool bConfigured = Concurrency::RunOnGameThreadAndWait([&]() {
+		if (!Self.IsValid()) return false;
+		if (ConfigureForTiles(Zoom, Min.X, Max.X, Min.Y, Max.Y)) return true;
 		UE_LOG(LogLCCommon, Error, TEXT("Failed to configure for %s"), *Description);
-		return nullptr;
-	}
+		return false;
+	});
+	if (!bConfigured) return nullptr;
 
 	if (!bIsUserInitiated && IsTileOutsideCoverage())
 	{
@@ -177,12 +179,14 @@ TFunction<bool()> ILCGenerator::PrepareTiles(TWeakObjectPtr<ULCPositionBasedGene
 		return []() { return true; };
 	}
 
-	const FLCGenerationJob Job = PrepareGeneration(SpawnedActorsPath, bIsUserInitiated);
-	if (!Job)
-	{
-		UE_LOG(LogLCCommon, Error, TEXT("Failed to prepare %s"), *Description);
-		return nullptr;
-	}
+	FLCGenerationJob Job;
+	const bool bPrepared = Concurrency::RunOnGameThreadAndWait([&]() {
+		if (!Self.IsValid()) return false;
+		Job = PrepareGeneration(SpawnedActorsPath, bIsUserInitiated);
+		if (!Job) UE_LOG(LogLCCommon, Error, TEXT("Failed to prepare %s"), *Description);
+		return bool(Job);
+	});
+	if (!bPrepared) return nullptr;
 
 	return [WeakSelf = Self, WeakPBG, Tiles, Description, Job]()
 	{
@@ -324,6 +328,13 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			DestroyObjects(WeakPBG->EvictTiles(WantedTiles));
 			return true;
 		});
+
+		if (!Concurrency::RunOnGameThreadAndWait([this, WeakSelf, bIsUserInitiated]() {
+			return WeakSelf.IsValid() && RefreshGeneratedTiles_GameThread(bIsUserInitiated);
+		}))
+		{
+			bSuccess = false;
+		}
 
 		return Finish(bSuccess);
 	}

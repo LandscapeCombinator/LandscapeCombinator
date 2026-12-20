@@ -21,14 +21,54 @@
 #include "Engine/World.h"
 #include "TextureResource.h"
 #include "Engine/Texture2D.h"
+#include "UObject/ConstructorHelpers.h"
 #include "UObject/Package.h"
 
 #define LOCTEXT_NAMESPACE "FCoordinatesModule"
 
-UTexture2D* UDecalCoordinates::CreateDecalTexture(int Width, int Height, TArray<FColor>& Colors, UObject* Outer, FString TextureName, bool bSaveWithOuter)
+UDecalCoordinates::UDecalCoordinates()
 {
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> FlatFinder(TEXT("/LandscapeCombinator/Materials/M_GeoDecal.M_GeoDecal"));
+	if (FlatFinder.Succeeded()) DefaultFlatDecalMaterial = FlatFinder.Object;
+
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> SphereFinder(TEXT("/LandscapeCombinator/Materials/M_GeoDecalSphere.M_GeoDecalSphere"));
+	if (SphereFinder.Succeeded()) DefaultSphereDecalMaterial = SphereFinder.Object;
+}
+
+static UTexture2D* CreateTextureFromData(int Width, int Height, const uint8* Data, bool bMask, UObject* Outer, FString TextureName, bool bSaveWithOuter)
+{
+	if (Width <= 0 || Height <= 0 || !Data) return nullptr;
+
 	UTexture2D* Result = nullptr;
 	TWeakObjectPtr<UObject> WeakOuter(Outer);
+	const int32 BytesPerPixel = bMask ? 1 : 4;
+	const EPixelFormat PixelFormat = bMask ? PF_G8 : PF_B8G8R8A8;
+
+	TUniquePtr<FTexturePlatformData> PreparedPlatformData;
+#if WITH_EDITOR
+	const bool bPrepareOffGameThread = !bSaveWithOuter;
+#else
+	const bool bPrepareOffGameThread = true;
+#endif
+	if (bPrepareOffGameThread)
+	{
+		PreparedPlatformData = MakeUnique<FTexturePlatformData>();
+		PreparedPlatformData->SizeX = Width;
+		PreparedPlatformData->SizeY = Height;
+		PreparedPlatformData->SetNumSlices(1);
+		PreparedPlatformData->PixelFormat = PixelFormat;
+
+		FTexture2DMipMap* Mip = new FTexture2DMipMap();
+		Mip->SizeX = Width;
+		Mip->SizeY = Height;
+		Mip->SizeZ = 1;
+		Mip->BulkData.Lock(LOCK_READ_WRITE);
+		void* MipData = Mip->BulkData.Realloc((int64) Width * Height * BytesPerPixel);
+		FMemory::Memcpy(MipData, Data, (SIZE_T) Width * Height * BytesPerPixel);
+		Mip->BulkData.Unlock();
+		PreparedPlatformData->Mips.Add(Mip);
+	}
+
 	Concurrency::RunOnGameThreadThrottledAndWait([&]() {
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("CreateDecalTexture");
 		if (!WeakOuter.IsValid()) return false;
@@ -36,8 +76,9 @@ UTexture2D* UDecalCoordinates::CreateDecalTexture(int Width, int Height, TArray<
 		if (bSaveWithOuter)
 		{
 			Result = NewObject<UTexture2D>(WeakOuter.Get(), MakeUniqueObjectName(WeakOuter.Get(), UTexture2D::StaticClass(), FName(*TextureName)), RF_Transactional);
-			Result->Source.Init(Width, Height, 1, 1, TSF_BGRA8, reinterpret_cast<const uint8*>(Colors.GetData()));
-			Result->SRGB = true;
+			Result->Source.Init(Width, Height, 1, 1, bMask ? TSF_G8 : TSF_BGRA8, Data);
+			Result->SRGB = !bMask;
+			if (bMask) Result->CompressionSettings = TC_Grayscale;
 			Result->MipGenSettings = TMGS_NoMipmaps;
 			Result->NeverStream = true;
 			Result->AddressX = TA_Clamp;
@@ -46,17 +87,30 @@ UTexture2D* UDecalCoordinates::CreateDecalTexture(int Width, int Height, TArray<
 			return true;
 		}
 #endif
-		Result = UTexture2D::CreateTransient(Width, Height, PF_B8G8R8A8, MakeUniqueObjectName(GetTransientPackage(), UTexture2D::StaticClass(), FName(*TextureName)));
+		Result = NewObject<UTexture2D>(GetTransientPackage(), MakeUniqueObjectName(GetTransientPackage(), UTexture2D::StaticClass(), FName(*TextureName)), RF_Transient);
+		Result->SetPlatformData(PreparedPlatformData.Release());
+		Result->bNotOfflineProcessed = true;
+		Result->NeverStream = true;
+		Result->SRGB = !bMask;
+		if (bMask) Result->CompressionSettings = TC_Grayscale;
 		Result->AddressX = TA_Clamp;
 		Result->AddressY = TA_Clamp;
-		FTexture2DMipMap& Mip = Result->GetPlatformData()->Mips[0];
-		void* Data = Mip.BulkData.Lock(LOCK_READ_WRITE);
-		FMemory::Memcpy(Data, Colors.GetData(), (SIZE_T) Width * Height * sizeof(FColor));
-		Mip.BulkData.Unlock();
 		Result->UpdateResource();
 		return true;
 	});
 	return Result;
+}
+
+UTexture2D* UDecalCoordinates::CreateDecalTexture(int Width, int Height, TArray<FColor>& Colors, UObject* Outer, FString TextureName, bool bSaveWithOuter)
+{
+	if (Width <= 0 || Height <= 0 || static_cast<int64>(Colors.Num()) < static_cast<int64>(Width) * Height) return nullptr;
+	return CreateTextureFromData(Width, Height, reinterpret_cast<const uint8*>(Colors.GetData()), false, Outer, TextureName, bSaveWithOuter);
+}
+
+UTexture2D* UDecalCoordinates::CreateMaskTexture(int Width, int Height, const TArray<uint8>& Mask, UObject* Outer, FString TextureName, bool bSaveWithOuter)
+{
+	if (Width <= 0 || Height <= 0 || static_cast<int64>(Mask.Num()) < static_cast<int64>(Width) * Height) return nullptr;
+	return CreateTextureFromData(Width, Height, Mask.GetData(), true, Outer, TextureName, bSaveWithOuter);
 }
 
 UMaterialInstanceDynamic* UDecalCoordinates::SetDecalTexture(UDecalComponent* Decal, UMaterialInterface* Material, UTexture2D* DecalTexture, UObject* Outer)
@@ -72,6 +126,7 @@ UMaterialInstanceDynamic* UDecalCoordinates::SetDecalTexture(UDecalComponent* De
 		MID = UMaterialInstanceDynamic::Create(WeakMaterial.Get(), WeakOuter.Get());
 		MID->SetTextureParameterValue(FName("Texture"), WeakTexture.Get());
 		WeakDecal->SetDecalMaterial(MID);
+		WeakDecal->SetVisibility(true);
 		return true;
 	});
 	return MID;
@@ -84,6 +139,13 @@ UMaterialInstanceDynamic* UDecalCoordinates::SetDecalTextureFromColors(
 	UTexture2D* NewTexture = CreateDecalTexture(Width, Height, Colors, Outer, TextureName);
 	if (!IsValid(NewTexture)) return nullptr;
 	return SetDecalTexture(Decal, Material, NewTexture, Outer);
+}
+
+UMaterialInterface* UDecalCoordinates::ResolveDecalMaterial(UMaterialInterface* Material, bool bSphere)
+{
+	if (IsValid(Material)) return Material;
+	const UDecalCoordinates* Defaults = GetDefault<UDecalCoordinates>();
+	return bSphere ? Defaults->DefaultSphereDecalMaterial.Get() : Defaults->DefaultFlatDecalMaterial.Get();
 }
 
 bool UDecalCoordinates::PlaceDecal(UMaterialInterface *Material)
@@ -103,7 +165,7 @@ bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, T
 		const UDecalCoordinates* This = WeakThis.Get();
 		if (!This) return false;
 
-		if (!WeakMaterial.IsValid())
+		if (WeakMaterial.IsStale())
 		{
 			LCReporter::ShowError(LOCTEXT("UDecalCoordinates::PlaceDecal", "Invalid Material."));
 			return false;
@@ -145,7 +207,7 @@ bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, T
 	{
 		UDecalCoordinates* This = WeakThis.Get();
 		const UGlobalCoordinates* GlobalCoordinates = WeakCoordinates.Get();
-		if (!This || !GlobalCoordinates || !WeakMaterial.IsValid()) return false;
+		if (!This || !GlobalCoordinates || WeakMaterial.IsStale()) return false;
 
 		ADecalActor* DecalActor = Cast<ADecalActor>(This->GetOwner());
 		if (!IsValid(DecalActor) || !IsValid(DecalActor->GetDecal())) return false;
@@ -180,7 +242,7 @@ bool UDecalCoordinates::PlaceDecal(TWeakObjectPtr<UDecalCoordinates> WeakThis, T
 		This->Modify();
 		This->Texture = nullptr;
 		This->bTextureApplied = false;
-		This->DecalMaterial = WeakMaterial.Get();
+		This->DecalMaterial = ResolveDecalMaterial(WeakMaterial.Get(), bSphere);
 		This->bSphereDecal = bSphere;
 		This->DecalBoundsMin = BoundsMin;
 		This->DecalBoundsMax = BoundsMax;
@@ -343,6 +405,7 @@ bool UDecalCoordinates::ApplyDecalTexture(TWeakObjectPtr<UDecalCoordinates> Weak
 		}
 
 		UMaterialInstanceDynamic* MID = SetDecalTexture(DecalActor->GetDecal(), This->DecalMaterial, This->Texture, This);
+		if (MID) MID->SetScalarParameterValue(FName("FadeDistance"), This->FadeDistance);
 		if (This->bSphereDecal && MID)
 		{
 			const UGlobalCoordinates* G = ALevelCoordinates::GetGlobalCoordinatesFor(DecalActor, false);
@@ -361,6 +424,16 @@ void UDecalCoordinates::RefreshSphereMapping(const UGlobalCoordinates* GlobalCoo
 	if (!IsValid(DecalActor) || !IsValid(DecalActor->GetDecal())) return;
 	UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(DecalActor->GetDecal()->GetDecalMaterial());
 	if (IsValid(MID)) GlobalCoordinates->SetSphereMappingParameters(MID, DecalBoundsMin, DecalBoundsMax);
+}
+
+void UDecalCoordinates::SetFadeDistance(double InFadeDistance)
+{
+	Modify();
+	FadeDistance = InFadeDistance;
+	ADecalActor* DecalActor = Cast<ADecalActor>(GetOwner());
+	if (!IsValid(DecalActor) || !IsValid(DecalActor->GetDecal())) return;
+	UMaterialInstanceDynamic* MID = Cast<UMaterialInstanceDynamic>(DecalActor->GetDecal()->GetDecalMaterial());
+	if (IsValid(MID)) MID->SetScalarParameterValue(FName("FadeDistance"), FadeDistance);
 }
 
 void UDecalCoordinates::OnRegister()
@@ -427,6 +500,7 @@ TWeakObjectPtr<ADecalActor> UDecalCoordinates::CreateDecal(TWeakObjectPtr<UWorld
 
 		ADecalActor* DecalActor = World->SpawnActor<ADecalActor>();
 		if (!IsValid(DecalActor)) return false;
+		DecalActor->GetDecal()->SetVisibility(false);
 		if (Body.IsValid()) ALevelCoordinates::BindBody(DecalActor, Body.Get());
 
 #if WITH_EDITOR

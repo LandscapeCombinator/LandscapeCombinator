@@ -54,6 +54,23 @@ struct FLCBoundSlot
 	TObjectPtr<UMaterialInterface> BaseMaterial = nullptr;
 };
 
+USTRUCT()
+struct FLCBoundTile
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TObjectPtr<UTexture> Texture = nullptr;
+
+	UPROPERTY()
+	FVector2D BoundsMin = FVector2D::ZeroVector;
+
+	UPROPERTY()
+	FVector2D BoundsMax = FVector2D::ZeroVector;
+};
+
+DECLARE_MULTICAST_DELEGATE_ThreeParams(FLCOnMaterialInstanceWritten, class ULCMaterialBinding*, UMaterialInstance*, UMaterialInterface*);
+
 UCLASS(ClassGroup = (LandscapeCombinator), meta = (BlueprintSpawnableComponent))
 class COORDINATES_API ULCMaterialBinding : public UActorComponent
 {
@@ -71,6 +88,10 @@ public:
 	static const FName BodyLocationHighParameterName;
 	static const FName BodyLocationLowParameterName;
 
+	static FLCOnMaterialInstanceWritten OnInstanceWritten;
+
+	static ULCMaterialBinding* FindOrAdd(AActor* Target);
+
 	static bool BindTexture(
 		AActor* Target, const FString& SourceKey, FName LayerName,
 		UTexture* Texture, const FVector2D& BoundsMin, const FVector2D& BoundsMax, bool bMask = false
@@ -83,6 +104,12 @@ public:
 	static void RemoveSource(AActor* Target, const FString& SourceKey);
 
 	static void RemoveSourcesWithPrefix(AActor* Target, const FString& KeyPrefix);
+
+	static void RemoveTilesExcept(TArray<FLCBoundTile>& Tiles, const TSet<UObject*>& Kept);
+	static bool BindTilesToTargets(
+		const AActor* Owner, const TArray<FLCBoundTile>& Tiles, FName LayerName, bool bMask,
+		const TArray<AActor*>& Targets
+	);
 
 	void Rebuild();
 

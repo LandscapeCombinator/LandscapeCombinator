@@ -62,6 +62,9 @@ public:
 
 	virtual bool SupportsConcurrentGeneration() { return false; }
 
+	/* Called under position-based generation when every wanted tile is already generated, to apply them to new targets */
+	virtual bool RefreshGeneratedTiles_GameThread(bool bIsUserInitiated) { return true; }
+
 	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated);
 
 	bool NeedsGeneration();

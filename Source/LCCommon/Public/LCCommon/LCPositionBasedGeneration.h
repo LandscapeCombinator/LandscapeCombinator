@@ -77,4 +77,5 @@ public:
 	void ClearGeneratedTilesCache();
 
 	TArray<UObject*> EvictTiles(const TSet<FTile>& WantedTiles);
+	TSet<UObject*> GetGeneratedObjects() const;
 };

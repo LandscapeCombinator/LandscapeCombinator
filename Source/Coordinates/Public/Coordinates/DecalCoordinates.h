@@ -17,6 +17,7 @@ class COORDINATES_API UDecalCoordinates : public UActorComponent
 	GENERATED_BODY()
 
 public:
+	UDecalCoordinates();
 
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "DecalCoordinates",
@@ -59,6 +60,22 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DecalCoordinates|Internal")
 	TObjectPtr<UTexture2D> Texture;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "DecalCoordinates")
+	double FadeDistance = 0;
+
+	void SetFadeDistance(double InFadeDistance);
+
+	static UMaterialInterface* ResolveDecalMaterial(UMaterialInterface* Material, bool bSphere);
+
+private:
+	UPROPERTY()
+	TObjectPtr<UMaterialInterface> DefaultFlatDecalMaterial;
+
+	UPROPERTY()
+	TObjectPtr<UMaterialInterface> DefaultSphereDecalMaterial;
+
+public:
+
 	static TWeakObjectPtr<ADecalActor> CreateDecal(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<UMaterialInterface> Material, FString Path);
 	static TArray<TWeakObjectPtr<ADecalActor>> CreateDecals(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<UMaterialInterface> Material, TArray<FString> Paths, TWeakObjectPtr<ALevelCoordinates> Body = nullptr);
 	static TWeakObjectPtr<ADecalActor> CreateDecal(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<UMaterialInterface> Material, FString Path, FVector4d &OutCoordinates, TWeakObjectPtr<ALevelCoordinates> Body = nullptr);
@@ -68,6 +85,7 @@ public:
 		int Width, int Height, TArray<FColor>& Colors, UObject* Outer, FString TextureName
 	);
 	static UTexture2D* CreateDecalTexture(int Width, int Height, TArray<FColor>& Colors, UObject* Outer, FString TextureName, bool bSaveWithOuter = false);
+	static UTexture2D* CreateMaskTexture(int Width, int Height, const TArray<uint8>& Mask, UObject* Outer, FString TextureName, bool bSaveWithOuter = false);
 	static FString ReprojectedPath(const FString& Image);
 	static bool ReprojectImage(const FString& Image, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FVector4d& OutCRSBounds, FVector4d& OutWorldBounds);
 	static bool ReadTextureColors(const FString& Image, int& Width, int& Height, TArray<FColor>& Colors);

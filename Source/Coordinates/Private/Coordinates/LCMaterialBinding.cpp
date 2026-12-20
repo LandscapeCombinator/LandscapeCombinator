@@ -31,6 +31,7 @@ const FName ULCMaterialBinding::UseMaskParameterName = TEXT("UseMask");
 const FName ULCMaterialBinding::BodyParameterName = TEXT("Body");
 const FName ULCMaterialBinding::BodyLocationHighParameterName = TEXT("BodyLocationHigh");
 const FName ULCMaterialBinding::BodyLocationLowParameterName = TEXT("BodyLocationLow");
+FLCOnMaterialInstanceWritten ULCMaterialBinding::OnInstanceWritten;
 
 namespace
 {
@@ -40,6 +41,18 @@ namespace
 		if (Instance && Instance->GetOuter() == Owner) return Instance->Parent;
 		return Material;
 	}
+}
+
+ULCMaterialBinding* ULCMaterialBinding::FindOrAdd(AActor* Target)
+{
+	ULCMaterialBinding* Binding = Target->FindComponentByClass<ULCMaterialBinding>();
+	if (!Binding)
+	{
+		Binding = NewObject<ULCMaterialBinding>(Target, NAME_None, RF_Transactional);
+		Target->AddInstanceComponent(Binding);
+		Binding->RegisterComponent();
+	}
+	return Binding;
 }
 
 bool ULCMaterialBinding::BindTexture(
@@ -55,16 +68,16 @@ bool ULCMaterialBinding::BindTexture(
 		if (!WeakTarget.IsValid() || !WeakTexture.IsValid() || LayerName.IsNone()) return false;
 		AActor* T = WeakTarget.Get();
 
-		ULCMaterialBinding* Binding = T->FindComponentByClass<ULCMaterialBinding>();
-		if (!Binding)
+		ULCMaterialBinding* Binding = FindOrAdd(T);
+
+		FLCLayerTextureEntry* Entry = Binding->Entries.FindByPredicate([&](const FLCLayerTextureEntry& E) { return E.SourceKey == SourceKey; });
+		if (Entry && Entry->LayerName == LayerName && Entry->Texture == WeakTexture.Get() && Entry->bMask == bMask && Entry->BoundsMin == BoundsMin && Entry->BoundsMax == BoundsMax)
 		{
-			Binding = NewObject<ULCMaterialBinding>(T, NAME_None, RF_Transactional);
-			T->AddInstanceComponent(Binding);
-			Binding->RegisterComponent();
+			bResult = true;
+			return true;
 		}
 
 		Binding->Modify();
-		FLCLayerTextureEntry* Entry = Binding->Entries.FindByPredicate([&](const FLCLayerTextureEntry& E) { return E.SourceKey == SourceKey; });
 		if (!Entry) Entry = &Binding->Entries.AddDefaulted_GetRef();
 		Entry->SourceKey = SourceKey;
 		Entry->LayerName = LayerName;
@@ -122,6 +135,69 @@ void ULCMaterialBinding::RemoveSourcesWithPrefix(AActor* Target, const FString& 
 		Binding->Rebuild();
 		return true;
 	});
+}
+
+void ULCMaterialBinding::RemoveTilesExcept(TArray<FLCBoundTile>& Tiles, const TSet<UObject*>& Kept)
+{
+	Tiles.RemoveAll([&Kept](const FLCBoundTile& Tile)
+	{
+		return !IsValid(Tile.Texture) || !Kept.Contains(Tile.Texture);
+	});
+}
+
+static bool GetTargetPoint(UGlobalCoordinates* GlobalCoordinates, const AActor* Target, FVector2D& OutPoint)
+{
+	const FVector Center = Target->GetComponentsBoundingBox().GetCenter();
+	if (!GlobalCoordinates->IsSphere())
+	{
+		OutPoint = FVector2D(Center);
+		return true;
+	}
+	double Longitude, Latitude, AltitudeCm;
+	if (!GlobalCoordinates->GetLonLatAltFromWorld(Center, Longitude, Latitude, AltitudeCm)) return false;
+	OutPoint = FVector2D(Longitude, Latitude);
+	return true;
+}
+
+bool ULCMaterialBinding::BindTilesToTargets(
+	const AActor* Owner, const TArray<FLCBoundTile>& Tiles, FName LayerName, bool bMask,
+	const TArray<AActor*>& Targets)
+{
+	if (!IsValid(Owner)) return false;
+	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(Owner, false);
+	if (!IsValid(GlobalCoordinates)) return false;
+	const FString SourceKey = GetSourceKeyOf(Owner) + TEXT("_tile");
+
+	for (AActor* Target : Targets)
+	{
+		FVector2D Point;
+		if (!IsValid(Target) || !GetTargetPoint(GlobalCoordinates, Target, Point)) continue;
+
+		const FLCBoundTile* BestTile = nullptr;
+		double BestArea = TNumericLimits<double>::Max();
+		for (const FLCBoundTile& Candidate : Tiles)
+		{
+			if (!IsValid(Candidate.Texture)) continue;
+			const FBox2D Box(Candidate.BoundsMin.ComponentMin(Candidate.BoundsMax), Candidate.BoundsMin.ComponentMax(Candidate.BoundsMax));
+			if (!Box.IsInsideOrOn(Point)) continue;
+			const double Area = Box.GetArea();
+			if (!BestTile || Area <= BestArea)
+			{
+				BestTile = &Candidate;
+				BestArea = Area;
+			}
+		}
+
+		if (BestTile)
+		{
+			if (!BindTexture(Target, SourceKey, LayerName, BestTile->Texture, BestTile->BoundsMin, BestTile->BoundsMax, bMask)) return false;
+		}
+		else
+		{
+			RemoveSource(Target, SourceKey);
+		}
+	}
+	return true;
 }
 
 void ULCMaterialBinding::OnRegister()
@@ -223,6 +299,21 @@ UMaterialInstance* ULCMaterialBinding::GetOrCreateInstance(const FLCBoundSlot& S
 	return nullptr;
 }
 
+static int32 FindLayer(const FMaterialLayersFunctions& Layers, FName LayerName)
+{
+#if WITH_EDITORONLY_DATA
+	for (int32 i = 0; i < Layers.EditorOnly.LayerNames.Num(); i++)
+	{
+		if (Layers.EditorOnly.LayerNames[i].ToString().Equals(LayerName.ToString(), ESearchCase::IgnoreCase)) return i;
+	}
+#endif
+	for (int32 i = 0; i < Layers.Layers.Num(); i++)
+	{
+		if (Layers.Layers[i] && Layers.Layers[i]->GetFName() == LayerName) return i;
+	}
+	return INDEX_NONE;
+}
+
 void ULCMaterialBinding::WriteParameters(UMaterialInstance* Instance)
 {
 	if (!IsValid(Instance)) return;
@@ -288,25 +379,26 @@ void ULCMaterialBinding::WriteParameters(UMaterialInstance* Instance)
 	{
 		if (!IsValid(Entry.Texture)) continue;
 
+		if (bHasLayers)
+		{
+			const int32 Found = FindLayer(Layers, Entry.LayerName);
+			if (Found != INDEX_NONE)
+			{
+				Entry.LayerIndex = Found;
+			}
 #if WITH_EDITORONLY_DATA
-		const FString Wanted = Entry.LayerName.ToString();
-		int32 Found = INDEX_NONE;
-		for (int32 i = 0; i < Layers.EditorOnly.LayerNames.Num(); i++)
-		{
-			if (Layers.EditorOnly.LayerNames[i].ToString().Equals(Wanted, ESearchCase::IgnoreCase)) { Found = i; break; }
-		}
-		if (Found == INDEX_NONE && bHasLayers)
-		{
-			TArray<FString> Names;
-			for (const FText& Name : Layers.EditorOnly.LayerNames) Names.Add(Name.ToString());
-			LCReporter::ShowError(FText::Format(
-				LOCTEXT("ULCMaterialBinding::LayerNotFound", "Layer '{0}' was not found in the material layers of {1}. Available layers: {2}"),
-				FText::FromString(Wanted), FText::FromString(Owner->GetActorNameOrLabel()), FText::FromString(FString::Join(Names, TEXT(", ")))
-			));
-			continue;
-		}
-		if (Found != INDEX_NONE) Entry.LayerIndex = Found;
+			else
+#else
+			else if (!Layers.Layers.IsValidIndex(Entry.LayerIndex))
 #endif
+			{
+				LCReporter::ShowError(FText::Format(
+					LOCTEXT("ULCMaterialBinding::LayerNotFound", "Layer '{0}' was not found in the material layers of {1}."),
+					FText::FromName(Entry.LayerName), FText::FromString(Owner->GetActorNameOrLabel())
+				));
+				continue;
+			}
+		}
 		const int32 LayerIndex = Entry.LayerIndex;
 		if (LayerIndex == INDEX_NONE) continue;
 
@@ -329,6 +421,15 @@ void ULCMaterialBinding::WriteParameters(UMaterialInstance* Instance)
 			SetVector(FMaterialParameterInfo(MaskBoundsMinParameterName, EMaterialParameterAssociation::BlendParameter, LayerIndex - 1), Min);
 			SetVector(FMaterialParameterInfo(MaskBoundsMaxParameterName, EMaterialParameterAssociation::BlendParameter, LayerIndex - 1), Max);
 			SetScalar(FMaterialParameterInfo(UseMaskParameterName, EMaterialParameterAssociation::BlendParameter, LayerIndex - 1), 1.f);
+			const bool bLayerHasTexture = Entries.ContainsByPredicate([&Entry](const FLCLayerTextureEntry& Other)
+			{
+				return !Other.bMask && Other.LayerName == Entry.LayerName && IsValid(Other.Texture);
+			});
+			if (!bLayerHasTexture)
+			{
+				SetVector(FMaterialParameterInfo(BoundsMinParameterName, EMaterialParameterAssociation::BlendParameter, LayerIndex - 1), Min);
+				SetVector(FMaterialParameterInfo(BoundsMaxParameterName, EMaterialParameterAssociation::BlendParameter, LayerIndex - 1), Max);
+			}
 			continue;
 		}
 
@@ -370,6 +471,7 @@ void ULCMaterialBinding::Rebuild()
 			continue;
 		}
 		WriteParameters(Instance);
+		OnInstanceWritten.Broadcast(this, Instance, Slot.BaseMaterial);
 
 #if WITH_EDITOR
 		if (Landscape) Instance->PostEditChange();

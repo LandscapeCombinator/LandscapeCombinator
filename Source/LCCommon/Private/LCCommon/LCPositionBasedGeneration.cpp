@@ -8,6 +8,16 @@ void ULCPositionBasedGeneration::ClearGeneratedTilesCache()
 	PendingTiles.Empty();
 }
 
+TSet<UObject*> ULCPositionBasedGeneration::GetGeneratedObjects() const
+{
+	TSet<UObject*> Objects;
+	for (const TPair<FTile, FTileRecord>& Record : GeneratedTiles)
+	{
+		for (const TSoftObjectPtr<UObject>& Object : Record.Value.Objects) Objects.Add(Object.Get());
+	}
+	return Objects;
+}
+
 TArray<UObject*> ULCPositionBasedGeneration::EvictTiles(const TSet<FTile>& WantedTiles)
 {
 	if (MaxTiles <= 0 || GeneratedTiles.Num() <= MaxTiles) return {};
