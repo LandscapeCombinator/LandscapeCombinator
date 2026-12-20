@@ -135,7 +135,8 @@ protected:
 		});
 	}
 
-private:
 	ULCPositionBasedGeneration* GetPositionBasedGeneration() const;
+
+private:
 	TFunction<bool()> PrepareTiles(TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG, const TArray<FTile>& Tiles, FName SpawnedActorsPath, bool bIsUserInitiated);
 };
