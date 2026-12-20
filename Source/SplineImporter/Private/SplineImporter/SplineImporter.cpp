@@ -214,9 +214,7 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 	}
 	else
 	{
-		return Concurrency::RunOnGameThreadThrottledAndWait([&]() {
-			return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
-		});
+		return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
 	}
 #else
 
@@ -225,9 +223,7 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 		UE_LOG(LogSplineImporter, Error, TEXT("Cannot create landscape splines at runtime"));
 		return false;
 	}
-	return Concurrency::RunOnGameThreadThrottledAndWait([&]() {
-		return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
-	});
+	return GenerateRegularSplines(bIsUserInitiated, SpawnedActorsPathOverride, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointLists);
 
 #endif
 }
@@ -241,16 +237,6 @@ bool ASplineImporter::GenerateRegularSplines(
 	TArray<FPointList> &PointLists
 )
 {
-	UWorld *World = GetWorld();
-
-	if (!IsValid(World))
-	{
-		LCReporter::ShowError(
-			LOCTEXT("NoWorld", "Internal error while creating splines: NULL World pointer.")
-		);
-		return false;
-	}
-
 	const bool bAnyPoints = PointLists.ContainsByPredicate(
 		[](const FPointList &List) { return List.Points.Num() > 0; }
 	);
@@ -267,137 +253,110 @@ bool ASplineImporter::GenerateRegularSplines(
 		return true;
 	}
 
-	AActor *SplineOwner = nullptr;
-
 	auto TagOwner = [this](AActor *Target)
 	{
-		Concurrency::RunOnGameThreadAndWait([Target, this]()
-		{
-			Target->Tags.Add(SplinesTag);
-			return true;
-		});
+		Target->Tags.Add(SplinesTag);
 	};
 
 	auto DestroyOwner = [this](AActor *Target)
 	{
 		SplineOwners.Remove(Target);
-		Concurrency::RunOnGameThreadAndWait([Target]()
-		{
-			if (IsValid(Target)) Target->Destroy();
-			return true;
-		});
+		if (IsValid(Target)) Target->Destroy();
 	};
 
-	if (SplineOwnerKind == ESplineOwnerKind::SingleSplineCollection)
+	TWeakObjectPtr<ASplineImporter> WeakThis(this);
+	TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates(GlobalCoordinates);
+	TWeakObjectPtr<AActor> SingleSplineOwner;
+	bool bAtLeastOneSuccess = false;
+
+	if (!Concurrency::RunManyOnGameThreadThrottledAndWait(PointLists.Num(), [&](int Index)
 	{
-		Concurrency::RunOnGameThreadAndWait([&SplineOwner, &SpawnedActorsPathOverride, World, this]()
-		{
-			SplineOwner = World->SpawnActor<ASplineCollection>();
-			if (!SplineOwner) return false;
-			ALevelCoordinates::InheritBody(SplineOwner, this);
-
-	#if WITH_EDITOR
-			if (!World->IsGameWorld()) SplineOwner->SetActorLabel("SC_" + this->GetActorNameOrLabel());
-			ULCBlueprintLibrary::SetFolderPath2(SplineOwner, SpawnedActorsPathOverride, SpawnedActorsPath);
-	#endif
-			
-			return true;
-		});
-
-		if (!SplineOwner)
+		if (!WeakThis.IsValid() || !WeakCoordinates.IsValid()) return false;
+		UWorld *World = GetWorld();
+		if (!IsValid(World))
 		{
 			LCReporter::ShowError(
-				LOCTEXT("SpawnActorFailed", "Internal error while creating splines. Could not spawn a SplineCollection.")
+				LOCTEXT("NoWorld", "Internal error while creating splines: NULL World pointer.")
 			);
 			return false;
 		}
-		SplineOwners.Add(SplineOwner);
-	}
 
-	const int NumLists = PointLists.Num();
+		FPointList& PointList = PointLists[Index];
+		if (PointList.Points.Num() == 0) return true;
 
-	int i = 0;
-	bool bAtLeastOneSuccess = false;
-	for (auto &PointList : PointLists)
-	{
-		i++;
-		if (PointList.Points.Num() == 0) continue;
-
-		if (SplineOwnerKind == ESplineOwnerKind::ManySplineCollections)
+		auto SpawnCollection = [&](const FString& LabelSuffix) -> AActor*
 		{
-			Concurrency::RunOnGameThreadAndWait([&SplineOwner, &SpawnedActorsPathOverride, World, i, this]()
-			{
-				SplineOwner = World->SpawnActor<ASplineCollection>();
-				if (!IsValid(SplineOwner)) return false;
-				ALevelCoordinates::InheritBody(SplineOwner, this);
-
-#if WITH_EDITOR
-				if (!World->IsGameWorld()) SplineOwner->SetActorLabel("SC_" + this->GetActorNameOrLabel() + FString::FromInt(i));
-				ULCBlueprintLibrary::SetFolderPath2(SplineOwner, SpawnedActorsPathOverride, SpawnedActorsPath);
-#endif
-
-				return true;
-			});
-			
-			if (!SplineOwner)
+			AActor* Owner = World->SpawnActor<ASplineCollection>();
+			if (!IsValid(Owner))
 			{
 				LCReporter::ShowError(
 					LOCTEXT("SpawnActorFailed", "Internal error while creating splines. Could not spawn a SplineCollection.")
 				);
-				return false;
+				return nullptr;
 			}
-			SplineOwners.Add(SplineOwner);
+			ALevelCoordinates::InheritBody(Owner, this);
+#if WITH_EDITOR
+			if (!World->IsGameWorld()) Owner->SetActorLabel("SC_" + GetActorNameOrLabel() + LabelSuffix);
+			ULCBlueprintLibrary::SetFolderPath2(Owner, SpawnedActorsPathOverride, SpawnedActorsPath);
+#endif
+			SplineOwners.Add(Owner);
+			return Owner;
+		};
+
+		AActor* SplineOwner = nullptr;
+		if (SplineOwnerKind == ESplineOwnerKind::SingleSplineCollection)
+		{
+			if (bAtLeastOneSuccess && !SingleSplineOwner.IsValid()) return false;
+			SplineOwner = SingleSplineOwner.IsValid() ? SingleSplineOwner.Get() : SpawnCollection(TEXT(""));
+			if (!SplineOwner) return false;
+			SingleSplineOwner = SplineOwner;
+		}
+		else if (SplineOwnerKind == ESplineOwnerKind::ManySplineCollections)
+		{
+			SplineOwner = SpawnCollection(FString::FromInt(Index + 1));
+			if (!SplineOwner) return false;
 		}
 		else if (SplineOwnerKind == ESplineOwnerKind::CustomActor)
 		{
-			if (!Concurrency::RunOnGameThreadAndWait([&SplineOwner, &SpawnedActorsPathOverride, World, i, this]()
+			if (!IsValid(ActorToSpawn))
 			{
-				if (!IsValid(ActorToSpawn))
-				{
-					LCReporter::ShowError(LOCTEXT("SpawnActorFailed1", "Please specify a valid actor to spawn."));
-					return false;
-				}
-
-				SplineOwner = World->SpawnActor(ActorToSpawn);
-				if (!IsValid(SplineOwner))
-				{
-					LCReporter::ShowError(FText::Format(
-						LOCTEXT("SpawnActorFailed2", "Internal error while creating splines. Could not spawn {0}."),
-						FText::FromString(ActorToSpawn->GetName())
-					));
-					return false;
-				}
-
-				ALevelCoordinates::InheritBody(SplineOwner, this);
-
-#if WITH_EDITOR
-				if (!World->IsGameWorld()) SplineOwner->SetActorLabel(SplineOwner->GetActorNameOrLabel() + "_" + FString::FromInt(i));
-				ULCBlueprintLibrary::SetFolderPath2(SplineOwner, SpawnedActorsPathOverride, SpawnedActorsPath);
-#endif
-				return true;
-			}))
-			{
+				LCReporter::ShowError(LOCTEXT("SpawnActorFailed1", "Please specify a valid actor to spawn."));
 				return false;
 			}
 
+			SplineOwner = World->SpawnActor(ActorToSpawn);
+			if (!IsValid(SplineOwner))
+			{
+				LCReporter::ShowError(FText::Format(
+					LOCTEXT("SpawnActorFailed2", "Internal error while creating splines. Could not spawn {0}."),
+					FText::FromString(ActorToSpawn->GetName())
+				));
+				return false;
+			}
+
+			ALevelCoordinates::InheritBody(SplineOwner, this);
+
+#if WITH_EDITOR
+			if (!World->IsGameWorld()) SplineOwner->SetActorLabel(SplineOwner->GetActorNameOrLabel() + "_" + FString::FromInt(Index + 1));
+			ULCBlueprintLibrary::SetFolderPath2(SplineOwner, SpawnedActorsPathOverride, SpawnedActorsPath);
+#endif
 			SplineOwners.Add(SplineOwner);
 		}
 
-		if (AddRegularSpline(SplineOwner, CollisionQueryParams, OGRTransform, GlobalCoordinates, PointList))
+		if (AddRegularSpline(SplineOwner, CollisionQueryParams, OGRTransform, WeakCoordinates.Get(), PointList))
 		{
+			if (SplineOwnerKind != ESplineOwnerKind::SingleSplineCollection || !bAtLeastOneSuccess) TagOwner(SplineOwner);
 			bAtLeastOneSuccess = true;
-			if (SplineOwnerKind != ESplineOwnerKind::SingleSplineCollection) TagOwner(SplineOwner);
 		}
-		else if (SplineOwnerKind != ESplineOwnerKind::SingleSplineCollection)
+		else if (SplineOwnerKind != ESplineOwnerKind::SingleSplineCollection || !bAtLeastOneSuccess)
 		{
 			DestroyOwner(SplineOwner);
+			SingleSplineOwner.Reset();
 		}
-	}
-
-	if (SplineOwnerKind == ESplineOwnerKind::SingleSplineCollection)
+		return true;
+	}))
 	{
-		if (bAtLeastOneSuccess) TagOwner(SplineOwner);
-		else DestroyOwner(SplineOwner);
+		return false;
 	}
 
 	if (bIsUserInitiated && !bAtLeastOneSuccess)
@@ -407,10 +366,7 @@ bool ASplineImporter::GenerateRegularSplines(
 		);
 		return false;
 	}
-	else
-	{
-		return true;
-	}
+	return true;
 }
 
 bool ASplineImporter::AddRegularSpline(

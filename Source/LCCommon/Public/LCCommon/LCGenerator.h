@@ -82,9 +82,8 @@ public:
 
 	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr, bool bNearestOnly = false)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE_STR("StartGenerationThread");
 		TWeakObjectPtr<AActor> WeakThis(Cast<AActor>(this));
-		Async(EAsyncExecution::Thread, [WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete, bNearestOnly]() {
+		Concurrency::RunAsync([WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete, bNearestOnly]() {
 			FScopedAllocatorCaches AllocatorCaches;
 			ILCGenerator* Generator = Cast<ILCGenerator>(WeakThis.Get());
 			if (!Generator)
