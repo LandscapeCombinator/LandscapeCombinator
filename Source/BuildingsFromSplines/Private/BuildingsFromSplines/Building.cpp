@@ -31,6 +31,7 @@
 #include "GeometryScript/MeshBooleanFunctions.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
 #include "GeometryScript/MeshSimplifyFunctions.h"
 #include "GeometryScript/MeshUVFunctions.h"
 #include "GeometryScript/PolyPathFunctions.h"
@@ -94,7 +95,23 @@ namespace
 		if (bValidIndices && NewVertices.Num() >= 3) Poly = MoveTemp(NewVertices);
 	}
 #endif
+
+	void ConfigureInteriorMeshComponent(UStaticMeshComponent& Comp, int32 CullDistance, bool bCastShadow, bool bReceiveDecals, bool bBlocksPawn)
+	{
+		Comp.SetMobility(EComponentMobility::Static);
+		Comp.SetCanEverAffectNavigation(false);
+		Comp.SetCullDistance(CullDistance);
+		Comp.SetCastShadow(bCastShadow);
+		Comp.bAffectDistanceFieldLighting = bCastShadow;
+		Comp.bAffectDynamicIndirectLighting = bCastShadow;
+		Comp.bReceivesDecals = bReceiveDecals;
+		if (!bBlocksPawn) Comp.SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+		Comp.ComponentTags.AddUnique(ABuilding::InteriorObjectTag);
+		Comp.ComponentTags.AddUnique(ULCBlueprintLibrary::NoPushComponentTag);
+	}
 }
+
+const FName ABuilding::InteriorObjectTag(TEXT("LCInteriorObject"));
 
 ABuilding::ABuilding() : AActor()
 {
@@ -149,7 +166,11 @@ bool ABuilding::Cleanup_Implementation(bool bSkipPrompt)
 	Modify();
 
 	if (!DeleteGeneratedObjects(bSkipPrompt)) return false;
+	const bool bHadInteriors = InteriorState != EBuildingInteriorState::None;
+	InteriorGeneration++;
 	bPrepared = false;
+
+	DestroySpawnedInteriorActors();
 
 	TArray<AActor*> AttachedActors;
 	GetAttachedActors(AttachedActors);
@@ -175,7 +196,14 @@ bool ABuilding::Cleanup_Implementation(bool bSkipPrompt)
 	Volume = nullptr;
 	SplineMeshComponents.Empty();
 	InstancedStaticMeshComponents.Empty();
+	InteriorStaticMeshComponents.Empty();
 	MeshToISM.Empty();
+	InteriorMeshToISM.Empty();
+	bInteriorLocked = false;
+	InteriorState = EBuildingInteriorState::None;
+	ClearInteriorBuildData();
+	ResetRoomSubdivision();
+	if (bHadInteriors) OnInteriorsDespawned.Broadcast(this);
 
 	return true;
 }
@@ -198,6 +226,7 @@ void ABuilding::PreRegisterAllComponents()
 
 void ABuilding::Destroyed()
 {
+	DestroySpawnedInteriorActors();
 	Execute_Cleanup(this, true);
 	Super::Destroyed();
 }
@@ -207,6 +236,15 @@ void ABuilding::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	{
 		FScopeLock Lock(&GeometryLock);
 		bPrepared = false;
+	}
+	InteriorGeneration++;
+	InteriorState = EBuildingInteriorState::None;
+	bInteriorLocked = false;
+	ClearInteriorBuildData();
+	ResetRoomSubdivision();
+	if (EndPlayReason != EEndPlayReason::Quit && EndPlayReason != EEndPlayReason::EndPlayInEditor)
+	{
+		DestroySpawnedInteriorActors();
 	}
 	Super::EndPlay(EndPlayReason);
 }
@@ -575,7 +613,7 @@ static void ProjectWallUVs(UDynamicMesh* Mesh, const FVector2D& WallDirection, c
 {
 	const FRotator WallYaw(0, FMath::RadiansToDegrees(FMath::Atan2(WallDirection.Y, WallDirection.X)), 0);
 	UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(
-		Mesh, 0, FTransform(WallYaw, FVector::ZeroVector, FVector(100, 100, 100)), Selection
+		Mesh, 0, FTransform(WallYaw, FVector::ZeroVector, FVector(100, 100, 100)), Selection, 1
 	);
 }
 
@@ -702,7 +740,7 @@ bool ABuilding::AppendFloors(UDynamicMesh* TargetMesh)
 			if (MaxCoordinate <= 0) MaxCoordinate = 100;
 
 			FTransform BoxTransform = FTransform(FRotator::ZeroRotator, FVector(), FVector(100, 100, 100));
-			UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(FloorMesh, 0, BoxTransform, FGeometryScriptMeshSelection());
+			UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(FloorMesh, 0, BoxTransform, FGeometryScriptMeshSelection(), 1);
 		}
 	}
 
@@ -1529,7 +1567,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 						}
 						RoofFace->GetMeshRef().SetVertex(VID, V);
 					}
-					UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(RoofFace, 0, BoxTransform, FGeometryScriptMeshSelection());
+					UGeometryScriptLibrary_MeshUVFunctions::SetMeshUVsFromBoxProjection(RoofFace, 0, BoxTransform, FGeometryScriptMeshSelection(), 1);
 					UGeometryScriptLibrary_MeshUVFunctions::ScaleMeshUVs(RoofFace, 0, FVector2D(MaxCoordinate / 100, MaxCoordinate / 100), FVector2D(), FGeometryScriptMeshSelection());
 
 					UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(RoofMesh, RoofFace, FTransform(), true);
@@ -1715,7 +1753,7 @@ void ABuilding::SetReceivesDecals()
 	}
 }
 
-bool ABuilding::AddFillerSegment(ULevelDescription* LevelDescription, const FString& LevelDescriptionKey, double GapLength, TArray<UWallSegment*>& Out)
+bool ABuilding::AddFillerSegment(ULevelDescription* LevelDescription, const FString& LevelDescriptionKey, double GapLength, TArray<UWallSegment*>& Out, TArray<FString>& OutKeys)
 {
 	if (GapLength <= MILLIMETER) return true;
 	if (!LevelDescription->RequireSegment(LevelDescription->FillerKey, LevelDescriptionKey)) return false;
@@ -1740,10 +1778,11 @@ bool ABuilding::AddFillerSegment(ULevelDescription* LevelDescription, const FStr
 	}
 
 	Out.Add(Gap);
+	OutKeys.Add(LevelDescription->FillerKey);
 	return true;
 }
 
-bool ABuilding::BuildOpeningSegments(ULevelDescription* LevelDescription, const FString& LevelDescriptionKey, double Length, TArray<UWallSegment*>& Out)
+bool ABuilding::BuildOpeningSegments(ULevelDescription* LevelDescription, const FString& LevelDescriptionKey, double Length, TArray<UWallSegment*>& Out, TArray<FString>& OutKeys)
 {
 	TArray<FWallOpening> Sorted = LevelDescription->Openings;
 	Sorted.Sort([](const FWallOpening& A, const FWallOpening& B) { return A.Position < B.Position; });
@@ -1769,12 +1808,13 @@ bool ABuilding::BuildOpeningSegments(ULevelDescription* LevelDescription, const 
 			return false;
 		}
 
-		if (!AddFillerSegment(LevelDescription, LevelDescriptionKey, Opening.Position - Cursor, Out)) return false;
+		if (!AddFillerSegment(LevelDescription, LevelDescriptionKey, Opening.Position - Cursor, Out, OutKeys)) return false;
 		Out.Add(Segment);
+		OutKeys.Add(Opening.SegmentKey);
 		Cursor = Opening.Position + Segment->SegmentLength;
 	}
 
-	return AddFillerSegment(LevelDescription, LevelDescriptionKey, Length - Cursor, Out);
+	return AddFillerSegment(LevelDescription, LevelDescriptionKey, Length - Cursor, Out, OutKeys);
 }
 
 bool ABuilding::InitializeWallSegments()
@@ -1808,16 +1848,9 @@ bool ABuilding::InitializeWallSegments()
 			return false;
 		}
 
-		TArray<TArray<UWallSegment*>> ThisFloorWallSegmentsAtSplinePoint;
-		ThisFloorWallSegmentsAtSplinePoint.SetNum(NumSplinePoints);
-		WallSegmentsAtFloorAndSplinePoint[FloorIndex] = ThisFloorWallSegmentsAtSplinePoint;
-		TArray<TArray<FString>> ThisFloorWallSegmentKeysAtSplinePoint;
-		ThisFloorWallSegmentKeysAtSplinePoint.SetNum(NumSplinePoints);
-		WallSegmentKeysAtFloorAndSplinePoint[FloorIndex] = ThisFloorWallSegmentKeysAtSplinePoint;
-
-		TArray<double> ThisFloorFillersSizeAtSplinePoint;
-		ThisFloorFillersSizeAtSplinePoint.SetNum(NumSplinePoints);
-		FillersSizeAtFloorAndSplinePoint[FloorIndex] = ThisFloorFillersSizeAtSplinePoint;
+		WallSegmentsAtFloorAndSplinePoint[FloorIndex].SetNum(NumSplinePoints);
+		WallSegmentKeysAtFloorAndSplinePoint[FloorIndex].SetNum(NumSplinePoints);
+		FillersSizeAtFloorAndSplinePoint[FloorIndex].SetNum(NumSplinePoints);
 
 		int NumIterations = 1; // when !ResetsOnCorners()
 		if (LevelDescription->ResetsOnCorners())
@@ -1844,7 +1877,7 @@ bool ABuilding::InitializeWallSegments()
 
 			if (!LevelDescription->Openings.IsEmpty())
 			{
-				if (!BuildOpeningSegments(LevelDescription, LevelDescriptionKey, Length, WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex])) return false;
+				if (!BuildOpeningSegments(LevelDescription, LevelDescriptionKey, Length, WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex], WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][SplinePointIndex])) return false;
 				continue;
 			}
 
@@ -1853,14 +1886,16 @@ bool ABuilding::InitializeWallSegments()
 			const uint32 WallSeed = HashCombine(WallsSeed, SplinePointIndex);
 			const FRandomStream WallRandom(static_cast<int32>(ResolvedBCfg->bCacheLevelsWithinBuilding ? WallSeed : HashCombine(WallSeed, FloorIndex)));
 
-			if (!FExpression::Expand(
+			if (!FExpression::ExpandBounded(
 				Length,
 				LevelDescription->WallSegmentsExpression,
-				[this, LevelDescription](FString WallSegmentKey) -> double {
+				[LevelDescription](const FString& WallSegmentKey) -> TPair<double, double> {
 					if (LevelDescription->HasSegment(WallSegmentKey))
-						return LevelDescription->GetSegment(WallSegmentKey)->SegmentLength;
-					else
-						return 300;
+					{
+						const UWallSegment* Seg = LevelDescription->GetSegment(WallSegmentKey);
+						return { Seg->SegmentLength, Seg->bAutoExpand ? DBL_MAX : Seg->SegmentLength };
+					}
+					return { 300.0, 300.0 };
 				},
 				ExpandedWallSegmentsKeys,
 				&WallRandom
@@ -1869,34 +1904,22 @@ bool ABuilding::InitializeWallSegments()
 				return false;
 			}
 
-			int NumFillers = 0;
-			for (auto &ExpandedWallSegmentsKey: ExpandedWallSegmentsKeys)
-			{
-				if (!LevelDescription->RequireSegment(ExpandedWallSegmentsKey, LevelDescriptionKey)) return false;
-
-				if (LevelDescription->GetSegment(ExpandedWallSegmentsKey)->bAutoExpand) NumFillers++;
-			}
-
-			// this is the count after all insertions
 			const int NumExpandedWallSegments = ExpandedWallSegmentsKeys.Num();
+			TArray<UWallSegment*>& ThisWallSegments = WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex];
+			TArray<FString>& ThisWallSegmentKeys = WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][SplinePointIndex];
+			ThisWallSegments.SetNum(NumExpandedWallSegments);
+			ThisWallSegmentKeys.SetNum(NumExpandedWallSegments);
 
-			// Copy the actual wall segments in the array
-			WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex].SetNum(NumExpandedWallSegments);
-			WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][SplinePointIndex].SetNum(NumExpandedWallSegments);
+			int NumFillers = 0;
+			double NonFillersSegmentsSize = 0;
 			for (int j = 0; j < NumExpandedWallSegments; j++)
 			{
-				if (!LevelDescription->RequireSegment(ExpandedWallSegmentsKeys[j], LevelDescriptionKey)) return false;
+				const FString& SegmentKey = ExpandedWallSegmentsKeys[j];
+				if (!LevelDescription->RequireSegment(SegmentKey, LevelDescriptionKey)) return false;
 
-				WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex][j] =
-					LevelDescription->GetSegment(ExpandedWallSegmentsKeys[j]);
-				WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][SplinePointIndex][j] = ExpandedWallSegmentsKeys[j];
-			}
-			
-			// we then recount the number of fillers, as well as the non-fillers segments size
-			NumFillers = 0;
-			double NonFillersSegmentsSize = 0;
-			for (auto WallSegment : WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex])
-			{
+				UWallSegment* WallSegment = LevelDescription->GetSegment(SegmentKey);
+				ThisWallSegments[j] = WallSegment;
+				ThisWallSegmentKeys[j] = SegmentKey;
 				if (WallSegment->bAutoExpand) NumFillers++;
 				else NonFillersSegmentsSize += WallSegment->SegmentLength;
 			}
@@ -1906,8 +1929,6 @@ bool ABuilding::InitializeWallSegments()
 				NumShortWalls++;
 				ShortestWall = FMath::Min(ShortestWall, Length);
 
-				TArray<UWallSegment*>& ThisWallSegments = WallSegmentsAtFloorAndSplinePoint[FloorIndex][SplinePointIndex];
-				TArray<FString>& ThisWallSegmentKeys = WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][SplinePointIndex];
 				for (int j = ThisWallSegments.Num() - 1; j >= 0; j--)
 				{
 					if (!ThisWallSegments[j]->bAutoExpand)
@@ -1931,7 +1952,7 @@ bool ABuilding::InitializeWallSegments()
 
 void ABuilding::GenerateBuilding()
 {
-	if (GetGeneratorStatus() == EGeneratorStatus::Generating) return;
+	if (IsGenerating()) return;
 	Modify();
 	GenerateFromGameThread(SpawnedActorsPath, true);
 }
@@ -2008,7 +2029,13 @@ bool ABuilding::PrepareBuilding()
 
 	if (!ResolveLevels()) return false;
 
+	TryPushOutOfCollision();
+
 	ComputeMinMaxHeight();
+	if (ResolvedBCfg->bAutoPadWallBottom)
+	{
+		EffectiveExtraWallBottom = MaxHeightLocal - MinHeightLocal + ResolvedBCfg->PadBottom;
+	}
 	ComputeBaseVertices();
 	if (!InitializeWallSegments()) return false;
 
@@ -2019,6 +2046,16 @@ bool ABuilding::PrepareBuilding()
 	DetachedMesh->Reset();
 
 	RandomSeed = FMath::Rand();
+	PrepareRoomSubdivision();
+	const bool bDeferInteriors = GetWorld() && GetWorld()->IsGameWorld() && GetInteriorSpawnDistance() > 0;
+	if (!bDeferInteriors)
+	{
+		PrepareInteriorInput();
+	}
+	else
+	{
+		ClearInteriorBuildData();
+	}
 	bPrepared = true;
 	bIsGenerating = true;
 	return true;
@@ -2034,7 +2071,25 @@ bool ABuilding::BuildMesh()
 	if (!IsInGameThread()) FMath::RandInit(RandomSeed);
 	const bool bBuilt = AppendBuilding(DetachedMesh);
 
+	if (bBuilt && PreparedInteriorInput.HasAnyRules())
+	{
+		const TArray<FVector2D>* InnerVerts = InternalWallPolygons.Find(ResolvedBCfg->InternalWallThickness);
+		if (!InnerVerts || InnerVerts->Num() < 3) InnerVerts = &BaseVertices2D;
+		PreparedInteriorInput.Subdivisions = FloorSubdivisions;
+		BuildingInterior::BuildInteriorPlacements(*InnerVerts, PreparedInteriorInput, ComputedInteriorPlacements);
+		bInteriorPlacementsComputed = true;
+	}
+	else
+	{
+		ComputedInteriorPlacements.Empty();
+		bInteriorPlacementsComputed = false;
+	}
+
 	FGCScopeGuard Guard;
+	for (UDynamicMesh* Scratch : ScratchMeshes)
+	{
+		if (IsValid(Scratch)) Scratch->Reset();
+	}
 	FreeScratchMeshes.Empty();
 	ScratchMeshes.Empty();
 	return bBuilt;
@@ -2042,6 +2097,11 @@ bool ABuilding::BuildMesh()
 
 void ABuilding::AbortBuilding()
 {
+	if (IsInGameThread())
+	{
+		ClearInteriorBuildData();
+		InteriorState = EBuildingInteriorState::None;
+	}
 	bIsGenerating = false;
 }
 
@@ -2055,26 +2115,42 @@ bool ABuilding::FinishBuilding(FName SpawnedActorsPathOverride)
 		return false;
 	}
 
-	auto Publish = [&]()
-	{
-		ApplyMaterials();
-		ApplyCollisionSettings();
-		PublishMesh(SpawnedActorsPathOverride);
-		SetReceivesDecals();
-	};
-	Publish();
+	ApplyMaterials();
+	ApplyCollisionSettings();
+	PublishMesh(SpawnedActorsPathOverride);
+	SetReceivesDecals();
 
-	if (TryPushOutOfCollision() && ResolvedBCfg->bReprojectSplineOnLandscapeAfterPush)
+	PreparedInteriorInput.Reset();
+	if (!GetWorld() || !IsValid(BaseClockwiseSplineComponent))
 	{
+		ClearInteriorBuildData();
+		InteriorState = EBuildingInteriorState::None;
 		bIsGenerating = false;
-		if (!PrepareBuilding() || !BuildMesh())
-		{
-			AbortBuilding();
-			return false;
-		}
-		Publish();
+		return true;
 	}
 
+	if (GetWorld()->IsGameWorld() && GetInteriorSpawnDistance() > 0)
+	{
+		DestroyInteriorVisuals();
+		if (!HasInteriorRules())
+		{
+			ClearInteriorBuildData();
+			InteriorState = EBuildingInteriorState::None;
+			bIsGenerating = false;
+			return true;
+		}
+		InteriorState = EBuildingInteriorState::Deferred;
+		bInteriorLocked = false;
+		if (UBuildingInteriorSubsystem* Subsystem = GetWorld()->GetSubsystem<UBuildingInteriorSubsystem>())
+		{
+			Subsystem->RegisterBuilding(this);
+		}
+		bIsGenerating = false;
+		return true;
+	}
+
+	bInteriorLocked = true;
+	MaterializeComputedInteriors(++InteriorGeneration, true);
 	bIsGenerating = false;
 	return true;
 }
@@ -2106,12 +2182,14 @@ void ABuilding::ApplyCollisionSettings()
 
 	if (ResolvedBCfg->bEnableComplexCollision)
 	{
+		DynamicMeshComponent->bUseAsyncCooking = true;
 		DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
 		DynamicMeshComponent->SetCollisionProfileName("BlockAll");
 		DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(true);
 	}
 	else if (ResolvedBCfg->bAttemptToPushOutOfCollision)
 	{
+		DynamicMeshComponent->bUseAsyncCooking = true;
 		DynamicMeshComponent->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
 		DynamicMeshComponent->SetCollisionProfileName("OverlapAll");
 		DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(true);
@@ -2153,6 +2231,12 @@ TArray<UObject *> ABuilding::GetGeneratedObjects() const
 	for (auto& Component : InstancedStaticMeshComponents)
 		if (Component.IsValid()) Result.Add(Component.Get());
 
+	for (auto& Component : InteriorStaticMeshComponents)
+		if (Component.IsValid()) Result.Add(Component.Get());
+
+	for (const TWeakObjectPtr<AActor>& InteriorActor : SpawnedInteriorActors)
+		if (InteriorActor.IsValid()) Result.Add(InteriorActor.Get());
+
 	for (auto& Component : SplineMeshComponents)
 		if (Component.IsValid()) Result.Add(Component.Get());
 
@@ -2174,7 +2258,7 @@ TArray<UObject *> ABuilding::GetGeneratedObjects() const
 	return Result;
 }
 
-bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescription, double ZOffset)
+bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescription, double ZOffset, TMap<UStaticMesh*, TArray<FTransform>>& OutBatchedISM)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AddAttachments");
 
@@ -2253,29 +2337,6 @@ bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescripti
 						UStaticMesh *Mesh = Cast<UStaticMesh>(FWeightedObject::GetRandomObject(Attachment.MeshSelection));
 						if (!IsValid(Mesh)) break;
 
-						UInstancedStaticMeshComponent *ISM = nullptr;
-						if (!MeshToISM.Contains(Mesh))
-						{
-							ISM = NewObject<UInstancedStaticMeshComponent>(RootComponent);
-							ISM->SetStaticMesh(Mesh);
-							ISM->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
-							ISM->CreationMethod = EComponentCreationMethod::UserConstructionScript;
-							ISM->RegisterComponent(); 
-							AddInstanceComponent(ISM);
-							MeshToISM.Add(Mesh, ISM);
-							InstancedStaticMeshComponents.Add(ISM);
-						}
-						else
-						{
-							ISM = MeshToISM[Mesh];
-						}
-
-						if (!ISM)
-						{
-							UE_LOG(LogBuildingsFromSplines, Error, TEXT("Could not create ISM for window meshes"));
-							return false;
-						}
-						
 						FBox BoundingBox = Mesh->GetBoundingBox();
 						FVector Extent = BoundingBox.GetExtent();
 						FVector Scale(
@@ -2296,7 +2357,7 @@ bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescripti
 						Transform.SetLocation(ActorTransform.TransformPosition(LocalLocation + RotatedOffset + FVector(0, 0, ZOffset)));
 						Transform.SetRotation(ActorTransform.GetRotation() * LocalRotation * FQuat(Attachment.ExtraRotation));
 						Transform.SetScale3D(Scale);
-						ISM->AddInstance(Transform, true);
+						OutBatchedISM.FindOrAdd(Mesh).Add(Transform);
 						break;
 					}
 					case EAttachmentKind::SplineMeshComponent:
@@ -2368,6 +2429,7 @@ bool ABuilding::AddAttachments()
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AddAttachments");
 
 	double CurrentHeight = EffectiveExtraWallBottom;
+	TMap<UStaticMesh*, TArray<FTransform>> BatchedISM;
 
 	int NumFloors = ExpandedLevelDescriptionsKeys.Num();
 	for (int FloorIndex = 0; FloorIndex < NumFloors; FloorIndex++)
@@ -2378,22 +2440,694 @@ bool ABuilding::AddAttachments()
 
 		ULevelDescription *LevelDescription = ResolvedBCfg->GetLevel(LevelDescriptionKey);
 
-		if (!AddAttachments(FloorIndex, LevelDescription, CurrentHeight)) return false;
+		if (!AddAttachments(FloorIndex, LevelDescription, CurrentHeight, BatchedISM)) return false;
 
 		CurrentHeight += LevelDescription->LevelHeight;
+	}
+
+	for (TPair<UStaticMesh*, TArray<FTransform>>& Pair : BatchedISM)
+	{
+		if (Pair.Value.IsEmpty()) continue;
+		UInstancedStaticMeshComponent* ISM = GetOrCreateISM(Pair.Key);
+		if (!ISM)
+		{
+			UE_LOG(LogBuildingsFromSplines, Error, TEXT("Could not create ISM for window meshes"));
+			return false;
+		}
+		ISM->AddInstances(Pair.Value, false, true);
 	}
 
 	return true;
 }
 
+UInstancedStaticMeshComponent* ABuilding::GetOrCreateISM(UStaticMesh* Mesh, bool bInterior, bool bBlocksPawn)
+{
+	if (!IsValid(Mesh)) return nullptr;
+	if (bInterior)
+	{
+		if (TWeakObjectPtr<UInstancedStaticMeshComponent>* Found = InteriorMeshToISM.Find({ Mesh, bBlocksPawn }))
+		{
+			if (UInstancedStaticMeshComponent* Existing = Found->Get()) return Existing;
+		}
+	}
+	else if (TWeakObjectPtr<UInstancedStaticMeshComponent>* Found = MeshToISM.Find(Mesh))
+	{
+		if (UInstancedStaticMeshComponent* Existing = Found->Get()) return Existing;
+	}
+
+	UInstancedStaticMeshComponent* ISM = NewObject<UInstancedStaticMeshComponent>(RootComponent);
+	ISM->SetStaticMesh(Mesh);
+	ISM->SetCanEverAffectNavigation(false);
+	ISM->ComponentTags.AddUnique(ULCBlueprintLibrary::NoPushComponentTag);
+	if (bInterior)
+	{
+		const int32 CullDistance = IsValid(ResolvedBCfg) ? FMath::Max(0, ResolvedBCfg->InteriorCullDistance) : 4000;
+		const bool bCastShadow = IsValid(ResolvedBCfg) ? ResolvedBCfg->bInteriorCastShadow : false;
+		const bool bReceiveDecals = IsValid(ResolvedBCfg) ? ResolvedBCfg->bBuildingReceiveDecals : true;
+		ConfigureInteriorMeshComponent(*ISM, CullDistance, bCastShadow, bReceiveDecals, bBlocksPawn);
+		ISM->SetCullDistances(0, CullDistance);
+	}
+	ISM->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
+	ISM->CreationMethod = EComponentCreationMethod::UserConstructionScript;
+	ISM->RegisterComponent();
+	AddInstanceComponent(ISM);
+	if (bInterior) InteriorMeshToISM.Add({ Mesh, bBlocksPawn }, ISM);
+	else MeshToISM.Add(Mesh, ISM);
+	InstancedStaticMeshComponents.Add(ISM);
+	return ISM;
+}
+
+void ABuilding::DestroySpawnedInteriorActors()
+{
+	for (const TWeakObjectPtr<AActor>& WeakActor : SpawnedInteriorActors)
+	{
+		if (AActor* Actor = WeakActor.Get())
+		{
+			Actor->Destroy();
+		}
+	}
+	SpawnedInteriorActors.Empty();
+}
+
+bool ABuilding::HasInteriorRules() const
+{
+	if (!IsValid(ResolvedBCfg) || ResolvedBCfg->GetBuildingGeometry() != EBuildingGeometry::BuildingWithFloorsAndEmptyInside) return false;
+	if (!IsValid(BaseClockwiseSplineComponent) || BaseVertices2D.Num() < 3) return false;
+	if (ExpandedLevelDescriptionsKeys.IsEmpty()) return ResolvedBCfg->HasInteriorObjects();
+	for (const FString& LevelKey : ExpandedLevelDescriptionsKeys)
+	{
+		if (!ResolvedBCfg->HasLevel(LevelKey)) continue;
+		const ULevelDescription* Level = ResolvedBCfg->GetLevel(LevelKey);
+		if (!IsValid(Level)) continue;
+		for (const FRoomRequirement& Room : Level->InteriorRooms)
+		{
+			const UInteriorPreset* Preset = Room.GetPreset();
+			if (IsValid(Preset) && Room.MaxCount != 0 && !Preset->InteriorObjects.IsEmpty()) return true;
+		}
+	}
+	return false;
+}
+
+void ABuilding::BuildFloorInputs(TArray<FInteriorFloorInput>& OutFloors) const
+{
+	OutFloors.Reset();
+	if (!IsValid(ResolvedBCfg) || !IsValid(BaseClockwiseSplineComponent) || BaseVertices2D.Num() < 3) return;
+
+	const FPolygon2d BasePoly(BaseVertices2D);
+	const FTransform LocalToWorld = BaseClockwiseSplineComponent->GetComponentTransform();
+	const int32 NumFloors = ExpandedLevelDescriptionsKeys.Num();
+	const bool bHasPitchedCeilingConfig = HasPitchedCeiling(ResolvedBCfg);
+
+	ForEachLevelFloor(ResolvedBCfg, [&](int32 FloorIndex, ULevelDescription* LevelDescription, double ZOffset)
+	{
+		FInteriorFloorInput FloorInput;
+		FloorInput.FloorIndex = FloorIndex;
+		const double FloorBaseZ = MinHeightLocal + ZOffset;
+		FloorInput.FloorTopZ = FloorBaseZ + (ResolvedBCfg->bBuildFloorTiles ? LevelDescription->FloorThickness : 0.0);
+		const bool bTopFloor = (FloorIndex == NumFloors - 1);
+		const bool bHasPitchedCeiling = bHasPitchedCeilingConfig && LevelDescription->FloorThickness > 0.0;
+		FloorInput.CeilingZ = FloorBaseZ + LevelDescription->LevelHeight - (bTopFloor && bHasPitchedCeiling ? LevelDescription->FloorThickness : 0.0);
+		FloorInput.bHasCeiling = bTopFloor
+			? (ResolvedBCfg->RoofKind == ERoofKind::Flat || bHasPitchedCeiling)
+			: ResolvedBCfg->bBuildFloorTiles;
+
+		ForEachFloorHole(FloorIndex, [&](const UWallSegment& Segment, const FString&, double StartDistance, double SegLen)
+		{
+			const double MidDist = StartDistance + SegLen * 0.5;
+			const FVector2D MidPos(BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(MidDist, ESplineCoordinateSpace::Local));
+			const FVector2D Dir = FVector2D(BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(MidDist, ESplineCoordinateSpace::Local)).GetSafeNormal();
+			FVector2D Inward(-Dir.Y, Dir.X);
+			if (!BasePoly.Contains(MidPos + Inward * BuildingInterior::InwardProbeDistanceCm)) Inward = -Inward;
+
+			if (Segment.HoleDistanceToFloor <= BuildingInterior::DoorSillMaxHeightCm)
+			{
+				const double DoorYaw = FMath::RadiansToDegrees(FMath::Atan2(Inward.Y, Inward.X));
+				const double DoorHalfDepth = FMath::Max(0.0, ResolvedBCfg->DoorKeepoutHalfDepth);
+				const double DoorSideMargin = FMath::Max(0.0, ResolvedBCfg->DoorKeepoutSideMargin);
+				FloorInput.Keepouts.Add(BuildingInterior::MakeOrientedRect(
+					MidPos + Inward * DoorHalfDepth,
+					DoorYaw,
+					DoorHalfDepth,
+					SegLen * 0.5 + DoorSideMargin));
+			}
+			else
+			{
+				const FVector2D StartPos(BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(StartDistance, ESplineCoordinateSpace::Local));
+				const FVector2D EndPos(BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(StartDistance + SegLen, ESplineCoordinateSpace::Local));
+				const FVector2D SegDir = (EndPos - StartPos).GetSafeNormal(1e-4, Dir);
+				const FVector2D InnerOffset = Inward * FMath::Max(0.0, ResolvedBCfg->InternalWallThickness);
+				const double WinMargin = FMath::Max(0.0, ResolvedBCfg->WindowKeepoutMargin);
+				FloorInput.Windows.Add({ StartPos + InnerOffset - SegDir * WinMargin, EndPos + InnerOffset + SegDir * WinMargin });
+			}
+		});
+
+		if (NeedsStairs() && IsValid(StairsHandle))
+		{
+			const FVector Start = LocalToWorld.InverseTransformPosition(StairsHandle->GetComponentLocation());
+			const double StairYaw = LocalToWorld.InverseTransformRotation(StairsHandle->GetComponentQuat()).Rotator().Yaw;
+			const double StairRad = FMath::DegreesToRadians(StairYaw);
+			const FVector2D StairDir(FMath::Cos(StairRad), FMath::Sin(StairRad));
+			const int32 NumRisers = FMath::Max(2, FMath::CeilToInt(LevelDescription->LevelHeight / FMath::Max(1.0, ResolvedBCfg->StairsMaxRiser)));
+			const double StairRun = ResolvedBCfg->StairsTreadDepth * NumRisers;
+			const double Clearance = ResolvedBCfg->StairsEntryClearance;
+			const double TotalLen = StairRun + Clearance * 2.0;
+			const FVector2D StairCenter = FVector2D(Start) + StairDir * (StairRun * 0.5);
+			FloorInput.Keepouts.Add(BuildingInterior::MakeOrientedRect(
+				StairCenter,
+				StairYaw,
+				TotalLen * 0.5,
+				ResolvedBCfg->StairsWidth * 0.5 + FMath::Max(0.0, ResolvedBCfg->StairKeepoutSideMargin)));
+		}
+
+		OutFloors.Add(MoveTemp(FloorInput));
+	});
+}
+
+void ABuilding::ResetRoomSubdivision()
+{
+	PreparedRoomPresets.Empty();
+	PreparedFloors.Empty();
+	FloorSubdivisions.Empty();
+}
+
+void ABuilding::PrepareRoomSubdivision()
+{
+	ResetRoomSubdivision();
+	if (!IsValid(ResolvedBCfg) || ResolvedBCfg->GetBuildingGeometry() != EBuildingGeometry::BuildingWithFloorsAndEmptyInside) return;
+	if (!IsValid(SplineComponent) || !SplineComponent->IsClosedLoop() || BaseVertices2D.Num() < 3) return;
+
+	TArray<TArray<FPreparedRoomRequirement>> FloorRooms;
+	ForEachLevelFloor(ResolvedBCfg, [&](int32, ULevelDescription* LevelDescription, double)
+	{
+		TArray<FPreparedRoomRequirement>& Dst = FloorRooms.AddDefaulted_GetRef();
+		if (!IsValid(LevelDescription)) return;
+		for (const FRoomRequirement& Req : LevelDescription->InteriorRooms)
+		{
+			UInteriorPreset* Preset = Req.GetPreset();
+			if (!IsValid(Preset) || Req.MaxCount == 0 || Req.MinArea <= 0.0) continue;
+			FPreparedRoomRequirement Copy;
+			Copy.PresetIndex = PreparedRoomPresets.AddUnique(Preset);
+			Copy.MinCount = Req.MinCount;
+			Copy.MaxCount = Req.MaxCount;
+			Copy.Weight = Req.Weight;
+			Copy.MinArea = Req.MinArea;
+			Copy.MaxArea = Req.MaxArea;
+			Copy.NoWallChance = Req.NoWallChance;
+			Dst.Add(MoveTemp(Copy));
+		}
+	});
+	if (PreparedRoomPresets.IsEmpty()) return;
+
+	int32 FloorIdx = 0;
+	ForEachLevelFloor(ResolvedBCfg, [&](int32, ULevelDescription* LevelDescription, double)
+	{
+		if (!FloorRooms.IsValidIndex(FloorIdx)) return;
+		TArray<FPreparedRoomRequirement>& Dst = FloorRooms[FloorIdx++];
+		if (!IsValid(LevelDescription)) return;
+		int32 DstIdx = 0;
+		for (const FRoomRequirement& Req : LevelDescription->InteriorRooms)
+		{
+			UInteriorPreset* Preset = Req.GetPreset();
+			if (!IsValid(Preset) || Req.MaxCount == 0 || Req.MinArea <= 0.0) continue;
+			if (!Dst.IsValidIndex(DstIdx)) break;
+			FPreparedRoomRequirement& Entry = Dst[DstIdx++];
+			for (const TObjectPtr<UInteriorPreset>& Partner : Req.NoWallWith)
+			{
+				if (UInteriorPreset* ResolvedPartner = AssetLink::Resolve(Partner.Get()); IsValid(ResolvedPartner))
+				{
+					const int32 PartnerIdx = PreparedRoomPresets.IndexOfByKey(ResolvedPartner);
+					if (PartnerIdx != INDEX_NONE) Entry.NoWallPresetIndices.AddUnique(PartnerIdx);
+				}
+			}
+		}
+	});
+
+	BuildFloorInputs(PreparedFloors);
+	for (int32 i = 0; i < PreparedFloors.Num() && i < FloorRooms.Num(); i++)
+	{
+		PreparedFloors[i].Rooms = MoveTemp(FloorRooms[i]);
+	}
+}
+
+void ABuilding::AppendInteriorPartitionWalls(UDynamicMesh* TargetMesh)
+{
+	FloorSubdivisions.Empty();
+	if (PreparedRoomPresets.IsEmpty() || PreparedFloors.IsEmpty() || !IsValid(ResolvedBCfg)) return;
+
+	const TArray<FVector2D>* InnerPtr = InternalWallPolygons.Find(ResolvedBCfg->InternalWallThickness);
+	const TArray<FVector2D>& InnerVerts = (InnerPtr && InnerPtr->Num() >= 3) ? *InnerPtr : BaseVertices2D;
+	const double Thickness = FMath::Max(10.0, ResolvedBCfg->InternalWallThickness);
+	const double HalfT = Thickness * 0.5;
+	BuildingInterior::SubdivideFloors(InnerVerts, PreparedFloors, Thickness, RandomSeed ^ 0x3C91B7, FloorSubdivisions);
+	if (FloorSubdivisions.IsEmpty()) return;
+
+	const int32 NumFloors = ExpandedLevelDescriptionsKeys.Num();
+	const int32 MatID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->InteriorMaterialExpr);
+	const bool bPitched = HasPitchedCeiling(ResolvedBCfg);
+	UDynamicMesh* WallMesh = AcquireScratchMesh();
+
+	ForEachLevelFloor(ResolvedBCfg, [&](int32 FloorIndex, ULevelDescription* Level, double ZOffset)
+	{
+		if (!FloorSubdivisions.IsValidIndex(FloorIndex) || FloorSubdivisions[FloorIndex].Walls.IsEmpty()) return;
+		const double BotOff = ResolvedBCfg->bBuildFloorTiles ? Level->FloorThickness : 0.0;
+		const double TopOff = (FloorIndex == NumFloors - 1 && bPitched && Level->FloorThickness > 0.0) ? Level->FloorThickness : 0.0;
+		const double WallH = Level->LevelHeight - BotOff - TopOff;
+		if (WallH <= 1.0) return;
+		const double ZBot = MinHeightLocal + ZOffset + BotOff;
+		const double DoorH = FMath::Min(BuildingInterior::InteriorDoorHeightCm, WallH - 10.0);
+		const double HalfDoorW = BuildingInterior::InteriorDoorWidthCm * 0.5;
+
+		const TArray<FInteriorPartitionWall>& Walls = FloorSubdivisions[FloorIndex].Walls;
+		for (int32 w = 0; w < Walls.Num(); w++)
+		{
+			const FInteriorPartitionWall& Wall = Walls[w];
+			const double Len = FVector2D::Distance(Wall.Start, Wall.End);
+			if (Len <= 1.0) continue;
+			const FVector2D Dir = (Wall.End - Wall.Start) / Len;
+			const FVector2D Normal(-Dir.Y, Dir.X);
+			double SMin = 0.0, SMax = Len;
+			for (int32 p = 0; p < w; p++)
+			{
+				if (TSegment2<double>::FastDistanceSquared(Walls[p].Start, Walls[p].End, Wall.Start) < 1.0) SMin = HalfT;
+				if (TSegment2<double>::FastDistanceSquared(Walls[p].Start, Walls[p].End, Wall.End) < 1.0) SMax = Len - HalfT;
+			}
+			if (SMax - SMin <= 1.0) continue;
+			const auto EmitBox = [&](double S0, double S1, double SZ, double SH)
+			{
+				if (S1 - S0 <= 1.0 || SH <= 0.5) return;
+				const FVector2D A = Wall.Start + Dir * S0;
+				const FVector2D B = Wall.Start + Dir * S1;
+				WallMesh->Reset();
+				UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
+					WallMesh, FGeometryScriptPrimitiveOptions(), FTransform(FVector(0, 0, SZ)),
+					{ A - Normal * HalfT, B - Normal * HalfT, B + Normal * HalfT, A + Normal * HalfT }, SH);
+				UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(WallMesh, 0, MatID);
+				ProjectWallUVs(WallMesh, Dir);
+				UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, WallMesh, FTransform(), true);
+			};
+
+			const double D0 = FMath::Clamp(Wall.DoorDist - HalfDoorW, SMin, SMax);
+			const double D1 = FMath::Clamp(Wall.DoorDist + HalfDoorW, SMin, SMax);
+			if (Wall.DoorDist >= 0.0 && D1 - D0 > 1.0 && DoorH > 10.0)
+			{
+				EmitBox(SMin, D0, ZBot, WallH);
+				EmitBox(D0, D1, ZBot + DoorH, WallH - DoorH);
+				EmitBox(D1, SMax, ZBot, WallH);
+			}
+			else
+			{
+				EmitBox(SMin, SMax, ZBot, WallH);
+			}
+		}
+	});
+	ReleaseScratchMesh(WallMesh);
+}
+
+void ABuilding::PrepareInteriorInput()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("PrepareInteriorInput");
+	PreparedInteriorInput.Reset();
+	PreparedInteriorAssets.Empty();
+	ComputedInteriorPlacements.Empty();
+	bInteriorPlacementsComputed = false;
+	if (!HasInteriorRules()) return;
+
+	PreparedInteriorInput.RandomSeed = RandomSeed ^ 0x5A17C3;
+	PreparedInteriorInput.PartitionHalfThickness = FMath::Max(10.0, IsValid(ResolvedBCfg) ? ResolvedBCfg->InternalWallThickness : 10.0) * 0.5;
+
+	if (PreparedRoomPresets.IsEmpty()) return;
+
+	PreparedInteriorInput.RoomRules.SetNum(PreparedRoomPresets.Num());
+	TArray<FInteriorObject> Objs;
+	TArray<TObjectPtr<UObject>> Assets;
+	for (int32 i = 0; i < PreparedRoomPresets.Num(); i++)
+	{
+		if (!IsValid(PreparedRoomPresets[i])) continue;
+		Objs.Reset();
+		Assets.Reset();
+		PreparedRoomPresets[i]->CollectInteriorObjects(Objs);
+		BuildingInterior::ResolveInteriorRules(Objs, PreparedInteriorInput.RoomRules[i], Assets);
+		for (const TObjectPtr<UObject>& A : Assets) PreparedInteriorAssets.AddUnique(A);
+	}
+	PreparedInteriorInput.Floors = PreparedFloors;
+	PreparedInteriorInput.Subdivisions = FloorSubdivisions;
+}
+
+void ABuilding::ClearInteriorBuildData()
+{
+	ComputedInteriorPlacements.Empty();
+	PreparedInteriorInput.Reset();
+	PreparedInteriorAssets.Empty();
+	bInteriorPlacementsComputed = false;
+}
+
+int32 ABuilding::GetInteriorSpawnDistance() const
+{
+	return IsValid(ResolvedBCfg) ? FMath::Max(0, ResolvedBCfg->InteriorSpawnDistance) : 8000;
+}
+
+int32 ABuilding::GetInteriorDespawnDistance() const
+{
+	return IsValid(ResolvedBCfg) ? FMath::Max(0, ResolvedBCfg->InteriorDespawnDistance) : 12000;
+}
+
+FBox ABuilding::GetInteriorBounds() const
+{
+	if (IsValid(DynamicMeshComponent) && DynamicMeshComponent->Bounds.BoxExtent.SizeSquared() > 1.0)
+	{
+		return DynamicMeshComponent->Bounds.GetBox();
+	}
+	if (IsValid(StaticMeshComponent) && StaticMeshComponent->Bounds.BoxExtent.SizeSquared() > 1.0)
+	{
+		return StaticMeshComponent->Bounds.GetBox();
+	}
+	return FBox::BuildAABB(GetActorLocation(), FVector(500.0));
+}
+
+void ABuilding::DestroyInteriorVisuals()
+{
+	DestroySpawnedInteriorActors();
+
+	for (const TPair<TPair<UStaticMesh*, bool>, TWeakObjectPtr<UInstancedStaticMeshComponent>>& Pair : InteriorMeshToISM)
+	{
+		if (UInstancedStaticMeshComponent* ISM = Pair.Value.Get())
+		{
+			InstancedStaticMeshComponents.Remove(ISM);
+			RemoveInstanceComponent(ISM);
+			ISM->DestroyComponent();
+		}
+	}
+	InteriorMeshToISM.Empty();
+
+	for (const TSoftObjectPtr<UStaticMeshComponent>& SoftSMC : InteriorStaticMeshComponents)
+	{
+		if (UStaticMeshComponent* SMC = SoftSMC.Get())
+		{
+			RemoveInstanceComponent(SMC);
+			SMC->DestroyComponent();
+		}
+	}
+	InteriorStaticMeshComponents.Empty();
+}
+
+void ABuilding::LockInteriors()
+{
+	bInteriorLocked = true;
+	if (InteriorState == EBuildingInteriorState::Materialized)
+	{
+		ClearInteriorBuildData();
+		ResetRoomSubdivision();
+	}
+}
+
+void ABuilding::AbortInteriorMaterialization()
+{
+	InteriorGeneration++;
+	DestroyInteriorVisuals();
+	InteriorState = HasInteriorRules() ? EBuildingInteriorState::Deferred : EBuildingInteriorState::None;
+}
+
+bool ABuilding::MaterializeComputedInteriors(uint32 Gen, bool bImmediate)
+{
+	TArray<TFunction<bool(ABuilding&)>> Steps;
+	CollectInteriorSpawnSteps(Steps, bInteriorLocked);
+	if (Steps.IsEmpty())
+	{
+		InteriorState = EBuildingInteriorState::None;
+		ClearInteriorBuildData();
+		return false;
+	}
+
+	Steps.Add([](ABuilding& Building)
+	{
+		if (!Building.bPrepared) return false;
+		Building.InteriorState = EBuildingInteriorState::Materialized;
+		if (Building.bInteriorLocked)
+		{
+			Building.ClearInteriorBuildData();
+			Building.ResetRoomSubdivision();
+		}
+		Building.OnInteriorsMaterialized.Broadcast(&Building);
+		return true;
+	});
+
+	if (bImmediate)
+	{
+		for (TFunction<bool(ABuilding&)>& Step : Steps)
+		{
+			if (!bPrepared || InteriorGeneration != Gen || !Step(*this))
+			{
+				AbortInteriorMaterialization();
+				return false;
+			}
+		}
+		return true;
+	}
+
+	InteriorState = EBuildingInteriorState::Materializing;
+	TWeakObjectPtr<ABuilding> WeakThis(this);
+	TSharedPtr<uint8, ESPMode::ThreadSafe> DropGuard = MakeShareable(new uint8(0), [WeakThis, Gen](uint8* Ptr)
+	{
+		delete Ptr;
+		auto AbortIfStuck = [WeakThis, Gen]()
+		{
+			if (ABuilding* B = WeakThis.Get(); B && B->bPrepared && B->InteriorGeneration == Gen && B->InteriorState == EBuildingInteriorState::Materializing)
+				B->AbortInteriorMaterialization();
+		};
+		if (IsInGameThread()) AbortIfStuck();
+		else if (!IsEngineExitRequested()) AsyncTask(ENamedThreads::GameThread, MoveTemp(AbortIfStuck));
+	});
+	for (TFunction<bool(ABuilding&)>& Step : Steps)
+	{
+		Concurrency::RunOnGameThreadThrottled([WeakThis, Gen, DropGuard, Step = MoveTemp(Step)]()
+		{
+			ABuilding* Building = WeakThis.Get();
+			if (!Building || !Building->bPrepared || Building->InteriorGeneration != Gen) return;
+			if (!Step(*Building)) Building->AbortInteriorMaterialization();
+		});
+	}
+	return true;
+}
+
+bool ABuilding::RequestMaterializeInteriors(bool bImmediate)
+{
+	check(IsInGameThread());
+	if (!bPrepared || IsActorBeingDestroyed()) return false;
+	if (InteriorState == EBuildingInteriorState::Materialized) return true;
+	if (InteriorState == EBuildingInteriorState::None) return false;
+	if (!bImmediate && InteriorState == EBuildingInteriorState::Materializing) return true;
+	if (InteriorState == EBuildingInteriorState::Materializing) DestroyInteriorVisuals();
+
+	const uint32 Gen = ++InteriorGeneration;
+
+	if (!bInteriorPlacementsComputed)
+	{
+		PrepareInteriorInput();
+		if (!PreparedInteriorInput.HasAnyRules())
+		{
+			InteriorState = EBuildingInteriorState::None;
+			ClearInteriorBuildData();
+			return false;
+		}
+
+		const TArray<FVector2D>* InnerVertsPtr = IsValid(ResolvedBCfg) ? InternalWallPolygons.Find(ResolvedBCfg->InternalWallThickness) : nullptr;
+		TArray<FVector2D> InnerVerts = (InnerVertsPtr && InnerVertsPtr->Num() >= 3) ? *InnerVertsPtr : BaseVertices2D;
+		FInteriorPlanInput PlanInput = MoveTemp(PreparedInteriorInput);
+		PreparedInteriorInput.Reset();
+
+		if (bImmediate)
+		{
+			BuildingInterior::BuildInteriorPlacements(InnerVerts, PlanInput, ComputedInteriorPlacements);
+			bInteriorPlacementsComputed = true;
+		}
+		else
+		{
+			InteriorState = EBuildingInteriorState::Materializing;
+			TWeakObjectPtr<ABuilding> WeakThis(this);
+			TSharedPtr<bool, ESPMode::ThreadSafe> HandedOff = MakeShareable(new bool(false), [WeakThis, Gen](bool* bDone)
+			{
+				const bool bHandedOff = *bDone;
+				delete bDone;
+				if (bHandedOff || IsEngineExitRequested()) return;
+				auto AbortIfStuck = [WeakThis, Gen]()
+				{
+					if (ABuilding* B = WeakThis.Get(); B && B->bPrepared && B->InteriorGeneration == Gen && B->InteriorState == EBuildingInteriorState::Materializing)
+						B->AbortInteriorMaterialization();
+				};
+				if (IsInGameThread()) AbortIfStuck();
+				else AsyncTask(ENamedThreads::GameThread, MoveTemp(AbortIfStuck));
+			});
+			Async(EAsyncExecution::ThreadPool, [WeakThis, Gen, HandedOff, InnerVerts = MoveTemp(InnerVerts), PlanInput = MoveTemp(PlanInput)]()
+			{
+				if (IsEngineExitRequested()) return;
+				TSharedRef<TArray<FInteriorPlacement>, ESPMode::ThreadSafe> Built = MakeShared<TArray<FInteriorPlacement>, ESPMode::ThreadSafe>();
+				BuildingInterior::BuildInteriorPlacements(InnerVerts, PlanInput, *Built);
+				if (IsEngineExitRequested()) return;
+				Concurrency::RunOnGameThreadThrottled([WeakThis, Gen, HandedOff, Built]()
+				{
+					ABuilding* Building = WeakThis.Get();
+					if (!Building || !Building->bPrepared || Building->InteriorGeneration != Gen) return;
+					*HandedOff = true;
+					Building->ComputedInteriorPlacements = MoveTemp(*Built);
+					Building->bInteriorPlacementsComputed = true;
+					Building->MaterializeComputedInteriors(Gen, false);
+				});
+			});
+			return true;
+		}
+	}
+
+	return MaterializeComputedInteriors(Gen, bImmediate);
+}
+
+bool ABuilding::DespawnInteriors()
+{
+	check(IsInGameThread());
+	if (bInteriorLocked || !bPrepared) return false;
+	if (InteriorState != EBuildingInteriorState::Materialized && InteriorState != EBuildingInteriorState::Materializing) return false;
+
+	InteriorGeneration++;
+	DestroyInteriorVisuals();
+	InteriorState = HasInteriorRules() ? EBuildingInteriorState::Deferred : EBuildingInteriorState::None;
+	OnInteriorsDespawned.Broadcast(this);
+	return true;
+}
+
+void ABuilding::CollectInteriorSpawnSteps(TArray<TFunction<bool(ABuilding&)>>& OutSteps, bool bClearPlacementsAfter)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("CollectInteriorSpawnSteps");
+	DestroyInteriorVisuals();
+
+	if (ComputedInteriorPlacements.IsEmpty() || !GetWorld() || !IsValid(BaseClockwiseSplineComponent))
+	{
+		if (bClearPlacementsAfter) ClearInteriorBuildData();
+		return;
+	}
+
+	const FTransform LocalToWorld = BaseClockwiseSplineComponent->GetComponentTransform();
+	const int32 CullDistance = IsValid(ResolvedBCfg) ? FMath::Max(0, ResolvedBCfg->InteriorCullDistance) : 4000;
+	const bool bCastShadow = IsValid(ResolvedBCfg) ? ResolvedBCfg->bInteriorCastShadow : false;
+	const bool bReceiveDecals = IsValid(ResolvedBCfg) ? ResolvedBCfg->bBuildingReceiveDecals : true;
+
+	const auto CanUseInstancedStaticMesh = [](const UStaticMesh* Mesh) -> bool
+	{
+		if (!IsValid(Mesh)) return false;
+		for (const FStaticMaterial& Slot : Mesh->GetStaticMaterials())
+		{
+			if (const UMaterialInterface* Mat = Slot.MaterialInterface)
+			{
+				if (!Mat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes)) return false;
+			}
+		}
+		return true;
+	};
+
+	TMap<TPair<UStaticMesh*, bool>, TArray<FTransform>> BatchedInstances;
+	TArray<FInteriorPlacement> ActorPlacements;
+	for (const FInteriorPlacement& Placement : ComputedInteriorPlacements)
+	{
+		const FTransform WorldT = Placement.LocalTransform * LocalToWorld;
+		if (IsValid(Placement.Mesh))
+		{
+			BatchedInstances.FindOrAdd({ Placement.Mesh, Placement.bBlocksPawn }).Add(WorldT);
+		}
+		else if (IsValid(Placement.ActorClass))
+		{
+			ActorPlacements.Add({ WorldT, nullptr, Placement.ActorClass, Placement.Scale, Placement.bBlocksPawn });
+		}
+	}
+
+	for (TPair<TPair<UStaticMesh*, bool>, TArray<FTransform>>& Pair : BatchedInstances)
+	{
+		UStaticMesh* Mesh = Pair.Key.Key;
+		const bool bBlocksPawn = Pair.Key.Value;
+		TWeakObjectPtr<UStaticMesh> WeakMesh(Mesh);
+		if (CanUseInstancedStaticMesh(Mesh))
+		{
+			OutSteps.Add([WeakMesh, bBlocksPawn, Transforms = MoveTemp(Pair.Value)](ABuilding& Building)
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE_STR("SpawnInteriorISM");
+				if (!Building.bPrepared) return false;
+				if (UStaticMesh* ValidMesh = WeakMesh.Get())
+				{
+					if (!Transforms.IsEmpty())
+					{
+						if (UInstancedStaticMeshComponent* ISM = Building.GetOrCreateISM(ValidMesh, true, bBlocksPawn))
+						{
+							ISM->AddInstances(Transforms, false, true);
+						}
+					}
+				}
+				return true;
+			});
+		}
+		else
+		{
+			for (const FTransform& WorldT : Pair.Value)
+			{
+				OutSteps.Add([WeakMesh, WorldT, CullDistance, bCastShadow, bReceiveDecals, bBlocksPawn](ABuilding& Building)
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE_STR("SpawnInteriorSMC");
+					if (!Building.bPrepared || !IsValid(Building.RootComponent)) return false;
+					if (UStaticMesh* ValidMesh = WeakMesh.Get())
+					{
+						UStaticMeshComponent* SMC = NewObject<UStaticMeshComponent>(Building.RootComponent);
+						SMC->SetStaticMesh(ValidMesh);
+						ConfigureInteriorMeshComponent(*SMC, CullDistance, bCastShadow, bReceiveDecals, bBlocksPawn);
+						SMC->AttachToComponent(Building.RootComponent, FAttachmentTransformRules::KeepWorldTransform);
+						SMC->SetWorldTransform(WorldT);
+						SMC->CreationMethod = EComponentCreationMethod::UserConstructionScript;
+						SMC->RegisterComponent();
+						Building.AddInstanceComponent(SMC);
+						Building.InteriorStaticMeshComponents.Add(SMC);
+					}
+					return true;
+				});
+			}
+		}
+	}
+
+	for (const FInteriorPlacement& ActorPlacement : ActorPlacements)
+	{
+		TWeakObjectPtr<UClass> WeakActorClass(ActorPlacement.ActorClass);
+		const FTransform WorldT = ActorPlacement.LocalTransform;
+		const bool bBlocksPawn = ActorPlacement.bBlocksPawn;
+		OutSteps.Add([WeakActorClass, WorldT, bBlocksPawn](ABuilding& Building)
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE_STR("SpawnInteriorActor");
+			UWorld* World = Building.GetWorld();
+			if (!Building.bPrepared || !World || !IsValid(Building.RootComponent)) return false;
+			if (UClass* ValidActorClass = WeakActorClass.Get())
+			{
+				FActorSpawnParameters SpawnParams;
+				SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				if (AActor* Spawned = World->SpawnActor<AActor>(ValidActorClass, WorldT, SpawnParams))
+				{
+					Spawned->Tags.AddUnique(ABuilding::InteriorObjectTag);
+					Spawned->ForEachComponent<UPrimitiveComponent>(false, [bBlocksPawn](UPrimitiveComponent* Comp)
+					{
+						Comp->ComponentTags.AddUnique(ABuilding::InteriorObjectTag);
+						Comp->ComponentTags.AddUnique(ULCBlueprintLibrary::NoPushComponentTag);
+						if (!bBlocksPawn) Comp->SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
+					});
+					Spawned->AttachToComponent(Building.RootComponent, FAttachmentTransformRules::KeepWorldTransform);
+					Building.SpawnedInteriorActors.Add(Spawned);
+				}
+			}
+			return true;
+		});
+	}
+
+	if (bClearPlacementsAfter)
+	{
+		ComputedInteriorPlacements.Empty();
+	}
+	PreparedInteriorInput.Reset();
+}
+
 void ABuilding::AppendBuildingStructure(UDynamicMesh* TargetMesh)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendBuildingStructure");
-
-	if (ResolvedBCfg->bAutoPadWallBottom)
-	{
-		EffectiveExtraWallBottom = MaxHeightLocal - MinHeightLocal + ResolvedBCfg->PadBottom;
-	}
 
 	if (
 		ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside ||
@@ -2407,12 +3141,13 @@ void ABuilding::AppendBuildingStructure(UDynamicMesh* TargetMesh)
 	if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside)
 	{
 		AppendWallsWithHoles(TargetMesh);
-		
+
 		if (ResolvedBCfg->bBuildFloorTiles || ResolvedBCfg->RoofKind == ERoofKind::Flat)
 		{
 			if (!AppendFloors(TargetMesh)) return;
 			AppendStairs(TargetMesh);
 		}
+		AppendInteriorPartitionWalls(TargetMesh);
 	}
 	else
 	{
@@ -2433,9 +3168,20 @@ void ABuilding::GatherCutouts()
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GatherCutouts");
 
 	Cutouts.Reset();
+	UWorld* World = GetWorld();
+	if (!IsValid(World)) return;
+
+	if ((CutoutSelection.ActorSelectionMode == EActorSelectionMode::ActorTag && CutoutSelection.ActorTag.IsNone()) ||
+		(CutoutSelection.ActorSelectionMode == EActorSelectionMode::Actor && CutoutSelection.Actor.IsNull()))
+	{
+		return;
+	}
+
 	const FTransform ToLocal = DynamicMeshComponent->GetComponentTransform().Inverse();
 
-	for (AActor* Cutout : CutoutSelection.GetAllActors(GetWorld(), false))
+	const TArray<AActor*> CutoutActors = CutoutSelection.GetAllActors(World, false);
+
+	for (AActor* Cutout : CutoutActors)
 	{
 		if (!IsValid(Cutout) || Cutout == this) continue;
 
@@ -2627,6 +3373,7 @@ bool ABuilding::TryPushOutOfCollision()
 	if (!IsValid(ResolvedBCfg) || !ResolvedBCfg->bAttemptToPushOutOfCollision) return false;
 
 	UPrimitiveComponent* TestComponent =
+		IsValid(SplineComponent) ? static_cast<UPrimitiveComponent*>(SplineComponent) :
 		(Volume.IsValid() && IsValid(Volume->GetBrushComponent())) ? static_cast<UPrimitiveComponent*>(Volume->GetBrushComponent()) :
 		IsValid(StaticMeshComponent) ? static_cast<UPrimitiveComponent*>(StaticMeshComponent) :
 		static_cast<UPrimitiveComponent*>(DynamicMeshComponent);
@@ -2683,6 +3430,105 @@ void ABuilding::ReprojectSplineOnLandscape()
 	SplineComponent->UpdateSpline();
 }
 
+void ABuilding::ForEachLevelFloor(const UBuildingConfiguration* Config, TFunctionRef<void(int32, ULevelDescription*, double)> Callback) const
+{
+	if (!IsValid(Config)) return;
+	double ZOffset = EffectiveExtraWallBottom;
+	for (int32 FloorIndex = 0; FloorIndex < ExpandedLevelDescriptionsKeys.Num(); FloorIndex++)
+	{
+		const FString& LevelKey = ExpandedLevelDescriptionsKeys[FloorIndex];
+		if (!Config->HasLevel(LevelKey)) continue;
+		ULevelDescription* Level = Config->GetLevel(LevelKey);
+		if (!IsValid(Level)) continue;
+		Callback(FloorIndex, Level, ZOffset);
+		ZOffset += Level->LevelHeight;
+	}
+}
+
+void ABuilding::ForEachFloorHole(int32 FloorIndex, TFunctionRef<void(const UWallSegment&, const FString&, double, double)> Callback) const
+{
+	if (!IsValid(BaseClockwiseSplineComponent)) return;
+	if (!WallSegmentsAtFloorAndSplinePoint.IsValidIndex(FloorIndex) || !FillersSizeAtFloorAndSplinePoint.IsValidIndex(FloorIndex)) return;
+
+	const TArray<TArray<UWallSegment*>>& SegmentsAtPoint = WallSegmentsAtFloorAndSplinePoint[FloorIndex];
+	const TArray<double>& FillersAtPoint = FillersSizeAtFloorAndSplinePoint[FloorIndex];
+	const bool bHasKeys = WallSegmentKeysAtFloorAndSplinePoint.IsValidIndex(FloorIndex);
+
+	for (int32 i = 0; i < SegmentsAtPoint.Num(); i++)
+	{
+		if (!FillersAtPoint.IsValidIndex(i) || !SplineIndexToBaseSplineIndex.IsValidIndex(i)) continue;
+
+		double CurrentDistance = BaseClockwiseSplineComponent->GetDistanceAlongSplineAtSplinePoint(SplineIndexToBaseSplineIndex[i]);
+		const TArray<UWallSegment*>& Segments = SegmentsAtPoint[i];
+		for (int32 SegmentIndex = 0; SegmentIndex < Segments.Num(); SegmentIndex++)
+		{
+			const UWallSegment* WallSegment = Segments[SegmentIndex];
+			if (!IsValid(WallSegment)) continue;
+
+			const double FinalSegmentLength = WallSegment->bAutoExpand ? FillersAtPoint[i] : WallSegment->SegmentLength;
+			if (FinalSegmentLength <= MILLIMETER) continue;
+
+			if (WallSegment->WallSegmentKind == EWallSegmentKind::Hole)
+			{
+				const FString EmptyKey;
+				const FString& Key = (bHasKeys && WallSegmentKeysAtFloorAndSplinePoint[FloorIndex].IsValidIndex(i) && WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][i].IsValidIndex(SegmentIndex))
+					? WallSegmentKeysAtFloorAndSplinePoint[FloorIndex][i][SegmentIndex]
+					: EmptyKey;
+				Callback(*WallSegment, Key, CurrentDistance, FinalSegmentLength);
+			}
+
+			CurrentDistance += FinalSegmentLength;
+		}
+	}
+}
+
+void ABuilding::GetOpenings(TArray<FBuildingOpening>& Out) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ABuilding::GetOpenings");
+	Out.Reset();
+	if (bIsGenerating.load() || GetGeneratorStatus() == EGeneratorStatus::Generating) return;
+	if (!IsValid(BaseClockwiseSplineComponent) || BaseClockwiseSplineComponent->GetNumberOfSplinePoints() < 2) return;
+
+	const UBuildingConfiguration* Config = ResolvedBCfg ? ResolvedBCfg : AssetLink::Resolve(BCfg.Get());
+	if (!IsValid(Config)) return;
+
+	const FTransform ActorTransform = GetActorTransform();
+	const bool bHasInside = Config->GetBuildingGeometry() != EBuildingGeometry::BuildingWithoutInside;
+
+	ForEachLevelFloor(Config, [&](int32 FloorIndex, ULevelDescription*, double ZOffset)
+	{
+		ForEachFloorHole(FloorIndex, [&](const UWallSegment& WallSegment, const FString& SegmentKey, double StartDistance, double FinalSegmentLength)
+		{
+			const double MidDistance = StartDistance + FinalSegmentLength * 0.5;
+			const FVector LocalLocation = BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(MidDistance, ESplineCoordinateSpace::Local);
+			const FVector LocalTangent = BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(MidDistance, ESplineCoordinateSpace::Local);
+			FVector2D Dir2D(LocalTangent.X, LocalTangent.Y);
+			if (!Dir2D.Normalize()) return;
+
+			const FVector LocalX(Dir2D.X, Dir2D.Y, 0.0);
+			const FVector LocalY(-Dir2D.Y, Dir2D.X, 0.0);
+			const FQuat LocalRotation = FRotationMatrix::MakeFromXZ(LocalX, FVector::UpVector).ToQuat();
+
+			const double ExtThick = WallSegment.bOverrideWallThickness ? WallSegment.ExternalWallThickness : Config->ExternalWallThickness;
+			const double IntThick = bHasInside ? (WallSegment.bOverrideWallThickness ? WallSegment.InternalWallThickness : Config->InternalWallThickness) : 0.0;
+			const double CenterY = (IntThick - ExtThick) * 0.5;
+			const FVector LocalCenter = LocalLocation + LocalY * CenterY + FVector(0.0, 0.0, ZOffset + WallSegment.HoleDistanceToFloor);
+
+			FBuildingOpening Opening;
+			Opening.LocalTransform = FTransform(LocalRotation, LocalCenter, FVector::OneVector);
+			Opening.WorldTransform = FTransform(ActorTransform.GetRotation() * LocalRotation, ActorTransform.TransformPosition(LocalCenter), FVector::OneVector);
+			Opening.Width = FinalSegmentLength;
+			Opening.Height = WallSegment.HoleHeight;
+			Opening.SillHeight = WallSegment.HoleDistanceToFloor;
+			Opening.WallThickness = ExtThick + IntThick;
+			Opening.FloorIndex = FloorIndex;
+			Opening.SegmentKey = SegmentKey;
+			Opening.bHasAttachments = !WallSegment.Attachments.IsEmpty();
+			Out.Add(MoveTemp(Opening));
+		});
+	});
+}
+
 #if WITH_EDITOR
 
 void ABuilding::GetOpeningHandles(TArray<FOpeningHandle>& Out) const
@@ -2692,81 +3538,49 @@ void ABuilding::GetOpeningHandles(TArray<FOpeningHandle>& Out) const
 	if (!IsValid(ResolvedBCfg) || BaseClockwiseSplineComponent->GetNumberOfSplinePoints() < 2) return;
 
 	TSet<ULevelDescription*> SeenLevels;
-	double Z = EffectiveExtraWallBottom;
-	for (int FloorIndex = 0; FloorIndex < ExpandedLevelDescriptionsKeys.Num(); FloorIndex++)
+	ForEachLevelFloor(ResolvedBCfg, [&](int32 FloorIndex, ULevelDescription* Level, double Z)
 	{
-		ULevelDescription* Level = ResolvedBCfg->GetLevel(ExpandedLevelDescriptionsKeys[FloorIndex]);
-		if (!IsValid(Level)) continue;
-
 		bool bAlreadySeen;
 		SeenLevels.Add(Level, &bAlreadySeen);
+		if (bAlreadySeen) return;
 
-		if (!bAlreadySeen)
+		TArray<FWallOpening> ExpressionOpenings;
+		const bool bFromExpression = Level->Openings.IsEmpty();
+		if (bFromExpression) GetExpressionOpenings(FloorIndex, Level, ExpressionOpenings);
+		const TArray<FWallOpening>& Openings = bFromExpression ? ExpressionOpenings : Level->Openings;
+
+		for (int i = 0; i < Openings.Num(); i++)
 		{
-			TArray<FWallOpening> ExpressionOpenings;
-			const bool bFromExpression = Level->Openings.IsEmpty();
-			if (bFromExpression) GetExpressionOpenings(FloorIndex, Level, ExpressionOpenings);
-			const TArray<FWallOpening>& Openings = bFromExpression ? ExpressionOpenings : Level->Openings;
+			const FWallOpening& Opening = Openings[i];
+			if (!Level->HasSegment(Opening.SegmentKey)) continue;
 
-			for (int i = 0; i < Openings.Num(); i++)
-			{
-				const FWallOpening& Opening = Openings[i];
-				if (!Level->HasSegment(Opening.SegmentKey)) continue;
+			const UWallSegment* Segment = Level->GetSegment(Opening.SegmentKey);
+			const FVector P = BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(Opening.Position, ESplineCoordinateSpace::World);
 
-				const UWallSegment* Segment = Level->GetSegment(Opening.SegmentKey);
-				const FVector P = BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(Opening.Position, ESplineCoordinateSpace::World);
-
-				FOpeningHandle Handle;
-				Handle.Level = Level;
-				Handle.OpeningIndex = i;
-				Handle.bFromExpression = bFromExpression;
-				Handle.WorldLocation = P + GetActorTransform().TransformVector(FVector(0, 0, Z + Segment->HoleDistanceToFloor));
-				Out.Add(Handle);
-			}
+			FOpeningHandle Handle;
+			Handle.Level = Level;
+			Handle.OpeningIndex = i;
+			Handle.bFromExpression = bFromExpression;
+			Handle.WorldLocation = P + GetActorTransform().TransformVector(FVector(0, 0, Z + Segment->HoleDistanceToFloor));
+			Out.Add(Handle);
 		}
-
-		Z += Level->LevelHeight;
-	}
+	});
 }
 
 void ABuilding::GetExpressionOpenings(int FloorIndex, ULevelDescription* Level, TArray<FWallOpening>& Out) const
 {
 	Out.Reset();
-	if (GetGeneratorStatus() == EGeneratorStatus::Generating) return; // the layout arrays are being rebuilt
-	if (!IsValid(Level) || !WallSegmentKeysAtFloorAndSplinePoint.IsValidIndex(FloorIndex) || !FillersSizeAtFloorAndSplinePoint.IsValidIndex(FloorIndex)) return;
+	if (GetGeneratorStatus() == EGeneratorStatus::Generating) return;
+	if (!IsValid(Level)) return;
 
-	const TArray<TArray<FString>>& KeysAtPoint = WallSegmentKeysAtFloorAndSplinePoint[FloorIndex];
-	const TArray<double>& FillersAtPoint = FillersSizeAtFloorAndSplinePoint[FloorIndex];
-
-	for (int i = 0; i < KeysAtPoint.Num(); i++)
+	ForEachFloorHole(FloorIndex, [&](const UWallSegment&, const FString& SegmentKey, double StartDistance, double)
 	{
-		if (!FillersAtPoint.IsValidIndex(i) || !SplineIndexToBaseSplineIndex.IsValidIndex(i))
-		{
-			Out.Reset();
-			return;
-		}
-
-		double Distance = BaseClockwiseSplineComponent->GetDistanceAlongSplineAtSplinePoint(SplineIndexToBaseSplineIndex[i]);
-		for (const FString& SegmentKey : KeysAtPoint[i])
-		{
-			const UWallSegment* Segment = Level->GetSegment(SegmentKey);
-			if (!IsValid(Segment))
-			{
-				Out.Reset();
-				return;
-			}
-
-			if (Segment->WallSegmentKind == EWallSegmentKind::Hole)
-			{
-				FWallOpening Opening;
-				Opening.SegmentKey = SegmentKey;
-				Opening.Position = Distance;
-				Out.Add(Opening);
-			}
-
-			Distance += Segment->bAutoExpand ? FillersAtPoint[i] : Segment->SegmentLength;
-		}
-	}
+		if (SegmentKey.IsEmpty()) return;
+		FWallOpening Opening;
+		Opening.SegmentKey = SegmentKey;
+		Opening.Position = StartDistance;
+		Out.Add(Opening);
+	});
 }
 
 bool ABuilding::ConvertExpressionToOpenings(ULevelDescription* Level)
@@ -2932,6 +3746,12 @@ bool ABuilding::UsesAsset(const UObject* Obj) const
 			UsedAssets.Add(Level);
 			for (const auto& [SegmentKey, SegmentPtr] : Level->WallSegmentsMap)
 				if (UWallSegment* Segment = AssetLink::Resolve(SegmentPtr.Get())) UsedAssets.Add(Segment);
+			for (const FRoomRequirement& Room : Level->InteriorRooms)
+			{
+				if (UInteriorPreset* Preset = Room.GetPreset()) UsedAssets.Add(Preset);
+				for (const TObjectPtr<UInteriorPreset>& Partner : Room.NoWallWith)
+					if (UInteriorPreset* PartnerPreset = AssetLink::Resolve(Partner.Get())) UsedAssets.Add(PartnerPreset);
+			}
 		}
 		UsedAssetsCfg = Cfg;
 		bUsedAssetsDirty = false;

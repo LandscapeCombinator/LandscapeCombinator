@@ -10,6 +10,7 @@
 #include "ConcurrencyHelpers/LCReporter.h"
 #include "BuildingsFromSplines/LogBuildingsFromSplines.h"
 #include "BuildingsFromSplines/AssetLink.h"
+#include "BuildingsFromSplines/BuildingInterior.h"
 #include "LCCommon/LCBlueprintLibrary.h"
 #include "LCCommon/ActorSelection.h"
 
@@ -323,6 +324,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LevelDescription", meta = (DisplayPriority = "103"))
 	FString FillerKey;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LevelDescription", meta = (DisplayPriority = "104"))
+	TArray<FRoomRequirement> InteriorRooms;
+
 	bool ResetsOnCorners() const { return bResetWallSegmentsOnCorners && Openings.IsEmpty(); }
 
 	UWallSegment* GetSegment(const FString& Key) const;
@@ -572,6 +576,45 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Building|Levels", meta = (DisplayPriority = "2"))
 	// an expression using the level names above, with space for concatenation, star (*) for repetition {A:2, B:3, C:5} for random choice
 	FString LevelsExpression = "GroundLevel OtherLevel*";
+
+	bool HasInteriorObjects() const
+	{
+		for (const auto& Pair : LevelsMap)
+		{
+			const ULevelDescription* Level = AssetLink::Resolve(Pair.Value.Get());
+			if (!IsValid(Level)) continue;
+			for (const FRoomRequirement& Room : Level->InteriorRooms)
+			{
+				const UInteriorPreset* Preset = Room.GetPreset();
+				if (IsValid(Preset) && Room.MaxCount != 0 && !Preset->InteriorObjects.IsEmpty()) return true;
+			}
+		}
+		return false;
+	}
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Building|Interior", meta = (DisplayPriority = "2", ClampMin = "0"))
+	int32 InteriorCullDistance = 4000;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Building|Interior", meta = (DisplayPriority = "2", ClampMin = "0"))
+	int32 InteriorSpawnDistance = 8000;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Building|Interior", meta = (DisplayPriority = "2", ClampMin = "0"))
+	int32 InteriorDespawnDistance = 12000;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Building|Interior", meta = (DisplayPriority = "3"))
+	bool bInteriorCastShadow = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Building|Interior", meta = (ClampMin = "0"))
+	double DoorKeepoutHalfDepth = 110.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Building|Interior", meta = (ClampMin = "0"))
+	double DoorKeepoutSideMargin = 40.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Building|Interior", meta = (ClampMin = "0"))
+	double WindowKeepoutMargin = 25.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Building|Interior", meta = (ClampMin = "0"))
+	double StairKeepoutSideMargin = 35.0;
 
 	ULevelDescription* GetLevel(const FString& Key) const;
 	bool HasLevel(const FString& Key) const { return HasKeyInMap(LevelsMap, Key); }
