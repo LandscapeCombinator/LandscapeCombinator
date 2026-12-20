@@ -21,7 +21,9 @@ public class LCCommon : ModuleRules
 				"CoreUObject",
 				"Engine",
 				"DeveloperSettings",
-				"ConcurrencyHelpers"
+				"ConcurrencyHelpers",
+				"GeometryCore",
+				"GeometryFramework"
 			}
 		);
 

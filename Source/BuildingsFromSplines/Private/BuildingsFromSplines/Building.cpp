@@ -5,6 +5,7 @@
 #include "BuildingsFromSplines/LogBuildingsFromSplines.h"
 #include "OSMUserData/OSMUserData.h"
 #include "LCCommon/LCBlueprintLibrary.h"
+#include "LCCommon/LCDynamicMeshComponent.h"
 #include "LCCommon/ActorsGenerator.h"
 #include "LCCommon/Expression.h"
 #include "LCCommon/ActorSelection.h"
@@ -103,7 +104,7 @@ ABuilding::ABuilding() : AActor()
 	EmptySceneComponent->SetMobility(EComponentMobility::Static);
 	RootComponent = EmptySceneComponent;
 	
-	DynamicMeshComponent = CreateDefaultSubobject<UDynamicMeshComponent>(TEXT("DynamicMeshComponent"));
+	DynamicMeshComponent = CreateDefaultSubobject<ULCDynamicMeshComponent>(TEXT("DynamicMeshComponent"));
 	DynamicMeshComponent->SetMobility(EComponentMobility::Static);
 	DynamicMeshComponent->SetupAttachment(RootComponent);
 	DynamicMeshComponent->SetNumMaterials(0);

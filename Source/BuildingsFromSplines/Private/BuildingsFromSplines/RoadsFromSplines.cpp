@@ -6,12 +6,12 @@
 #include "UObject/StrongObjectPtr.h"
 
 #include "LCCommon/LCBlueprintLibrary.h"
+#include "LCCommon/LCDynamicMeshComponent.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 #include "LandscapeUtils/LandscapeUtils.h"
 #include "Coordinates/LevelCoordinates.h"
 #include "Kismet/KismetMathLibrary.h"
-#include "Components/DynamicMeshComponent.h"
 #include "GeometryScript/MeshPrimitiveFunctions.h"
 #include "GeometryScript/MeshUVFunctions.h"
 #include "GeometryScript/MeshNormalsFunctions.h"
@@ -358,7 +358,7 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 
 	if (!JunctionFillMeshComponents.Contains(JunctionNode))
 	{
-		UDynamicMeshComponent* FillComponent = NewObject<UDynamicMeshComponent>(RootComponent);
+		UDynamicMeshComponent* FillComponent = NewObject<ULCDynamicMeshComponent>(RootComponent);
 		FillComponent->SetMobility(EComponentMobility::Static);
 		FillComponent->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
 		FillComponent->CreationMethod = EComponentCreationMethod::Instance;

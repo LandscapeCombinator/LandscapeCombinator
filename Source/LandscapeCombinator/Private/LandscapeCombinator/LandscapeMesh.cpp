@@ -7,6 +7,7 @@
 #include "GDALInterface/GDALInterface.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
+#include "LCCommon/LCDynamicMeshComponent.h"
 
 #include "ConstrainedDelaunay2.h"
 #include "PhysicsEngine/BodySetup.h"
@@ -32,7 +33,7 @@ TArray<FRegisteredHeightmap> ALandscapeMesh::GRegisteredHeightmaps;
 
 ALandscapeMesh::ALandscapeMesh()
 {
-	MeshComponent = CreateDefaultSubobject<UDynamicMeshComponent>(TEXT("MeshComponent"));
+	MeshComponent = CreateDefaultSubobject<ULCDynamicMeshComponent>(TEXT("MeshComponent"));
 	MeshComponent->SetMobility(EComponentMobility::Static);
 	MeshComponent->SetCollisionProfileName("BlockAll");
 	MeshComponent->SetComplexAsSimpleCollisionEnabled(true);
