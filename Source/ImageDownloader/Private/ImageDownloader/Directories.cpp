@@ -2,7 +2,7 @@
 
 #include "ImageDownloader/Directories.h"
 #include "ImageDownloader/LogImageDownloader.h"
-#include "LCCommon/LCSettings.h"
+#include "ConcurrencyHelpers/ConcurrencySettings.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
 #include "HAL/PlatformFile.h"
@@ -24,16 +24,7 @@ void Directories::CouldNotInitializeDirectory(FString Dir)
 
 FString Directories::ImageDownloaderDir()
 {
-	FString Base = GetDefault<ULCSettings>()->TemporaryFolder;
-	if (Base.IsEmpty()) Base = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir());
-
-	if (!IPlatformFile::GetPlatformPhysical().CreateDirectory(*Base))
-	{
-		CouldNotInitializeDirectory(Base);
-		return "";
-	}
-
-	FString ImageDownloaderDir = FPaths::Combine(Base, "ImageDownloader");
+	FString ImageDownloaderDir = FPaths::Combine(UConcurrencySettings::GetTemporaryFolder(), "ImageDownloader");
 	if (!IPlatformFile::GetPlatformPhysical().CreateDirectory(*ImageDownloaderDir))
 	{
 		CouldNotInitializeDirectory(ImageDownloaderDir);

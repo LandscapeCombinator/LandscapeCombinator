@@ -5,6 +5,7 @@
 
 #include "FileDownloader/Download.h"
 #include "ConcurrencyHelpers/Concurrency.h"
+#include "ConcurrencyHelpers/ConcurrencySettings.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 #include "OSMUserData/OSMUserData.h"
 
@@ -1522,8 +1523,7 @@ static bool DownloadOverpassQuery(FString Query, bool bIsUserInitiated, FString&
 {
 	UE_LOG(LogGDALInterface, Log, TEXT("Loading dataset from Overpass query: '%s'"), *Query);
 	UE_LOG(LogGDALInterface, Log, TEXT("Decoded URL: '%s'"), *(FGenericPlatformHttp::UrlDecode(Query)));
-	FString IntermediateDir = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir());
-	FString LandscapeCombinatorDir = FPaths::Combine(IntermediateDir, "LandscapeCombinator");
+	FString LandscapeCombinatorDir = FPaths::Combine(UConcurrencySettings::GetTemporaryFolder(), "LandscapeCombinator");
 	FString DownloadDir = FPaths::Combine(LandscapeCombinatorDir, "Download");
 	uint32 Hash = FTextLocalizationResource::HashString(Query);
 	OutFile = FPaths::Combine(DownloadDir, FString::Format(TEXT("overpass_query_{0}.xml"), { Hash }));

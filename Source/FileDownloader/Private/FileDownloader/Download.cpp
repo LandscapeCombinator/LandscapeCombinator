@@ -330,8 +330,7 @@ void Download::AddExpectedSize(FString URL, int64 ExpectedSize)
 
 FString Download::ExpectedSizeCacheFile()
 {
-	IPlatformFile::GetPlatformPhysical().CreateDirectory(*FPaths::ProjectSavedDir());
-	return FPaths::Combine(FPaths::ProjectSavedDir(), "ExpectedSizeCache64"); 
+	return FPaths::Combine(UConcurrencySettings::GetTemporaryFolder(), "ExpectedSizeCache64");
 }
 
 void Download::LoadExpectedSizeCache()

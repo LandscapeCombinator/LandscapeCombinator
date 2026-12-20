@@ -28,6 +28,7 @@
 #include "UObject/UObjectIterator.h"
 #include "FileDownloader/Download.h"
 #include "ConcurrencyHelpers/Concurrency.h"
+#include "ConcurrencyHelpers/ConcurrencySettings.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
 #include "Engine/DecalActor.h"
@@ -644,7 +645,7 @@ static FString DownloadWorldMap(bool bSphere, int Width, int Height)
 		}
 	);
 
-	const FString CoordinatesDir = FPaths::Combine(FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir()), "Coordinates");
+	const FString CoordinatesDir = FPaths::Combine(UConcurrencySettings::GetTemporaryFolder(), "Coordinates");
 	const FString DownloadedWorldMapPath = FPaths::Combine(CoordinatesDir, FString::Format(TEXT("DownloadedWorldMap_{0}.tif"), { FTextLocalizationResource::HashString(URL) }));
 	const FString WorldMapPath = FPaths::Combine(CoordinatesDir, "WorldMap.tif");
 

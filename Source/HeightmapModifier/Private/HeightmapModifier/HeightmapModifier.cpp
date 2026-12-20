@@ -5,6 +5,7 @@
 
 #include "LandscapeUtils/LandscapeUtils.h"
 #include "GDALInterface/GDALInterface.h"
+#include "ConcurrencyHelpers/ConcurrencySettings.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
 #include "Kismet/GameplayStatics.h"
@@ -122,8 +123,7 @@ void UHeightmapModifier::ApplyToolToHeightmap()
 
 	/* Prepare the directories */
 	
-	FString Intermediate = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir());
-	FString TempDir = FPaths::Combine(Intermediate, "Temp");
+	FString TempDir = FPaths::Combine(UConcurrencySettings::GetTemporaryFolder(), "Temp");
 	if (!IPlatformFile::GetPlatformPhysical().CreateDirectory(*TempDir))
 	{
 		LCReporter::ShowError(FText::Format(

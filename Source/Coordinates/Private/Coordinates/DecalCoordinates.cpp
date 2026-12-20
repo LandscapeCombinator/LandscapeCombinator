@@ -5,6 +5,7 @@
 #include "Coordinates/LogCoordinates.h"
 #include "GDALInterface/GDALInterface.h"
 #include "ConcurrencyHelpers/Concurrency.h"
+#include "ConcurrencyHelpers/ConcurrencySettings.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
 #include "Components/DecalComponent.h"
@@ -264,7 +265,7 @@ FString UDecalCoordinates::ReprojectedImagePath() const
 
 FString UDecalCoordinates::ReprojectedPath(const FString& Image)
 {
-	const FString ReprojectedDir = FPaths::ConvertRelativePathToFull(FPaths::EngineIntermediateDir()) / TEXT("Coordinates") / TEXT("Reprojected");
+	const FString ReprojectedDir = UConcurrencySettings::GetTemporaryFolder() / TEXT("Coordinates") / TEXT("Reprojected");
 	const uint32 Hash = FTextLocalizationResource::HashString(FPaths::ConvertRelativePathToFull(Image));
 	return ReprojectedDir / FString::Printf(TEXT("%s_%u.tif"), *FPaths::GetBaseFilename(Image), Hash);
 }
