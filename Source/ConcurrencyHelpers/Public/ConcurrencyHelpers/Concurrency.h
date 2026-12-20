@@ -7,7 +7,6 @@
 #include "LCReporter.h"
 #include "Templates/Function.h"
 #include "Async/Async.h"
-#include <atomic>
 
 #define LOCTEXT_NAMESPACE "FConcurrencyHelpersModule"
 
@@ -22,6 +21,7 @@ class CONCURRENCYHELPERS_API Concurrency
 {
 public:
 
+	static TSharedPtr<FEvent, ESPMode::ThreadSafe> MakeSharedSynchEvent(bool bIsManualReset = false);
 	static bool WaitForEvent(FEvent* SyncEvent);
 
 	template<typename T>
@@ -68,35 +68,38 @@ public:
 	}
 
 	template<typename T>
-	static bool RunManyAndWait(TArray<T> Elements, TFunction<bool( T Element )> Action, int32 MaxThreads = 0)
+	static bool RunManyAndWait(TArray<T> Elements, TFunction<bool( T Element )> Action, int32 MaxThreads = 0, bool bContinueDespiteErrors = false)
 	{
 		TArray<int> UnusedResults;
-		return RunArrayAndWait<T, int>(Elements, UnusedResults, [Action](T Element, int &UnusedResult) {
-			return Action(Element);
-		}, MaxThreads);
+		return RunArrayAndWait<T, int>(MoveTemp(Elements), UnusedResults, [Action = MoveTemp(Action)](T Element, int &UnusedResult) {
+			return Action(MoveTemp(Element));
+		}, MaxThreads, bContinueDespiteErrors);
 	}
 
 	template<typename A, typename B>
-	static bool RunArrayAndWait(TArray<A> Elements, TArray<B> &OutResults, TFunction<bool( A Element, B &OutResult )> Function, int32 MaxThreads = 0)
+	static bool RunArrayAndWait(TArray<A> Elements, TArray<B> &OutResults, TFunction<bool( A Element, B &OutResult )> Function, int32 MaxThreads = 0, bool bContinueDespiteErrors = false)
 	{
+		const bool bOnGameThread = IsInGameThread();
+		if (bOnGameThread) MaxThreads = 1;
+
 		if (MaxThreads == 1)
 		{
+			auto IsStopped = [bOnGameThread]() { return bOnGameThread ? IsEngineExitRequested() : IsCancelRequested(); };
 			bool bSuccess = true;
 			OutResults.SetNum(Elements.Num());
 			for (int32 i = 0; i < Elements.Num(); i++)
 			{
-				if (IsEngineExitRequested() || !Function(Elements[i], OutResults[i])) bSuccess = false;
+				if (IsStopped()) return false;
+				if (!Function(MoveTemp(Elements[i]), OutResults[i]))
+				{
+					bSuccess = false;
+					if (!bContinueDespiteErrors) break;
+				}
 			}
-			return bSuccess;
+			return !IsStopped() && (bSuccess || bContinueDespiteErrors);
 		}
 
-		if (IsInGameThread())
-		{
-			LCReporter::ShowError(
-				LOCTEXT("Concurrency::RunArrayAndWait", "Blocking function Concurrency::RunArrayAndWait must be run on a background thread.")
-			);
-			return false;
-		}
+		if (IsCancelRequested()) return false;
 
 		int32 NumberOfTasks = Elements.Num();
 		if (NumberOfTasks == 0) return true;
@@ -106,12 +109,13 @@ public:
 		SharedResults->SetNum(NumberOfTasks);
 
 		TSharedRef<std::atomic<int32>> SuccessfulTasks = MakeShared<std::atomic<int32>>(0);
+		TSharedRef<std::atomic<bool>> bStop = MakeShared<std::atomic<bool>>(false);
 		const int32 NumberOfThreads = MaxThreads > 0 ? FMath::Min(MaxThreads, NumberOfTasks) : NumberOfTasks;
 		TSharedRef<std::atomic<int32>> NextTask = MakeShared<std::atomic<int32>>(0);
 		TSharedRef<std::atomic<int32>> RemainingThreads = MakeShared<std::atomic<int32>>(NumberOfThreads);
 
-		FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(false);
-		if (!SyncEvent)
+		TSharedPtr<FEvent, ESPMode::ThreadSafe> SharedEvent = MakeSharedSynchEvent(false);
+		if (!SharedEvent.IsValid())
 		{
 			LCReporter::ShowError(
 				LOCTEXT("RunArrayAndWaitEvent", "Failed to create sync event for RunArrayAndWait.")
@@ -124,26 +128,33 @@ public:
 		for (int32 Thread = 0; Thread < NumberOfThreads; Thread++)
 		{
 			Async(EAsyncExecution::Thread,
-				[Function, SuccessfulTasks, NextTask, RemainingThreads, NumberOfTasks, SyncEvent, SharedElements, SharedResults]()
+				[Function, SuccessfulTasks, bStop, bContinueDespiteErrors, NextTask, RemainingThreads, NumberOfTasks, SharedEvent, SharedElements, SharedResults]()
 				{
 					FScopedAllocatorCaches AllocatorCaches;
 					for (int32 i = (*NextTask)++; i < NumberOfTasks; i = (*NextTask)++)
 					{
-						if (!IsEngineExitRequested() && Function((*SharedElements)[i], (*SharedResults)[i]))
+						if (bStop->load(std::memory_order_relaxed) || IsCancelRequested()) break;
+						if (Function(MoveTemp((*SharedElements)[i]), (*SharedResults)[i]))
+						{
 							(*SuccessfulTasks)++;
+						}
+						else if (!bContinueDespiteErrors)
+						{
+							bStop->store(true, std::memory_order_relaxed);
+							break;
+						}
 					}
 
 					if (--(*RemainingThreads) == 0)
-						SyncEvent->Trigger();
+						SharedEvent->Trigger();
 				}
 			);
 		}
 
-		SyncEvent->Wait();
-		FPlatformProcess::ReturnSynchEventToPool(SyncEvent);
+		SharedEvent->Wait();
 
-		OutResults = *SharedResults;
-		return *SuccessfulTasks == NumberOfTasks;
+		OutResults = MoveTemp(*SharedResults);
+		return !IsCancelRequested() && (*SuccessfulTasks == NumberOfTasks || bContinueDespiteErrors);
 	}
 	
 	template<typename T>
@@ -178,13 +189,14 @@ public:
 	static void RunOnGameThread(TFunction<void()> Action);
 	static void RunOnGameThreadThrottled(TFunction<void()> Action);
 	static bool RunOnGameThreadThrottledAndWait(TFunction<bool()> Action);
+	static bool RunManyOnGameThreadThrottledAndWait(int n, TFunction<bool(int i)> Action);
 
 	static bool RunOnThreadAndWait(bool bRunOnGameThread, TFunction<bool()> Action);
 	static bool RunOnGameThreadAndWait(TFunction<bool()> Action);
 	static bool RunAsyncAndWait(TFunction<bool()> Action);
 
 	static inline std::atomic<bool> GCancelRequested{false};
-	static bool IsCancelRequested() { return GCancelRequested.load(); }
+	static bool IsCancelRequested() { return GCancelRequested.load() || IsEngineExitRequested(); }
 	static void SetCancelRequested(bool b) { GCancelRequested = b; }
 };
 

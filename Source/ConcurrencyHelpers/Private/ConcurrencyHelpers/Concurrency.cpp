@@ -32,6 +32,7 @@ namespace
 		TFunction<void()> Action;
 		while (GMainTickActions.Dequeue(Action))
 		{
+			if (IsEngineExitRequested()) return false;
 			Action();
 		}
 		return true;
@@ -41,22 +42,23 @@ namespace
 	{
 		if (IsEngineExitRequested()) return;
 
+		static FCriticalSection MainTickInitLock;
+		static bool bMainTickExited = false;
+		FScopeLock Lock(&MainTickInitLock);
+		if (bMainTickExited || IsEngineExitRequested()) return;
+
+		if (!GMainTickHandle.IsValid())
 		{
-			static FCriticalSection MainTickInitLock;
-			FScopeLock Lock(&MainTickInitLock);
+			GMainTickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&ProcessMainTickActions), 0.0f);
 
-			if (!GMainTickHandle.IsValid())
+			FCoreDelegates::OnEnginePreExit.AddLambda([]()
 			{
-				GMainTickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateStatic(&ProcessMainTickActions), 0.0f);
-
-				FCoreDelegates::OnEnginePreExit.AddLambda([]()
-				{
-					FScopeLock ExitLock(&MainTickInitLock);
-					FTSTicker::GetCoreTicker().RemoveTicker(GMainTickHandle);
-					GMainTickHandle.Reset();
-					GMainTickActions.Empty();
-				});
-			}
+				FScopeLock ExitLock(&MainTickInitLock);
+				bMainTickExited = true;
+				FTSTicker::GetCoreTicker().RemoveTicker(GMainTickHandle);
+				GMainTickHandle.Reset();
+				GMainTickActions.Empty();
+			});
 		}
 
 		GMainTickActions.Enqueue(MoveTemp(Action));
@@ -73,6 +75,7 @@ namespace
 		TFunction<void()> Action;
 		while (GThrottledActions.Dequeue(Action))
 		{
+			if (IsEngineExitRequested()) return false;
 			Action();
 			NumRun++;
 			if (FPlatformTime::Seconds() - StartTime >= BudgetSeconds) break;
@@ -92,7 +95,7 @@ namespace
 	{
 		return [Action = MoveTemp(Action)]()
 		{
-			if (IsEngineExitRequested() || Concurrency::IsCancelRequested()) return;
+			if (Concurrency::IsCancelRequested()) return;
 			Action();
 		};
 	}
@@ -101,23 +104,49 @@ namespace
 	{
 		return [Action = MoveTemp(Action)]() -> bool
 		{
-			if (IsEngineExitRequested() || Concurrency::IsCancelRequested()) return false;
+			if (Concurrency::IsCancelRequested()) return false;
 			return Action();
 		};
 	}
 }
 
+TSharedPtr<FEvent, ESPMode::ThreadSafe> Concurrency::MakeSharedSynchEvent(bool bIsManualReset)
+{
+	FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(bIsManualReset);
+	if (!SyncEvent) return nullptr;
+	return MakeShareable(SyncEvent, [](FEvent* Event)
+	{
+		if (Event && !IsEngineExitRequested())
+		{
+			FPlatformProcess::ReturnSynchEventToPool(Event);
+		}
+	});
+}
+
 bool Concurrency::WaitForEvent(FEvent* SyncEvent)
 {
-	while (!SyncEvent->Wait(100))
+	if (!SyncEvent || IsEngineExitRequested()) return false;
+	while (!SyncEvent->Wait(20))
 		if (IsEngineExitRequested()) return false;
 	return true;
 }
 
 void Concurrency::RunAsync(TFunction<void()> Action)
 {
-	Async(EAsyncExecution::Thread, MakeExitSafe(MoveTemp(Action)));
-	return;
+	if (IsEngineExitRequested()) return;
+	auto SafeAction = [Action = MoveTemp(Action)]()
+	{
+		if (!IsEngineExitRequested()) Action();
+	};
+	if (!IsInGameThread())
+	{
+		Async(EAsyncExecution::Thread, MoveTemp(SafeAction));
+		return;
+	}
+	AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, [SafeAction = MoveTemp(SafeAction)]() mutable
+	{
+		if (!IsEngineExitRequested()) Async(EAsyncExecution::Thread, MoveTemp(SafeAction));
+	});
 }
 
 void Concurrency::RunMany(int n, TFunction<void( int i, TFunction<void(bool)> )> Action, TFunction<void(bool)> OnComplete)
@@ -133,24 +162,11 @@ void Concurrency::RunMany(int n, TFunction<void( int i, TFunction<void(bool)> )>
 
 bool Concurrency::RunManyAndWait(bool bEnableParallelDownload, int n, TFunction<bool( int i )> Action)
 {
-	if (bEnableParallelDownload)
-	{
-		TArray<int> Elements;
-		Elements.Reserve(n);
-		for (int i = 0; i < n; i++)
-		{
-			Elements.Add(i);
-		}
-		return RunManyAndWait(Elements, Action);
-	}
-	else
-	{
-		for (int i = 0; i < n; i++)
-		{
-			if (!Action(i)) return false;
-		}
-		return true;
-	}
+	if (n <= 0) return true;
+	TArray<int> Elements;
+	Elements.Reserve(n);
+	for (int i = 0; i < n; i++) Elements.Add(i);
+	return RunManyAndWait(MoveTemp(Elements), MoveTemp(Action), bEnableParallelDownload ? 0 : 1);
 }
 
 void Concurrency::RunOnGameThread(TFunction<void()> Action)
@@ -174,23 +190,24 @@ static void EnqueueThrottled(TFunction<void()> Action)
 {
 	if (IsEngineExitRequested()) return;
 
+	static FCriticalSection ThrottleInitLock;
+	static bool bThrottleExited = false;
+	FScopeLock Lock(&ThrottleInitLock);
+	if (bThrottleExited || IsEngineExitRequested()) return;
+
+	if (!GThrottleTickerHandle.IsValid())
 	{
-		static FCriticalSection ThrottleInitLock;
-		FScopeLock Lock(&ThrottleInitLock);
+		GThrottleTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateStatic(&ProcessThrottledActions), 0.0f);
 
-		if (!GThrottleTickerHandle.IsValid())
+		FCoreDelegates::OnEnginePreExit.AddLambda([]()
 		{
-			GThrottleTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
-				FTickerDelegate::CreateStatic(&ProcessThrottledActions), 0.0f);
-
-			FCoreDelegates::OnEnginePreExit.AddLambda([]()
-			{
-				FScopeLock ExitLock(&ThrottleInitLock);
-				FTSTicker::GetCoreTicker().RemoveTicker(GThrottleTickerHandle);
-				GThrottleTickerHandle.Reset();
-				GThrottledActions.Empty();
-			});
-		}
+			FScopeLock ExitLock(&ThrottleInitLock);
+			bThrottleExited = true;
+			FTSTicker::GetCoreTicker().RemoveTicker(GThrottleTickerHandle);
+			GThrottleTickerHandle.Reset();
+			GThrottledActions.Empty();
+		});
 	}
 
 	GThrottledActions.Enqueue(MoveTemp(Action));
@@ -215,11 +232,10 @@ bool Concurrency::RunOnThreadAndWait(bool bRunOnGameThread, TFunction<bool()> Ac
 		}
 	}
 
-	if (IsEngineExitRequested()) return false;
 	if (IsCancelRequested()) return false;
 
-	FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(false);
-	if (!SyncEvent)
+	TSharedPtr<FEvent, ESPMode::ThreadSafe> SyncEvent = MakeSharedSynchEvent(false);
+	if (!SyncEvent.IsValid())
 	{
 		LCReporter::ShowError(
 			LOCTEXT("RunOnThreadAndWaitEvent", "Failed to create sync event for RunOnGameThreadAndWait.")
@@ -228,62 +244,80 @@ bool Concurrency::RunOnThreadAndWait(bool bRunOnGameThread, TFunction<bool()> Ac
 	}
 
 	TSharedRef<bool, ESPMode::ThreadSafe> bSuccess = MakeShared<bool, ESPMode::ThreadSafe>(false);
-	TFunction<bool()> SafeAction = MakeExitSafeBool(MoveTemp(Action));
+	auto Task = [SafeAction = MakeExitSafeBool(MoveTemp(Action)), bSuccess, SyncEvent]()
+	{
+		*bSuccess = SafeAction();
+		SyncEvent->Trigger();
+	};
 
 	if (bRunOnGameThread)
 	{
-
 #if UE_VERSION_OLDER_THAN(5, 6, 0)
-		Async(EAsyncExecution::TaskGraphMainThread, [SafeAction = MoveTemp(SafeAction), bSuccess, SyncEvent]()
+		Async(EAsyncExecution::TaskGraphMainThread, MoveTemp(Task));
 #else
-		EnqueueMainTick([SafeAction = MoveTemp(SafeAction), bSuccess, SyncEvent]()
+		EnqueueMainTick(MoveTemp(Task));
 #endif
-		{
-			*bSuccess = SafeAction();
-			SyncEvent->Trigger();
-		});
+		if (!WaitForEvent(SyncEvent.Get())) return false;
 	}
 	else
 	{
-		Async(EAsyncExecution::Thread, [SafeAction = MoveTemp(SafeAction), bSuccess, SyncEvent]()
-		{
-			*bSuccess = SafeAction();
-			SyncEvent->Trigger();
-		});
+		Async(EAsyncExecution::Thread, MoveTemp(Task));
+		SyncEvent->Wait();
 	}
 
-	if (!WaitForEvent(SyncEvent)) return false;
-	FPlatformProcess::ReturnSynchEventToPool(SyncEvent);
 	return *bSuccess;
 }
 
 bool Concurrency::RunOnGameThreadThrottledAndWait(TFunction<bool()> Action)
 {
-	if (IsInGameThread()) return Action();
-	if (IsEngineExitRequested()) return false;
+	return RunManyOnGameThreadThrottledAndWait(1, [Action = MoveTemp(Action)](int) { return Action(); });
+}
+
+bool Concurrency::RunManyOnGameThreadThrottledAndWait(int n, TFunction<bool(int i)> Action)
+{
+	if (n <= 0) return true;
+
+	if (IsInGameThread())
+	{
+		for (int i = 0; i < n; i++)
+		{
+			if (IsEngineExitRequested() || !Action(i)) return false;
+		}
+		return true;
+	}
+
 	if (IsCancelRequested()) return false;
 
-	FEvent* SyncEvent = FPlatformProcess::GetSynchEventFromPool(false);
-	if (!SyncEvent)
+	TSharedPtr<FEvent, ESPMode::ThreadSafe> SyncEvent = MakeSharedSynchEvent(false);
+	if (!SyncEvent.IsValid())
 	{
 		LCReporter::ShowError(
-			LOCTEXT("RunOnGameThreadThrottledAndWaitEvent", "Failed to create sync event for RunOnGameThreadThrottledAndWait.")
+			LOCTEXT("RunManyOnGameThreadThrottledAndWaitEvent", "Failed to create sync event for RunManyOnGameThreadThrottledAndWait.")
 		);
 		return false;
 	}
 
-	TSharedRef<bool, ESPMode::ThreadSafe> bSuccess = MakeShared<bool, ESPMode::ThreadSafe>(false);
-	TFunction<bool()> SafeAction = MakeExitSafeBool(MoveTemp(Action));
-
-	EnqueueThrottled([SafeAction = MoveTemp(SafeAction), bSuccess, SyncEvent]()
+	TSharedRef<bool, ESPMode::ThreadSafe> bSuccess = MakeShared<bool, ESPMode::ThreadSafe>(true);
+	TSharedRef<TFunction<void()>, ESPMode::ThreadSafe> Step = MakeShared<TFunction<void()>, ESPMode::ThreadSafe>();
+	*Step = [Action = MoveTemp(Action), bSuccess, SyncEvent, WeakStep = Step.ToWeakPtr(), n, i = 0]() mutable
 	{
-		*bSuccess = SafeAction();
-		SyncEvent->Trigger();
-	});
+		if (IsCancelRequested() || !Action(i))
+		{
+			*bSuccess = false;
+			SyncEvent->Trigger();
+		}
+		else if (++i == n)
+		{
+			SyncEvent->Trigger();
+		}
+		else if (TSharedPtr<TFunction<void()>, ESPMode::ThreadSafe> Next = WeakStep.Pin())
+		{
+			EnqueueThrottled([Next]() { (*Next)(); });
+		}
+	};
+	EnqueueThrottled([Step]() { (*Step)(); });
 
-	if (!WaitForEvent(SyncEvent)) return false;
-	FPlatformProcess::ReturnSynchEventToPool(SyncEvent);
-	return *bSuccess;
+	return WaitForEvent(SyncEvent.Get()) && *bSuccess;
 }
 
 bool Concurrency::RunOnGameThreadAndWait(TFunction<bool()> Action)
