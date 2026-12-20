@@ -1250,11 +1250,14 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh)
 
 	if (ResolvedBCfg->ExternalWallThickness > 0 && EffectiveExtraWallBottom > 0)
 	{
+		const FString& BottomMaterialExpr = ResolvedBCfg->ExtraWallBottomMaterialExpr.IsEmpty()
+			? ResolvedBCfg->ExteriorMaterialExpr
+			: ResolvedBCfg->ExtraWallBottomMaterialExpr;
 		AppendAlongSpline(
 			TargetMesh, false, 0, BaseClockwiseSplineComponent->GetSplineLength(),
 			EffectiveExtraWallBottom, MinHeightLocal,
 			ResolvedBCfg->ExternalWallThickness,
-			ResolvedBCfg->ResolveMaterial(ResolvedBCfg->ExteriorMaterialExpr)
+			ResolvedBCfg->ResolveMaterial(BottomMaterialExpr)
 		);
 	}
 
@@ -2349,7 +2352,18 @@ bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescripti
 						Offset2[1] *= GetSize(EAxisKind::Thickness, Extent);
 						Offset2[2] *= GetSize(EAxisKind::Height, Extent);
 						FVector Offset = Attachment.Offset + Offset2;
-						if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithoutInside) Offset.Y -= GetSize(EAxisKind::Thickness, Extent) / 2;
+						if (Attachment.bAttachToExteriorFace)
+						{
+							if (ResolvedBCfg->GetBuildingGeometry() != EBuildingGeometry::BuildingWithoutInside)
+							{
+								const double ExtThick = WallSegment->bOverrideWallThickness ? WallSegment->ExternalWallThickness : ResolvedBCfg->ExternalWallThickness;
+								Offset.Y -= ExtThick;
+							}
+						}
+						else if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithoutInside)
+						{
+							Offset.Y -= GetSize(EAxisKind::Thickness, Extent) / 2;
+						}
 						if (Attachment.bAddHoleZOffset) Offset.Z += WallSegment->HoleDistanceToFloor;
 						FVector RotatedOffset = Offset.RotateAngleAxis(AttachmentTangentAngle, FVector(0, 0, 1));
 

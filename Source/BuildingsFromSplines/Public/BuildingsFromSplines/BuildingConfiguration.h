@@ -111,6 +111,9 @@ struct FAttachment
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment", meta=(DisplayPriority = "7"))
 	bool bAddHoleZOffset = true;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment", meta=(DisplayPriority = "8"))
+	bool bAttachToExteriorFace = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Attachment", meta=(DisplayPriority = "20"))
 	bool bFitToWallSegmentWidth = false;
 
@@ -559,6 +562,12 @@ public:
 		meta = (DisplayPriority = "1")
 	)
 	FString ExteriorMaterialExpr;
+
+	UPROPERTY(
+		EditAnywhere, BlueprintReadWrite, Category = "Building|Materials",
+		meta = (DisplayPriority = "2")
+	)
+	FString ExtraWallBottomMaterialExpr;
 
 	/** Levels */
 
