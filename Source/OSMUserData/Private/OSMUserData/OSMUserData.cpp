@@ -44,10 +44,13 @@ namespace
 TOptional<double> UOSMUserData::GetMeters(const UOSMUserData* OSMUserData, const TCHAR* Key)
 {
 	const FString* Field = FindField(OSMUserData, Key);
-	if (!Field) return TOptional<double>();
+	return Field ? ParseMeters(*Field) : TOptional<double>();
+}
 
+TOptional<double> UOSMUserData::ParseMeters(const FString& Field)
+{
 	FString Value, Unit;
-	if (!Field->Split(TEXT(";"), &Value, nullptr)) Value = *Field;
+	if (!Field.Split(TEXT(";"), &Value, nullptr)) Value = Field;
 	const TOptional<double> Number = SplitNumber(Value, Unit);
 	if (!Number) return TOptional<double>();
 

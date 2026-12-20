@@ -8,6 +8,7 @@
 #include "ImageDownloader/ParametersSelection.h"
 #include "ConsoleHelpers/ExternalTool.h"
 #include "Coordinates/LevelCoordinates.h"
+#include "LCCommon/ActorSelection.h"
 
 #include "CoreMinimal.h"
 #include "Templates/Function.h"
@@ -905,6 +906,23 @@ public:
 		meta = (EditCondition = "Coverage == EImageCoverage::LocalFile", EditConditionHides, DisplayPriority = "2")
 	)
 	FString CoverageFile;
+
+
+	/*****************
+	 * TerrainShapes *
+	 *****************/
+
+	/* Flatten or dig the heightmap with the terrain shapes of other actors, for example roads */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TerrainShapes",
+		meta = (DisplayPriority = "1")
+	)
+	bool bApplyTerrainShapes = false;
+
+	/* The actors that provide the terrain shapes */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TerrainShapes",
+		meta = (EditCondition = "bApplyTerrainShapes", EditConditionHides, DisplayPriority = "2")
+	)
+	FActorSelection TerrainShapesSelection;
 
 
 

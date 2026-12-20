@@ -37,6 +37,7 @@
 #include "ImageDownloader/Transformers/HMAddMissingTiles.h"
 #include "ImageDownloader/Transformers/HMFunction.h"
 #include "ImageDownloader/Transformers/HMClip.h"
+#include "ImageDownloader/Transformers/HMTerrainShapes.h"
 #include "GDALInterface/GDALInterface.h"
 #include "GDALInterface/Overpass.h"
 
@@ -679,6 +680,29 @@ HMFetcher* UImageDownloader::CreateFetcher(
 	if (!CoverageSource.IsEmpty())
 	{
 		Result = Result->AndThen(new HMDebugFetcher("Clip", new HMClip(Name, CoverageSource, IsCoverageOverpass())));
+	}
+
+	if (bApplyTerrainShapes)
+	{
+		TWeakObjectPtr<UImageDownloader> WeakThis(this);
+		Result = Result->AndThen(new HMDebugFetcher("TerrainShapes", new HMTerrainShapes(Name, [WeakThis](const FBox2D& Bounds, TArray<FLCTerrainShape>& OutShapes) {
+			return Concurrency::RunOnGameThreadAndWait([WeakThis, &Bounds, &OutShapes]() {
+				if (!WeakThis.IsValid()) return false;
+				for (AActor* Actor : WeakThis->TerrainShapesSelection.GetAllActors(WeakThis->GetWorld(), false))
+				{
+					if (ILCTerrainShapeSource* Source = Cast<ILCTerrainShapeSource>(Actor)) Source->GetTerrainShapes(Bounds, OutShapes);
+				}
+				return true;
+			});
+		}, [](const TArray<FLCTerrainShape>& Shapes) {
+			return Concurrency::RunOnGameThreadAndWait([&Shapes]() {
+				for (const FLCTerrainShape& Shape : Shapes)
+				{
+					if (ILCTerrainShapeSource* Source = Cast<ILCTerrainShapeSource>(Shape.Source.Get())) Source->LearnHeights(Shape);
+				}
+				return true;
+			});
+		})));
 	}
 
 	if (RunBeforePNG)

@@ -26,7 +26,8 @@ public class ImageDownloader : ModuleRules
 				"Engine",
 				"Landscape",
 				"ConsoleHelpers",
-				"Coordinates"
+				"Coordinates",
+				"LCCommon"
 			}
 		);
 
@@ -46,8 +47,7 @@ public class ImageDownloader : ModuleRules
 				"FileDownloader",
 				"ConcurrencyHelpers",
 				"LandscapeUtils",
-				"MapboxHelpers",
-				"LCCommon"
+				"MapboxHelpers"
 			}
 		);
 	}

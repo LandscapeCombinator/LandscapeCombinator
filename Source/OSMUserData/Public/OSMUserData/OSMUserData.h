@@ -37,6 +37,8 @@ public:
 	static void Copy(UActorComponent* From, UActorComponent* To);
 
 	static TOptional<double> GetMeters(const UOSMUserData* OSMUserData, const TCHAR* Key);
+
+	static TOptional<double> ParseMeters(const FString& Field);
 };
 
 #undef LOCTEXT_NAMESPACE
