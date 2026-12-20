@@ -309,28 +309,39 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 		FVector4d ThisFileCoordinates = FVector4d();
 		if (!GDALInterface::GetCoordinates(ThisFileCoordinates, OutputFile)) return false;
 
-		if (bReuseExistingMesh)
+		bool bReuse = false;
+		int32 LocalPriority = 0;
+		double LocalUnknownSeaDepth = 0;
 		{
-			ALandscapeMesh* SharedMesh = ExistingMesh.Get();
-			if (IsValid(SharedMesh) && SharedMesh->HasHeightmap(OwnerName, ThisFileCoordinates))
+			FGCScopeGuard GCScope;
+			ALandscapeMeshSpawner* StrongThis = WeakThis.Get();
+			if (!IsValid(StrongThis)) return false;
+			bReuse = StrongThis->bReuseExistingMesh;
+			LocalPriority = StrongThis->HeightmapPriority;
+			LocalUnknownSeaDepth = StrongThis->UnknownSeaDepth;
+			if (bReuse)
 			{
-				UE_LOG(LogLandscapeCombinator, Log, TEXT("Skipping heightmap '%s': this area was already added by %s"), *OutputFile, *OwnerName.ToString());
-				continue;
+				ALandscapeMesh* SharedMesh = ExistingMesh.Get();
+				if (IsValid(SharedMesh) && SharedMesh->HasHeightmap(OwnerName, ThisFileCoordinates))
+				{
+					UE_LOG(LogLandscapeCombinator, Log, TEXT("Skipping heightmap '%s': this area was already added by %s"), *OutputFile, *OwnerName.ToString());
+					continue;
+				}
 			}
 		}
 
-		ALandscapeMesh *LandscapeMesh = nullptr;
-		bool bThreadSuccess = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ExistingMesh, OwnerName, &LandscapeMesh, ThisFileCoordinates, GlobalCoordinates, OutputFile, SpawnedActorsPathOverride]()
+		TWeakObjectPtr<ALandscapeMesh> WeakLandscapeMesh;
+		bool bThreadSuccess = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ExistingMesh, &WeakLandscapeMesh, SpawnedActorsPathOverride]()
 		{
-			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld()) || !GlobalCoordinates.IsValid()) return false;
+			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false;
 
 			if (WeakThis->bReuseExistingMesh)
 			{
-				LandscapeMesh = ExistingMesh.Get();
-				if (!IsValid(LandscapeMesh)) return false;
+				ALandscapeMesh* LandscapeMesh = ExistingMesh.Get();
+				if (!bThreadSuccess || !WeakLandscapeMesh.IsValid(false, true)) return false;
+				WeakLandscapeMesh = LandscapeMesh;
 				LandscapeMesh->MeshComponent->SetCollisionProfileName(WeakThis->CollisionProfile.Name.IsNone() ? FName(TEXT("BlockAll")) : WeakThis->CollisionProfile.Name);
 				LandscapeMesh->MeshComponent->SetCollisionEnabled(WeakThis->CollisionEnabled);
-				if (!LandscapeMesh->AddHeightmap(WeakThis->HeightmapPriority, ThisFileCoordinates, GlobalCoordinates.Get(), OutputFile, OwnerName)) return false;
 				if (IsValid(WeakThis->LandscapeMaterial))
 				{
 					LandscapeMesh->MeshComponent->SetMaterial(0, WeakThis->LandscapeMaterial);
@@ -340,14 +351,15 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 				{
 					if (Tag.IsNone() || LandscapeMesh->Tags.Contains(Tag)) continue;
 					LandscapeMesh->Modify();
-					LandscapeMesh->Tags.Add(Tag);
+					ULCBlueprintLibrary::AddActorTag(LandscapeMesh, Tag);
 				}
 				return true;
 			}
 
 			UWorld *World = WeakThis->GetWorld();
-			LandscapeMesh = World->SpawnActor<ALandscapeMesh>();
+			ALandscapeMesh* LandscapeMesh = World->SpawnActor<ALandscapeMesh>();
 			if (!IsValid(LandscapeMesh)) return false;
+			WeakLandscapeMesh = LandscapeMesh;
 
 			WeakThis->SpawnedLandscapeMeshes.Add(LandscapeMesh);
 			ALevelCoordinates::InheritBody(LandscapeMesh, WeakThis.Get());
@@ -358,10 +370,9 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			ULCBlueprintLibrary::SetFolderPath2(LandscapeMesh, SpawnedActorsPathOverride, WeakThis->SpawnedActorsPath);
 #endif
 
-			for (const FName& Tag : WeakThis->SpawnedLandscapeMeshesTags) if (!Tag.IsNone()) LandscapeMesh->Tags.AddUnique(Tag);
+			for (const FName& Tag : WeakThis->SpawnedLandscapeMeshesTags) ULCBlueprintLibrary::AddActorTag(LandscapeMesh, Tag);
 			LandscapeMesh->MeshComponent->SetCollisionProfileName(WeakThis->CollisionProfile.Name.IsNone() ? FName(TEXT("BlockAll")) : WeakThis->CollisionProfile.Name);
 			LandscapeMesh->MeshComponent->SetCollisionEnabled(WeakThis->CollisionEnabled);
-			if (!LandscapeMesh->AddHeightmap(WeakThis->HeightmapPriority, ThisFileCoordinates, GlobalCoordinates.Get(), OutputFile)) return false;
 			LandscapeMesh->MeshComponent->SetMaterial(0, WeakThis->LandscapeMaterial);
 			ULCMaterialBinding::FindOrAdd(LandscapeMesh)->Rebuild();
 			return true;
@@ -379,35 +390,34 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			return false;
 		}
 
-		if (!bThreadSuccess)
+		if (!ALandscapeMesh::AddHeightmap(WeakLandscapeMesh, LocalPriority, ThisFileCoordinates, GlobalCoordinates, OutputFile, bReuse ? OwnerName : NAME_None, LocalUnknownSeaDepth))
 		{
 			UE_LOG(LogLandscapeCombinator, Error, TEXT("Failed to add heightmap '%s'"), *OutputFile);
 			return false;
 		}
 
-		if (bReuseExistingMesh)
+		if (bReuse)
 		{
 			bAddedToSharedMesh = true;
 			continue;
 		}
 
-		if (!LandscapeMesh->RegenerateMesh(MeshSettings)) { UE_LOG(LogLandscapeCombinator, Error, TEXT("RegenerateMesh failed after adding '%s'"), *OutputFile); return false; }
-		if (IsEngineExitRequested() || !WeakThis.IsValid()) return false;
-		ALandscapeMesh::RegisterAndCutLowerPriority(LandscapeMesh, MeshSettings);
+		if (!ALandscapeMesh::RegenerateMesh(WeakLandscapeMesh, MeshSettings)) { UE_LOG(LogLandscapeCombinator, Error, TEXT("RegenerateMesh failed after adding '%s'"), *OutputFile); return false; }
+		if (IsEngineExitRequested() || !WeakThis.IsValid(false, true)) return false;
+		ALandscapeMesh::RegisterAndCutLowerPriority(WeakLandscapeMesh, MeshSettings);
 	}
 
 	if (bAddedToSharedMesh)
 	{
-		ALandscapeMesh* SharedMesh = ExistingMesh.Get();
-		if (!IsValid(SharedMesh)) return false;
+		if (!ExistingMesh.IsValid(false, true)) return false;
 
-		if (!SharedMesh->RegenerateMesh(MeshSettings))
+		if (!ALandscapeMesh::RegenerateMesh(ExistingMesh, MeshSettings))
 		{
 			UE_LOG(LogLandscapeCombinator, Error, TEXT("RegenerateMesh failed after adding the heightmaps of %s"), *OwnerName.ToString());
 			return false;
 		}
-		if (IsEngineExitRequested() || !WeakThis.IsValid()) return false;
-		ALandscapeMesh::RegisterAndCutLowerPriority(SharedMesh, MeshSettings);
+		if (IsEngineExitRequested() || !WeakThis.IsValid(false, true)) return false;
+		ALandscapeMesh::RegisterAndCutLowerPriority(ExistingMesh, MeshSettings);
 	}
 
 	return true;

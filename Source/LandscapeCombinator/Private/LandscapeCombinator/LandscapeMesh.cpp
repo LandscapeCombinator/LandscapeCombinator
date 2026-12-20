@@ -13,16 +13,14 @@
 #include "PhysicsEngine/BodySetup.h"
 #include "Engine/World.h"
 #include "Engine/CollisionProfile.h"
-#include "GeometryScript/MeshNormalsFunctions.h"
 #include "GeometryScript/MeshUVFunctions.h"
 #include "DynamicMesh/MeshNormals.h"
 #include "Kismet/GameplayStatics.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/ScopeLock.h"
-#include "UObject/StrongObjectPtr.h"
 #include "Stats/StatsMisc.h"
 #include "HAL/Event.h"
-#include "HAL/PlatformProcess.h"
-#include "Misc/Guid.h"
+#include "UObject/GarbageCollection.h"
 
 using namespace UE::Geometry;
 
@@ -57,12 +55,13 @@ void ALandscapeMesh::PostRegisterAllComponents()
 	const UWorld* ThisWorld = GetWorld();
 	if (IsValid(ThisWorld) && !ThisWorld->IsGameWorld())
 	{
-		const TArray<FRegisteredHeightmap> Entries = MakeRegistryEntries(this);
+		const TArray<FRegisteredHeightmap> Entries = MakeRegistryEntries(this, GetFName());
 		if (!Entries.IsEmpty())
 		{
+			const TWeakObjectPtr<ALandscapeMesh> SelfWeak(this);
 			FScopeLock Lock(&RegistryLock);
-			GRegisteredHeightmaps.RemoveAll([this](const FRegisteredHeightmap& Entry) {
-				return !Entry.Mesh.IsValid() || Entry.Mesh.Get() == this;
+			GRegisteredHeightmaps.RemoveAll([&SelfWeak](const FRegisteredHeightmap& Entry) {
+				return !Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(SelfWeak);
 			});
 			GRegisteredHeightmaps.Append(Entries);
 		}
@@ -77,10 +76,7 @@ void ALandscapeMesh::PostRegisterAllComponents()
 	TWeakObjectPtr<ALandscapeMesh> WeakThis(this);
 	Async(EAsyncExecution::TaskGraph, [WeakThis]()
 	{
-		if (ALandscapeMesh* StrongThis = WeakThis.Get())
-		{
-			StrongThis->CookCollisionFromCurrentMesh();
-		}
+		CookCollisionFromCurrentMesh(WeakThis);
 	});
 }
 
@@ -104,6 +100,7 @@ void ALandscapeMesh::Clear()
 	{
 		FScopeLock Lock(&HeightmapsLock);
 		Heightmaps.Empty();
+		BuiltCoverage.Empty();
 	}
 	Unregister(this);
 
@@ -114,11 +111,14 @@ void ALandscapeMesh::Clear()
 	}
 }
 
-bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobalCoordinates* GlobalCoordinates, FString File, FName OwnerName)
+bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobalCoordinates* GlobalCoordinates, FString File, FName OwnerName, double UnknownSeaDepth)
+{
+	return AddHeightmap(this, InPriority, Coordinates, GlobalCoordinates, File, OwnerName, UnknownSeaDepth);
+}
+
+bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis, int InPriority, FVector4d Coordinates, const TWeakObjectPtr<UGlobalCoordinates>& WeakCoordinates, FString File, FName OwnerName, double UnknownSeaDepth)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
-
-	TWeakObjectPtr<ALandscapeMesh> WeakThis(this);
 
 	double LeftCoord = Coordinates[0];
 	double RightCoord = Coordinates[1];
@@ -137,21 +137,59 @@ bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobal
 		}
 	}
 
+	if (UnknownSeaDepth > 0 && InWidth > 0 && InHeight > 0)
+	{
+		const float SeaDepthMeters = static_cast<float>(-UnknownSeaDepth / 100);
+		TBitArray<> ZeroMask(false, Data.Num());
+		for (int32 Index = 0; Index < Data.Num(); ++Index)
+		{
+			ZeroMask[Index] = FMath::IsFinite(Data[Index]) && FMath::IsNearlyZero(Data[Index], 0.01f);
+		}
+		for (int32 j = 0; j < InHeight; ++j)
+		{
+			for (int32 i = 0; i < InWidth; ++i)
+			{
+				const int32 Index = j * InWidth + i;
+				if (!ZeroMask[Index]) continue;
+				bool bInterior = true;
+				for (int32 dj = FMath::Max(0, j - 1); dj <= FMath::Min(InHeight - 1, j + 1) && bInterior; ++dj)
+				{
+					for (int32 di = FMath::Max(0, i - 1); di <= FMath::Min(InWidth - 1, i + 1); ++di)
+					{
+						if (!ZeroMask[dj * InWidth + di])
+						{
+							bInterior = false;
+							break;
+						}
+					}
+				}
+				if (bInterior) Data[Index] = SeaDepthMeters;
+			}
+		}
+	}
+
 	TArray<FVector> NewPoints;
 	FVector4d NewRect(DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX);
 
+	bool bIsSphere = false;
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ALandscapeMesh::AddHeightmap::BuildPoints");
+		FGCScopeGuard GCScope;
+		UGlobalCoordinates* GlobalCoordinates = WeakCoordinates.Get();
+		if (!WeakThis.IsValid(false, true) || !IsValid(GlobalCoordinates)) return false;
+		bIsSphere = UGlobalCoordinates::IsSphere(GlobalCoordinates);
 		NewPoints.SetNum(InWidth * InHeight);
 		for (int32 j = 0; j < InHeight; ++j)
 		{
 			for (int32 i = 0; i < InWidth; ++i)
 			{
+				const int32 Idx = i + j * InWidth;
+				const float Sample = Data[Idx];
 				double X = LeftCoord + (i + 0.5) * (RightCoord - LeftCoord) / InWidth;
 				double Y = TopCoord - (j + 0.5) * (TopCoord - BottomCoord) / InHeight;
-				float Z = Data[j * InWidth + i] * 100;
+				float Z = Sample * 100;
 				FVector Point;
-				if (UGlobalCoordinates::IsSphere(GlobalCoordinates))
+				if (bIsSphere)
 				{
 					Point = GlobalCoordinates->ToWorld(X, Y, Z);
 				}
@@ -161,7 +199,7 @@ bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobal
 					GlobalCoordinates->GetUnrealCoordinatesFromCRS(X, Y, UnrealCoordinates);
 					Point = FVector(UnrealCoordinates.X, UnrealCoordinates.Y, Z);
 				}
-				NewPoints[i + j * InWidth] = Point;
+				NewPoints[Idx] = Point;
 
 				NewRect[0] = FMath::Min(NewRect[0], Point.X);
 				NewRect[1] = FMath::Max(NewRect[1], Point.X);
@@ -171,9 +209,7 @@ bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobal
 		}
 	}
 
-	if (!WeakThis.IsValid()) return false;
-
-	if (UGlobalCoordinates::IsSphere(GlobalCoordinates))
+	if (bIsSphere)
 	{
 		const double HalfPixelLong = 0.5 * (RightCoord - LeftCoord) / InWidth;
 		const double HalfPixelLat = 0.5 * (TopCoord - BottomCoord) / InHeight;
@@ -202,6 +238,7 @@ bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobal
 
 		StrongThis->Modify();
 		StrongThis->Heightmaps.Add(MoveTemp(NewHeightmap));
+		StrongThis->BuiltCoverage.Empty();
 		return true;
 	});
 }
@@ -220,79 +257,108 @@ int32 ALandscapeMesh::RemoveHeightmaps(FName OwnerName)
 
 	FScopeLock Lock(&HeightmapsLock);
 	Heightmaps.RemoveAll([OwnerName](const FLandscapeMeshHeightmap& H) { return H.Owner == OwnerName; });
+	BuiltCoverage.Empty();
 	return Heightmaps.Num();
 }
 
 bool ALandscapeMesh::CookCollisionFromCurrentMesh()
 {
+	return CookCollisionFromCurrentMesh(this);
+}
+
+bool ALandscapeMesh::CookCollisionFromCurrentMesh(const TWeakObjectPtr<ALandscapeMesh>& WeakThis)
+{
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
-	if (IsValid(MeshComponent) && MeshComponent->GetCollisionEnabled() == ECollisionEnabled::NoCollision) return true;
-
-	FScopeLock Lock(&CookLock);
-
-	TWeakObjectPtr<ALandscapeMesh> WeakThis(this);
-	const int64 ThisGeneration = MeshGenerationCounter.GetValue();
-
-	// wait for the async collision cook without blocking the game thread
-	TSharedPtr<FEvent, ESPMode::ThreadSafe> CookDoneEvent = MakeShareable(
-		FPlatformProcess::GetSynchEventFromPool(false),
-		[](FEvent* Ev) { FPlatformProcess::ReturnSynchEventToPool(Ev); }
-	);
-	TSharedPtr<bool, ESPMode::ThreadSafe> bCookSuccess = MakeShared<bool, ESPMode::ThreadSafe>(false);
-
-	bool bCommitted = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, CookDoneEvent, bCookSuccess]()
+	if (IsInGameThread())
 	{
 		ALandscapeMesh* StrongThis = WeakThis.Get();
 		if (!IsValid(StrongThis) || !IsValid(StrongThis->MeshComponent)) return false;
-		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) return false;
+		if (StrongThis->MeshComponent->GetCollisionEnabled() == ECollisionEnabled::NoCollision) return true;
+		UBodySetup* BodySetup = StrongThis->MeshComponent->GetBodySetup();
+		if (!IsValid(BodySetup)) return false;
+		BodySetup->CollisionTraceFlag = StrongThis->MeshComponent->CollisionType;
+		BodySetup->bHasCookedCollisionData = true;
+		BodySetup->InvalidatePhysicsData();
+		BodySetup->CreatePhysicsMeshes();
+		StrongThis->MeshComponent->RecreatePhysicsState();
+		return true;
+	}
+
+	TSharedPtr<FCriticalSection, ESPMode::ThreadSafe> LocalCookLock;
+	int64 ThisGeneration = 0;
+	{
+		FGCScopeGuard GCScope;
+		ALandscapeMesh* StrongThis = WeakThis.Get();
+		if (!IsValid(StrongThis)) return false;
+		if (IsValid(StrongThis->MeshComponent) && StrongThis->MeshComponent->GetCollisionEnabled() == ECollisionEnabled::NoCollision) return true;
+		LocalCookLock = StrongThis->CookLock;
+		ThisGeneration = StrongThis->MeshGenerationCounter.GetValue();
+	}
+
+	FScopeLock Lock(LocalCookLock.Get());
+
+	TSharedPtr<FEvent, ESPMode::ThreadSafe> CookDoneEvent = Concurrency::MakeSharedSynchEvent(false);
+	if (!CookDoneEvent) return false;
+
+	struct FEventTriggerOnDestroy
+	{
+		TSharedPtr<FEvent, ESPMode::ThreadSafe> Event;
+		~FEventTriggerOnDestroy() { if (Event) Event->Trigger(); }
+	};
+	TSharedRef<FEventTriggerOnDestroy, ESPMode::ThreadSafe> CookTrigger = MakeShared<FEventTriggerOnDestroy, ESPMode::ThreadSafe>(FEventTriggerOnDestroy{ CookDoneEvent });
+
+	bool bSuperseded = false;
+	bool bCommitted = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, CookTrigger, &bSuperseded]()
+	{
+		ALandscapeMesh* StrongThis = WeakThis.Get();
+		if (!IsValid(StrongThis) || !IsValid(StrongThis->MeshComponent)) return false;
+		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) { bSuperseded = true; return false; }
 
 		UBodySetup* BodySetup = StrongThis->MeshComponent->GetBodySetup();
 		if (!IsValid(BodySetup)) return false;
 
-		BodySetup->BodySetupGuid = FGuid::NewGuid();
 		BodySetup->CollisionTraceFlag = StrongThis->MeshComponent->CollisionType;
 		BodySetup->bHasCookedCollisionData = true;
 		BodySetup->InvalidatePhysicsData();
 
 		BodySetup->CreatePhysicsMeshesAsync(
-			FOnAsyncPhysicsCookFinished::CreateLambda([CookDoneEvent, bCookSuccess](bool bSuccess)
+			FOnAsyncPhysicsCookFinished::CreateLambda([CookTrigger](bool)
 			{
-				*bCookSuccess = bSuccess;
-				CookDoneEvent->Trigger();
+				CookTrigger->Event->Trigger();
 			})
 		);
 
 		return true;
 	});
 
-	if (!bCommitted) return false;
-	CookDoneEvent->Wait();
+	CookTrigger = MakeShared<FEventTriggerOnDestroy, ESPMode::ThreadSafe>();
+	if (!bCommitted) return bSuperseded;
+	if (!Concurrency::WaitForEvent(CookDoneEvent.Get())) return false;
 
-	return Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, bCookSuccess]()
+	bSuperseded = false;
+	const bool bRecreated = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, &bSuperseded]()
 	{
 		ALandscapeMesh* StrongThis = WeakThis.Get();
 		if (!IsValid(StrongThis) || !IsValid(StrongThis->MeshComponent)) return false;
-		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) return false;
+		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) { bSuperseded = true; return false; }
 
 		StrongThis->MeshComponent->RecreatePhysicsState();
 
 		return true;
 	});
+	return bRecreated || bSuperseded;
 }
 
-bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Point, int Priority, ALandscapeMesh* Self)
+bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Point, int Priority, const TWeakObjectPtr<ALandscapeMesh>& SelfWeak, FName SelfName)
 {
 	FScopeLock Lock(&RegistryLock);
 
-	const FName SelfName = IsValid(Self) ? Self->GetFName() : NAME_None;
-
 	for (const FRegisteredHeightmap& Entry : GRegisteredHeightmaps)
 	{
-		ALandscapeMesh* EntryMesh = Entry.Mesh.Get();
-		if (!IsValid(EntryMesh) || EntryMesh == Self) continue;
+		if (!Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(SelfWeak)) continue;
 		if (Entry.Priority < Priority) continue;
-		if (Entry.Priority == Priority && EntryMesh->GetFName().Compare(SelfName) < 0) continue;
+		if (Entry.Priority == Priority && Entry.MeshName.Compare(SelfName) < 0) continue;
 
 		if (Point.X >= Entry.Rect[0] && Point.X <= Entry.Rect[1] &&
 			Point.Y >= Entry.Rect[2] && Point.Y <= Entry.Rect[3])
@@ -304,7 +370,7 @@ bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Poin
 	return false;
 }
 
-TArray<FRegisteredHeightmap> ALandscapeMesh::MakeRegistryEntries(ALandscapeMesh* Mesh)
+TArray<FRegisteredHeightmap> ALandscapeMesh::MakeRegistryEntries(ALandscapeMesh* Mesh, FName MeshName)
 {
 	TArray<FRegisteredHeightmap> Entries;
 
@@ -315,24 +381,25 @@ TArray<FRegisteredHeightmap> ALandscapeMesh::MakeRegistryEntries(ALandscapeMesh*
 		Entry.Priority = Heightmap.Priority;
 		Entry.Rect = Heightmap.Rect;
 		Entry.Mesh = Mesh;
+		Entry.MeshName = MeshName;
 		Entries.Add(Entry);
 	}
 	return Entries;
 }
 
-void ALandscapeMesh::CollectMeshesCroppedBy(const TArray<FRegisteredHeightmap>& Entries, ALandscapeMesh* Skip, TArray<TWeakObjectPtr<ALandscapeMesh>>& OutMeshes)
+void ALandscapeMesh::CollectMeshesCroppedBy(const TArray<FRegisteredHeightmap>& Entries, const TWeakObjectPtr<ALandscapeMesh>& Skip, TArray<TWeakObjectPtr<ALandscapeMesh>>& OutMeshes)
 {
 	for (const FRegisteredHeightmap& Entry : GRegisteredHeightmaps)
 	{
-		if (!Entry.Mesh.IsValid() || Entry.Mesh.Get() == Skip) continue;
+		if (!Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(Skip)) continue;
 
 		for (const FRegisteredHeightmap& Other : Entries)
 		{
 			if (Entry.Priority > Other.Priority) continue;
 
 			const bool bOverlaps =
-			Entry.Rect[0] <= Other.Rect[1] && Entry.Rect[1] >= Other.Rect[0] &&
-			Entry.Rect[2] <= Other.Rect[3] && Entry.Rect[3] >= Other.Rect[2];
+				Entry.Rect[0] <= Other.Rect[1] && Entry.Rect[1] >= Other.Rect[0] &&
+				Entry.Rect[2] <= Other.Rect[3] && Entry.Rect[3] >= Other.Rect[2];
 
 			if (bOverlaps)
 			{
@@ -349,18 +416,44 @@ void ALandscapeMesh::RegenerateWithOwnSettings(const TArray<TWeakObjectPtr<ALand
 	{
 		for (const TWeakObjectPtr<ALandscapeMesh>& WeakMesh : Meshes)
 		{
-			ALandscapeMesh* Mesh = WeakMesh.Get();
-			if (!IsValid(Mesh)) continue;
-
-			FLastMeshSettings Settings = Mesh->GetLastSettings();
-			if (!Settings.bValid) Settings = Fallback;
-			if (!Settings.bValid)
+			TSharedPtr<FRebuildState, ESPMode::ThreadSafe> State;
 			{
-				UE_LOG(LogLandscapeCombinator, Warning, TEXT("Cannot rebuild %s: its generation settings are unknown. Please regenerate it manually."), *Mesh->GetActorNameOrLabel());
-				continue;
+				FGCScopeGuard GCScope;
+				ALandscapeMesh* Mesh = WeakMesh.Get();
+				if (!IsValid(Mesh)) continue;
+				State = Mesh->RebuildState;
 			}
 
-			Mesh->RegenerateMesh(Settings);
+			State->bPending.store(true);
+			while (State->bPending.load())
+			{
+				if (!State->Lock.TryLock()) break;
+				ON_SCOPE_EXIT { State->Lock.Unlock(); };
+
+				while (State->bPending.exchange(false))
+				{
+					if (!HasCoverageChanged(WeakMesh)) continue;
+
+					FLastMeshSettings Settings;
+					FString ActorLabel;
+					{
+						FGCScopeGuard GCScope;
+						ALandscapeMesh* Mesh = WeakMesh.Get();
+						if (!IsValid(Mesh)) { State->bPending.store(false); break; }
+						Settings = Mesh->GetLastSettings();
+						if (!Settings.bValid) Settings = Fallback;
+						if (!Settings.bValid) ActorLabel = Mesh->GetActorNameOrLabel();
+					}
+					if (!Settings.bValid)
+					{
+						UE_LOG(LogLandscapeCombinator, Warning, TEXT("Cannot rebuild %s: its generation settings are unknown. Please regenerate it manually."), *ActorLabel);
+						State->bPending.store(false);
+						break;
+					}
+
+					RegenerateMesh(WeakMesh, Settings);
+				}
+			}
 		}
 	};
 
@@ -368,11 +461,15 @@ void ALandscapeMesh::RegenerateWithOwnSettings(const TArray<TWeakObjectPtr<ALand
 	else Work();
 }
 
-void ALandscapeMesh::RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, const FLastMeshSettings& Settings)
+void ALandscapeMesh::RegisterAndCutLowerPriority(const TWeakObjectPtr<ALandscapeMesh>& WeakMesh, const FLastMeshSettings& Settings)
 {
-	if (!IsValid(Mesh)) return;
-
-	const TArray<FRegisteredHeightmap> NewEntries = MakeRegistryEntries(Mesh);
+	TArray<FRegisteredHeightmap> NewEntries;
+	{
+		FGCScopeGuard GCScope;
+		ALandscapeMesh* Mesh = WeakMesh.Get();
+		if (!IsValid(Mesh)) return;
+		NewEntries = MakeRegistryEntries(Mesh, Mesh->GetFName());
+	}
 
 	TArray<FRegisteredHeightmap> OldEntries;
 	TArray<TWeakObjectPtr<ALandscapeMesh>> MeshesToRebuild;
@@ -382,21 +479,22 @@ void ALandscapeMesh::RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, const FLa
 
 		for (const FRegisteredHeightmap& Entry : GRegisteredHeightmaps)
 		{
-			if (Entry.Mesh.Get() == Mesh) OldEntries.Add(Entry);
+			if (Entry.Mesh.HasSameIndexAndSerialNumber(WeakMesh)) OldEntries.Add(Entry);
 		}
 
-		GRegisteredHeightmaps.RemoveAll([Mesh](const FRegisteredHeightmap& Entry) {
-			return !Entry.Mesh.IsValid() || Entry.Mesh.Get() == Mesh;
+		GRegisteredHeightmaps.RemoveAll([&WeakMesh](const FRegisteredHeightmap& Entry) {
+			return !Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(WeakMesh);
 		});
 
 		GRegisteredHeightmaps.Append(NewEntries);
-		CollectMeshesCroppedBy(NewEntries, Mesh, MeshesToRebuild);
-		CollectMeshesCroppedBy(OldEntries, Mesh, MeshesToRebuild);
+		CollectMeshesCroppedBy(NewEntries, WeakMesh, MeshesToRebuild);
+		CollectMeshesCroppedBy(OldEntries, WeakMesh, MeshesToRebuild);
 	}
+
+	if (MeshesToRebuild.IsEmpty()) return;
 
 	FLastMeshSettings Fallback = Settings;
 	Fallback.bValid = true;
-
 	RegenerateWithOwnSettings(MeshesToRebuild, Fallback, false);
 }
 
@@ -409,14 +507,15 @@ FLastMeshSettings ALandscapeMesh::GetLastSettings()
 struct FLandscapeMeshGrid
 {
 	const FLandscapeMeshHeightmap& Heightmap;
-	TArray<bool> bCovered;
-	TArray<bool> QuadSkipped;
+	TBitArray<> Covered;
+	TBitArray<> QuadSkipped;
 	TArray<int32> VertexIds;
 
 	explicit FLandscapeMeshGrid(const FLandscapeMeshHeightmap& InHeightmap) : Heightmap(InHeightmap)
 	{
-		bCovered.Init(false, Heightmap.Points.Num());
-		QuadSkipped.Init(false, FMath::Max(0, (Heightmap.Width - 1) * (Heightmap.Height - 1)));
+		Covered.Init(false, Heightmap.Points.Num());
+		const int32 NumQuads = FMath::Max(0, (Heightmap.Width - 1) * (Heightmap.Height - 1));
+		QuadSkipped.Init(false, NumQuads);
 		VertexIds.Init(-1, Heightmap.Points.Num());
 	}
 
@@ -430,25 +529,6 @@ struct FLandscapeMeshGrid
 	}
 };
 
-bool ALandscapeMesh::IsCoveredBySiblingHeightmap(const TArray<FLandscapeMeshHeightmap>& Siblings, int32 SelfIndex, const FVector2D& Point)
-{
-	const int32 SelfPriority = Siblings[SelfIndex].Priority;
-	for (int32 OtherIndex = 0; OtherIndex < Siblings.Num(); ++OtherIndex)
-	{
-		if (OtherIndex == SelfIndex) continue;
-		const FLandscapeMeshHeightmap& Other = Siblings[OtherIndex];
-		if (Other.Priority < SelfPriority) continue;
-		if (Other.Priority == SelfPriority && OtherIndex < SelfIndex) continue;
-
-		if (Point.X >= Other.Rect[0] && Point.X <= Other.Rect[1] &&
-			Point.Y >= Other.Rect[2] && Point.Y <= Other.Rect[3])
-		{
-			return true;
-		}
-	}
-	return false;
-}
-
 static FVector2D GetRectPoint(const UGlobalCoordinates* GlobalCoordinates, const FVector& World)
 {
 	if (!UGlobalCoordinates::IsSphere(GlobalCoordinates)) return FVector2D(World.X, World.Y);
@@ -458,16 +538,126 @@ static FVector2D GetRectPoint(const UGlobalCoordinates* GlobalCoordinates, const
 	return FVector2D(Long, Lat);
 }
 
-void ALandscapeMesh::ComputeCoverage(FLandscapeMeshGrid& Grid, int32 HeightmapIndex, const TArray<FLandscapeMeshHeightmap>& Siblings, const UGlobalCoordinates* GlobalCoordinates)
+TBitArray<> ALandscapeMesh::ComputeCoverage(int32 HeightmapIndex, const TArray<FLandscapeMeshHeightmap>& AllHeightmaps, const UGlobalCoordinates* GlobalCoordinates, const TWeakObjectPtr<ALandscapeMesh>& SelfWeak, FName SelfName)
 {
-	const TArray<FVector>& Points = Grid.Heightmap.Points;
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ALandscapeMesh::ComputeCoverage");
+
+	const FLandscapeMeshHeightmap& Heightmap = AllHeightmaps[HeightmapIndex];
+	const TArray<FVector>& Points = Heightmap.Points;
+	TBitArray<> Covered(false, Points.Num());
+	if (Points.IsEmpty()) return Covered;
+
+	const FVector4d& SelfRect = Heightmap.Rect;
+	auto OverlapsSelf = [&SelfRect](const FVector4d& R)
+	{
+		return R[0] <= SelfRect[1] && R[1] >= SelfRect[0] && R[2] <= SelfRect[3] && R[3] >= SelfRect[2];
+	};
+
+	TArray<FVector4d> CoveringRects;
+
+	auto ConsiderSource = [&](int32 OtherPriority, bool bWinsTie, const FVector4d& Rect)
+	{
+		if (OtherPriority < Heightmap.Priority) return;
+		if (OtherPriority == Heightmap.Priority && !bWinsTie) return;
+		if (OverlapsSelf(Rect))
+		{
+			CoveringRects.Add(Rect);
+		}
+	};
+
+	{
+		FScopeLock Lock(&RegistryLock);
+		for (const FRegisteredHeightmap& Entry : GRegisteredHeightmaps)
+		{
+			if (!Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(SelfWeak)) continue;
+			ConsiderSource(Entry.Priority, Entry.MeshName.Compare(SelfName) >= 0, Entry.Rect);
+		}
+	}
+
+	for (int32 OtherIndex = 0; OtherIndex < AllHeightmaps.Num(); ++OtherIndex)
+	{
+		if (OtherIndex == HeightmapIndex) continue;
+		const FLandscapeMeshHeightmap& Other = AllHeightmaps[OtherIndex];
+		ConsiderSource(Other.Priority, OtherIndex >= HeightmapIndex, Other.Rect);
+	}
+
+	if (CoveringRects.IsEmpty()) return Covered;
+
+	const int32 Width = Heightmap.Width;
+	const int32 Height = Heightmap.Height;
+	double OriginX = 0.0, StepX = 0.0, OriginY = 0.0, StepY = 0.0;
+	if (ComputeLandscapeGridStep(Heightmap.SourceCoordinates, Width, Height, GlobalCoordinates, OriginX, StepX, OriginY, StepY))
+	{
+		for (const FVector4d& Rect : CoveringRects)
+		{
+			const double FxA = (Rect[0] - OriginX) / StepX - 0.5;
+			const double FxB = (Rect[1] - OriginX) / StepX - 0.5;
+			const double FyA = (Rect[2] - OriginY) / StepY - 0.5;
+			const double FyB = (Rect[3] - OriginY) / StepY - 0.5;
+			const int32 iMin = FMath::Max(0, FMath::CeilToInt(FMath::Min(FxA, FxB) - 1e-6));
+			const int32 iMax = FMath::Min(Width - 1, FMath::FloorToInt(FMath::Max(FxA, FxB) + 1e-6));
+			const int32 jMin = FMath::Max(0, FMath::CeilToInt(FMath::Min(FyA, FyB) - 1e-6));
+			const int32 jMax = FMath::Min(Height - 1, FMath::FloorToInt(FMath::Max(FyA, FyB) + 1e-6));
+			if (iMin > iMax || jMin > jMax) continue;
+			for (int32 j = jMin; j <= jMax; ++j)
+			{
+				const int32 RowOffset = j * Width;
+				for (int32 i = iMin; i <= iMax; ++i)
+				{
+					Covered[RowOffset + i] = true;
+				}
+			}
+		}
+		return Covered;
+	}
+
 	for (int32 Index = 0; Index < Points.Num(); ++Index)
 	{
 		const FVector2D Point2D = GetRectPoint(GlobalCoordinates, Points[Index]);
-		Grid.bCovered[Index] =
-			IsPointCoveredByHigherOrEqualPriority(Point2D, Grid.Heightmap.Priority, this) ||
-			IsCoveredBySiblingHeightmap(Siblings, HeightmapIndex, Point2D);
+		for (const FVector4d& Rect : CoveringRects)
+		{
+			if (Point2D.X >= Rect[0] && Point2D.X <= Rect[1] &&
+				Point2D.Y >= Rect[2] && Point2D.Y <= Rect[3])
+			{
+				Covered[Index] = true;
+				break;
+			}
+		}
 	}
+	return Covered;
+}
+
+bool ALandscapeMesh::HasCoverageChanged(const TWeakObjectPtr<ALandscapeMesh>& WeakThis)
+{
+	TArray<FLandscapeMeshHeightmap> LocalHeightmaps;
+	TArray<TBitArray<>> LocalCoverage;
+	{
+		FGCScopeGuard GCScope;
+		ALandscapeMesh* StrongThis = WeakThis.Get();
+		if (!IsValid(StrongThis)) return false;
+		FScopeLock Lock(&StrongThis->HeightmapsLock);
+		LocalHeightmaps = StrongThis->Heightmaps;
+		LocalCoverage = StrongThis->BuiltCoverage;
+	}
+	if (LocalHeightmaps.Num() != LocalCoverage.Num()) return true;
+
+	TWeakObjectPtr<UGlobalCoordinates> WeakCoords;
+	FName SelfName = NAME_None;
+	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &WeakCoords, &SelfName]() {
+		ALandscapeMesh* StrongThis = WeakThis.Get();
+		if (!IsValid(StrongThis)) return false;
+		WeakCoords = ALevelCoordinates::GetGlobalCoordinatesFor(StrongThis, false).Get();
+		SelfName = StrongThis->GetFName();
+		return true;
+	})) return false;
+
+	FGCScopeGuard GCScope;
+	const UGlobalCoordinates* GlobalCoordinates = WeakCoords.Get();
+	for (int32 Index = 0; Index < LocalHeightmaps.Num(); ++Index)
+	{
+		if (ComputeCoverage(Index, LocalHeightmaps, GlobalCoordinates, WeakThis, SelfName) != LocalCoverage[Index]) return true;
+	}
+	return false;
 }
 
 void ALandscapeMesh::BuildGridForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGrid& Grid, const FTransform& WorldToMesh, EGridSplitDirection SplitDirection)
@@ -476,6 +666,7 @@ void ALandscapeMesh::BuildGridForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGr
 
 	const int32 Width = Grid.Heightmap.Width;
 	const int32 Height = Grid.Heightmap.Height;
+	const TArray<FVector>& Points = Grid.Heightmap.Points;
 
 	for (int32 j = 0; j < Height - 1; ++j)
 	{
@@ -486,7 +677,7 @@ void ALandscapeMesh::BuildGridForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGr
 			int32 BottomLeft = i + (j + 1) * Width;
 			int32 BottomRight = (i + 1) + (j + 1) * Width;
 
-			bool bSkipQuad = Grid.bCovered[TopLeft] || Grid.bCovered[TopRight] || Grid.bCovered[BottomLeft] || Grid.bCovered[BottomRight];
+			bool bSkipQuad = Grid.Covered[TopLeft] || Grid.Covered[TopRight] || Grid.Covered[BottomLeft] || Grid.Covered[BottomRight];
 			Grid.QuadSkipped[i + j * (Width - 1)] = bSkipQuad;
 
 			if (bSkipQuad) continue;
@@ -536,7 +727,9 @@ void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshG
 
 	auto IsInnerCutout = [&](int32 qi, int32 qj) -> bool
 	{
-		return qi >= 0 && qi < Width - 1 && qj >= 0 && qj < Height - 1 && Grid.QuadSkipped[qi + qj * (Width - 1)];
+		if (qi < 0 || qi >= Width - 1 || qj < 0 || qj >= Height - 1) return false;
+		const int32 TL = qi + qj * Width;
+		return Grid.Covered[TL] || Grid.Covered[TL + 1] || Grid.Covered[TL + Width] || Grid.Covered[TL + Width + 1];
 	};
 
 	struct FBoundaryEdge { int32 VaGrid; int32 VbGrid; };
@@ -671,7 +864,7 @@ void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshG
 	}
 }
 
-void ALandscapeMesh::FillGapsWithCDT(FDynamicMesh3& Mesh, const FTransform& WorldToMesh, const TArray<FLandscapeMeshHeightmap>& AllHeightmaps, const UGlobalCoordinates* GlobalCoordinates)
+void ALandscapeMesh::FillGapsWithCDT(FDynamicMesh3& Mesh, const FTransform& WorldToMesh, const TArray<FLandscapeMeshHeightmap>& AllHeightmaps, const UGlobalCoordinates* GlobalCoordinates, const TWeakObjectPtr<ALandscapeMesh>& SelfWeak, FName SelfName, const FString& ActorLabel)
 {
 	if (Mesh.TriangleCount() == 0) return;
 
@@ -722,12 +915,12 @@ void ALandscapeMesh::FillGapsWithCDT(FDynamicMesh3& Mesh, const FTransform& Worl
 	{
 		const FVector3d Centroid = (Mesh.GetVertex(T.A) + Mesh.GetVertex(T.B) + Mesh.GetVertex(T.C)) / 3.0;
 		const FVector World = WorldToMesh.InverseTransformPosition(Centroid);
-		return !IsPointCoveredByHigherOrEqualPriority(GetRectPoint(GlobalCoordinates, World), MinPriority, this);
+		return !IsPointCoveredByHigherOrEqualPriority(GetRectPoint(GlobalCoordinates, World), MinPriority, SelfWeak, SelfName);
 	});
 
 	if (!bCDTSuccess)
 	{
-		UE_LOG(LogLandscapeCombinator, Warning, TEXT("Constrained Delaunay triangulation failed in %s, the gaps between heightmaps are not filled."), *GetActorNameOrLabel());
+		UE_LOG(LogLandscapeCombinator, Warning, TEXT("Constrained Delaunay triangulation failed in %s, the gaps between heightmaps are not filled."), *ActorLabel);
 		return;
 	}
 
@@ -756,15 +949,25 @@ bool ALandscapeMesh::RegenerateMesh(double SplitNormalsAngle, EGridSplitDirectio
 
 bool ALandscapeMesh::RegenerateMesh(const FLastMeshSettings& InSettings)
 {
+	return RegenerateMesh(this, InSettings);
+}
+
+bool ALandscapeMesh::RegenerateMesh(const TWeakObjectPtr<ALandscapeMesh>& WeakThis, const FLastMeshSettings& InSettings)
+{
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
-	TWeakObjectPtr<ALandscapeMesh> WeakThis(this);
+	FLastMeshSettings Settings = InSettings;
+	Settings.bValid = true;
+
 	TArray<FLandscapeMeshHeightmap> LocalHeightmaps;
 	int64 ThisGeneration = 0;
 	{
-		FScopeLock Lock(&HeightmapsLock);
-		LocalHeightmaps = Heightmaps;
-		ThisGeneration = MeshGenerationCounter.Increment();
+		FGCScopeGuard GCScope;
+		ALandscapeMesh* StrongThis = WeakThis.Get();
+		if (!IsValid(StrongThis)) return false;
+		FScopeLock Lock(&StrongThis->HeightmapsLock);
+		LocalHeightmaps = StrongThis->Heightmaps;
+		ThisGeneration = StrongThis->MeshGenerationCounter.Increment();
 	}
 
 	if (LocalHeightmaps.IsEmpty() ||
@@ -774,22 +977,28 @@ bool ALandscapeMesh::RegenerateMesh(const FLastMeshSettings& InSettings)
 		return false;
 	}
 
-	FLastMeshSettings Settings = InSettings;
-	Settings.bValid = true;
 	{
-		FScopeLock Lock(&HeightmapsLock);
-		LastSettings = Settings;
+		FGCScopeGuard GCScope;
+		ALandscapeMesh* StrongThis = WeakThis.Get();
+		if (!IsValid(StrongThis)) return false;
+		FScopeLock Lock(&StrongThis->HeightmapsLock);
+		StrongThis->LastSettings = Settings;
 	}
 
 	const bool bMultiHeightmap = LocalHeightmaps.Num() > 1;
 	if (bMultiHeightmap) Settings.ApronLength = 0;
 
 	FTransform WorldToMesh;
-	UGlobalCoordinates* GlobalCoordinates = nullptr;
+	TWeakObjectPtr<UGlobalCoordinates> WeakCoords;
+	FName SelfName = NAME_None;
+	FString ActorLabel;
 	bool bGotTransform = Concurrency::RunOnGameThreadAndWait([&]() {
 		if (!WeakThis.IsValid() || !IsValid(WeakThis->MeshComponent)) return false;
-		GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(WeakThis.Get(), false);
-		if (UGlobalCoordinates::IsSphere(GlobalCoordinates))
+		UGlobalCoordinates* Coords = ALevelCoordinates::GetGlobalCoordinatesFor(WeakThis.Get(), false).Get();
+		WeakCoords = Coords;
+		SelfName = WeakThis->GetFName();
+		ActorLabel = WeakThis->GetActorNameOrLabel();
+		if (UGlobalCoordinates::IsSphere(Coords))
 		{
 			FVector2D Center(0, 0);
 			for (const FLandscapeMeshHeightmap& Heightmap : LocalHeightmaps)
@@ -797,9 +1006,9 @@ bool ALandscapeMesh::RegenerateMesh(const FLastMeshSettings& InSettings)
 				Center += FVector2D(Heightmap.Rect[0] + Heightmap.Rect[1], Heightmap.Rect[2] + Heightmap.Rect[3]) / 2;
 			}
 			Center /= LocalHeightmaps.Num();
-			const FVector NewLocation = GlobalCoordinates->ToWorld(Center.X, Center.Y);
+			const FVector NewLocation = Coords->ToWorld(Center.X, Center.Y);
 			if (WeakThis->GetWorld()->IsGameWorld()) WeakThis->MeshComponent->SetMobility(EComponentMobility::Movable);
-			WeakThis->SetActorLocationAndRotation(NewLocation, GlobalCoordinates->Alignment(NewLocation));
+			WeakThis->SetActorLocationAndRotation(NewLocation, Coords->Alignment(NewLocation));
 		}
 		WorldToMesh = WeakThis->MeshComponent->GetComponentTransform().Inverse();
 		return true;
@@ -807,47 +1016,35 @@ bool ALandscapeMesh::RegenerateMesh(const FLastMeshSettings& InSettings)
 	if (!bGotTransform) return false;
 
 	FDynamicMesh3 NewMesh;
+	TArray<TBitArray<>> Coverage;
 
-	for (int32 HeightmapIndex = 0; HeightmapIndex < LocalHeightmaps.Num(); ++HeightmapIndex)
 	{
-		FLandscapeMeshGrid Grid(LocalHeightmaps[HeightmapIndex]);
-		ComputeCoverage(Grid, HeightmapIndex, LocalHeightmaps, GlobalCoordinates);
-		BuildGridForHeightmap(NewMesh, Grid, WorldToMesh, Settings.SplitDirection);
-		BuildApronForHeightmap(NewMesh, Grid, WorldToMesh, Settings, GlobalCoordinates);
-	}
+		FGCScopeGuard GCScope;
+		const UGlobalCoordinates* GlobalCoordinates = WeakCoords.Get();
+		for (int32 HeightmapIndex = 0; HeightmapIndex < LocalHeightmaps.Num(); ++HeightmapIndex)
+		{
+			FLandscapeMeshGrid Grid(LocalHeightmaps[HeightmapIndex]);
+			Grid.Covered = Coverage.Add_GetRef(ComputeCoverage(HeightmapIndex, LocalHeightmaps, GlobalCoordinates, WeakThis, SelfName));
+			BuildGridForHeightmap(NewMesh, Grid, WorldToMesh, Settings.SplitDirection);
+			BuildApronForHeightmap(NewMesh, Grid, WorldToMesh, Settings, GlobalCoordinates);
+		}
 
-	if (bMultiHeightmap) FillGapsWithCDT(NewMesh, WorldToMesh, LocalHeightmaps, GlobalCoordinates);
-
-	ALandscapeMesh* StrongThis = WeakThis.Get();
-	if (!IsValid(StrongThis) || !IsValid(StrongThis->MeshComponent) || !IsValid(StrongThis->MeshComponent->GetDynamicMesh()))
-	{
-		LCReporter::ShowError(LOCTEXT("MeshComponentError", "Dynamic mesh is not valid"));
-		return false;
+		if (bMultiHeightmap) FillGapsWithCDT(NewMesh, WorldToMesh, LocalHeightmaps, GlobalCoordinates, WeakThis, SelfName, ActorLabel);
 	}
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ALandscapeMesh::RegenerateMesh::ComputeSplitNormals");
-
-		TStrongObjectPtr<UDynamicMesh> ScratchMesh;
-		bool bAllocated = Concurrency::RunOnGameThreadAndWait([&ScratchMesh]() {
-			ScratchMesh.Reset(NewObject<UDynamicMesh>());
-			return ScratchMesh.IsValid();
-		});
-		if (!bAllocated) return false;
-		if (!ScratchMesh.IsValid()) return false;
-
-		ScratchMesh->GetMeshRef() = MoveTemp(NewMesh);
-		UGeometryScriptLibrary_MeshNormalsFunctions::ComputeSplitNormals(
-			ScratchMesh.Get(), FGeometryScriptSplitNormalsOptions(), FGeometryScriptCalculateNormalsOptions()
-		);
-		NewMesh = MoveTemp(ScratchMesh->GetMeshRef());
-		Concurrency::RunOnGameThreadAndWait([&ScratchMesh]() { ScratchMesh.Reset(); return true; });
+		NewMesh.EnableAttributes();
+		FDynamicMeshNormalOverlay* NormalOverlay = NewMesh.Attributes()->PrimaryNormals();
+		FMeshNormals::InitializeOverlayTopologyFromOpeningAngle(&NewMesh, NormalOverlay, Settings.SplitNormalsAngle > 0.0 ? Settings.SplitNormalsAngle : 15.0);
+		FMeshNormals::QuickRecomputeOverlayNormals(NewMesh);
 	}
 
 	TSharedPtr<FDynamicMesh3, ESPMode::ThreadSafe> NewMeshPtr =
 		MakeShared<FDynamicMesh3, ESPMode::ThreadSafe>(MoveTemp(NewMesh));
 
-	bool bCommitted = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, NewMeshPtr, ThisGeneration]()
+	bool bSuperseded = false;
+	bool bCommitted = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, NewMeshPtr, Coverage = MoveTemp(Coverage), ThisGeneration, &bSuperseded]() mutable
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ALandscapeMesh::RegenerateMesh::CommitMeshOnGameThread");
 
@@ -856,45 +1053,55 @@ bool ALandscapeMesh::RegenerateMesh(const FLastMeshSettings& InSettings)
 			return false;
 
 		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration)
+		{
+			bSuperseded = true;
 			return false;
+		}
 
 		StrongThis->Modify();
 		StrongThis->MeshComponent->Modify();
-		StrongThis->MeshComponent->GetDynamicMesh()->GetMeshRef() = MoveTemp(*NewMeshPtr);
-		StrongThis->MeshComponent->NotifyMeshUpdated();
+		StrongThis->bHasCookedCollisionThisSession = true;
+		{
+			FScopeLock Lock(&StrongThis->HeightmapsLock);
+			StrongThis->BuiltCoverage = MoveTemp(Coverage);
+		}
+		Swap(StrongThis->MeshComponent->GetDynamicMesh()->GetMeshRef(), *NewMeshPtr);
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE_STR("ALandscapeMesh::RegenerateMesh::NotifyMeshUpdated");
+			StrongThis->MeshComponent->NotifyMeshUpdated();
+		}
 		StrongThis->MeshComponent->MarkPackageDirty();
 
 		return true;
 	});
 
-	if (!bCommitted) return MeshGenerationCounter.GetValue() != ThisGeneration;
+	if (!bCommitted) return bSuperseded;
 
-	bHasCookedCollisionThisSession = true;
-	if (!CookCollisionFromCurrentMesh()) return MeshGenerationCounter.GetValue() != ThisGeneration;
-	return true;
+	return CookCollisionFromCurrentMesh(WeakThis);
 }
 
 void ALandscapeMesh::Unregister(ALandscapeMesh* Mesh, bool bRestoreCropped)
 {
+	const TWeakObjectPtr<ALandscapeMesh> WeakMesh(Mesh);
 	TArray<FRegisteredHeightmap> Removed;
 	TArray<TWeakObjectPtr<ALandscapeMesh>> ToRestore;
 
 	{
 		FScopeLock Lock(&RegistryLock);
 
-		if (IsValid(Mesh))
+		if (Mesh)
 		{
 			for (const FRegisteredHeightmap& Entry : GRegisteredHeightmaps)
 			{
-				if (Entry.Mesh.Get() == Mesh) Removed.Add(Entry);
+				if (Entry.Mesh.HasSameIndexAndSerialNumber(WeakMesh)) Removed.Add(Entry);
 			}
 		}
 
-		GRegisteredHeightmaps.RemoveAll([Mesh](const FRegisteredHeightmap& Entry) {
-			return !Entry.Mesh.IsValid() || Entry.Mesh.Get() == Mesh;
+		GRegisteredHeightmaps.RemoveAll([&WeakMesh](const FRegisteredHeightmap& Entry) {
+			return !Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(WeakMesh);
 		});
 
-		if (bRestoreCropped) CollectMeshesCroppedBy(Removed, Mesh, ToRestore);
+		if (bRestoreCropped) CollectMeshesCroppedBy(Removed, WeakMesh, ToRestore);
 	}
 
 	if (!ToRestore.IsEmpty()) RegenerateWithOwnSettings(ToRestore, FLastMeshSettings(), true);

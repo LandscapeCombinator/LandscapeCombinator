@@ -106,6 +106,10 @@ public:
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner", meta = (DisplayPriority = "13"))
 	int HeightmapPriority = 0;
 
+	/* Depth of the terrain where the altitude is exactly 0, in cm: many sources give no depth to the sea, which would leave its floor at the surface */
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner", meta = (ClampMin = "0", DisplayPriority = "13"))
+	double UnknownSeaDepth = 0;
+
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner", meta = (DisplayPriority = "14"))
 	/* How each grid quad is split into two triangles. */
 	EGridSplitDirection GridSplitDirection = EGridSplitDirection::Checkerboard;
