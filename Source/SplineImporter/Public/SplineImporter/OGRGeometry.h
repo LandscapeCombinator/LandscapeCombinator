@@ -151,7 +151,7 @@ public:
 	bool ApplyMaskToMaterial();
 
 protected:
-	virtual void SetOverpassShortQuery() override;
+	virtual bool ImportsAreas() const override { return true; }
 
 	void HideGeometryPreview();
 	OGRGeometry* CloneProjectedGeometry(UGlobalCoordinates* GlobalCoordinates) const;

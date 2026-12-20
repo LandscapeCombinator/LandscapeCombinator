@@ -27,6 +27,7 @@ UENUM(BlueprintType)
 enum class EVectorSource: uint8 {
 	OSM_Roads,
 	OSM_Rivers,
+	OSM_Streams,
 	OSM_Buildings,
 	OSM_Forests,
 	OSM_Beaches,
@@ -61,6 +62,7 @@ enum class ERasterMatch: uint8 {
 	ValueRange,
 	Color
 };
+
 
 UCLASS()
 class SPLINEIMPORTER_API AGDALImporter : public AActor, public ILCGenerator
@@ -197,7 +199,7 @@ public:
 	virtual bool NeedsBoundingMethod() { return Source == EVectorSource::OverpassShortQuery || IsOverpassPreset() || Source == EVectorSource::LocalFile || IsRaster(); }
 
 #if WITH_EDITOR
-	virtual AActor* Duplicate(FName FromName, FName ToName) { return nullptr; };
+	virtual AActor* Duplicate(FName FromName, FName ToName) override;
 #endif
 
 protected:
@@ -218,7 +220,8 @@ protected:
 	/* Local files only: gets the WGS84 crop bounds {South, West, North, East}. Returns false (with a warning if the bounds are unavailable) when the file must be imported without cropping. */
 	bool GetLocalFileCropBounds(double (&Bounds)[4]);
 
-	virtual void SetOverpassShortQuery();
+	void SetOverpassShortQuery();
+	virtual bool ImportsAreas() const { return false; }
 
 	// Shows an error and returns true if the dataset had features, but all were already handled
 	bool ReportAllFeaturesHandled(bool bHadHandledFeatures);

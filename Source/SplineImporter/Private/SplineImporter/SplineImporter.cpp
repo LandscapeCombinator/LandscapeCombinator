@@ -2,7 +2,6 @@
 
 #include "SplineImporter/SplineImporter.h"
 #include "SplineImporter/LogSplineImporter.h"
-#include "GDALInterface/Overpass.h"
 #include "LandscapeUtils/LandscapeUtils.h"
 #include "GDALInterface/GDALInterface.h"
 #include "OSMUserData/OSMUserData.h"
@@ -60,68 +59,6 @@ namespace
 			Points[i].LeaveTangent  = Dir * Out.Size();
 		}
 	}
-}
-
-void ASplineImporter::SetOverpassShortQuery()
-{
-	if (Source == EVectorSource::OSM_Roads)
-	{
-		OverpassShortQuery = "way[\"highway\"][\"highway\"!~\"path\"][\"highway\"!~\"track\"][\"highway\"!~\"footway\"][\"service\"!~\"driveway\"];";
-	}
-	else if (Source == EVectorSource::OSM_Buildings)
-	{
-		OverpassShortQuery = "way[\"building\"];";
-	}
-	else if (Source == EVectorSource::OSM_Rivers)
-	{
-		OverpassShortQuery = "way[\"waterway\"=\"river\"];";
-	}
-	else if (Source == EVectorSource::OSM_Forests)
-	{
-		OverpassShortQuery = "way[\"landuse\"=\"forest\"];way[\"natural\"=\"wood\"];";
-	}
-	else if (Source == EVectorSource::OSM_Beaches)
-	{
-		OverpassShortQuery = "way[\"natural\"=\"beach\"];";
-	}
-	else if (Source == EVectorSource::OSM_Parks)
-	{
-		OverpassShortQuery = "way[\"leisure\"=\"park\"];";
-	}
-	else if (Source == EVectorSource::OSM_SkiSlopes)
-	{
-		OverpassShortQuery = "way[\"piste:type\"=\"downhill\"][!\"area\"];";
-	}
-	else if (Source == EVectorSource::OSM_Grass)
-	{
-		OverpassShortQuery = "way[\"landuse\"=\"grass\"];way[\"natural\"=\"grassland\"];";
-	}
-	else if (Source == EVectorSource::OSM_Farmland)
-	{
-		OverpassShortQuery = "way[\"landuse\"=\"farmland\"];";
-	}
-	else if (Source == EVectorSource::OSM_Orchards)
-	{
-		OverpassShortQuery = "way[\"landuse\"=\"orchard\"];";
-	}
-	else if (Source == EVectorSource::OSM_Vineyards)
-	{
-		OverpassShortQuery = "way[\"landuse\"=\"vineyard\"];";
-	}
-	else if (Source == EVectorSource::OSM_Meadows)
-	{
-		OverpassShortQuery = "way[\"landuse\"=\"meadow\"];";
-	}
-	else if (Source == EVectorSource::OSM_Water)
-	{
-		OverpassShortQuery = "way[\"natural\"=\"water\"];";
-	}
-	else if (Source == EVectorSource::OSM_Wetlands)
-	{
-		OverpassShortQuery = "way[\"natural\"=\"wetland\"];";
-	}
-
-	Super::SetOverpassShortQuery();
 }
 
 bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
@@ -979,30 +916,13 @@ void ASplineImporter::AddLandscapeSplines(
 
 AActor *ASplineImporter::Duplicate(FName FromName, FName ToName)
 {
-	if (ASplineImporter *NewSplineImporter =
-		Cast<ASplineImporter>(GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(this)))
-	{
-		NewSplineImporter->ActorsOrLandscapesToPlaceSplinesSelection.ActorTag =
-			ULCBlueprintLibrary::ReplaceName(
-				ActorsOrLandscapesToPlaceSplinesSelection.ActorTag,
-				FromName,
-				ToName
-			);
-		NewSplineImporter->BoundingZone.ActorSelection.ActorTag =
-			ULCBlueprintLibrary::ReplaceName(
-				BoundingZone.ActorSelection.ActorTag,
-				FromName,
-				ToName
-			);
-		NewSplineImporter->SplinesTag = ULCBlueprintLibrary::ReplaceName(SplinesTag, FromName, ToName);
-		NewSplineImporter->SplineComponentsTag = ULCBlueprintLibrary::ReplaceName(SplineComponentsTag, FromName, ToName);
-		return NewSplineImporter;
-	}
-	else
-	{
-		LCReporter::ShowError(LOCTEXT("ASplineImporter::DuplicateActor", "Failed to duplicate actor."));
-		return nullptr;
-	}
+	ASplineImporter* NewSplineImporter = Cast<ASplineImporter>(Super::Duplicate(FromName, ToName));
+	if (!NewSplineImporter) return nullptr;
+
+	NewSplineImporter->ActorsOrLandscapesToPlaceSplinesSelection.ActorTag = ULCBlueprintLibrary::ReplaceName(ActorsOrLandscapesToPlaceSplinesSelection.ActorTag, FromName, ToName);
+	NewSplineImporter->SplinesTag = ULCBlueprintLibrary::ReplaceName(SplinesTag, FromName, ToName);
+	NewSplineImporter->SplineComponentsTag = ULCBlueprintLibrary::ReplaceName(SplineComponentsTag, FromName, ToName);
+	return NewSplineImporter;
 }
 
 #endif

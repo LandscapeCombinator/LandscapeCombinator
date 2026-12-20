@@ -204,8 +204,6 @@ protected:
 		double &OutX, double &OutY
 	);
 
-	virtual void SetOverpassShortQuery() override;
-
 	bool GenerateRegularSplines(
 		bool bIsUserInitiated,
 		FName SpawnedActorsPathOverride,

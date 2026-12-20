@@ -5,11 +5,11 @@
 #include "GDALInterface/Overpass.h"
 #include "FileDownloader/Download.h"
 #include "ImageDownloader/Directories.h"
-#include "LandscapeUtils/LandscapeUtils.h"
 #include "GDALInterface/GDALInterface.h"
 #include "OSMUserData/OSMUserData.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
+#include "LCCommon/LCBlueprintLibrary.h"
 
 #include "LandscapeSplineActor.h"
 #include "ILandscapeSplineInterface.h"
@@ -49,6 +49,67 @@ AGDALImporter::AGDALImporter()
 
 void AGDALImporter::SetOverpassShortQuery()
 {
+	if (Source == EVectorSource::OSM_Roads)
+	{
+		OverpassShortQuery = "way[\"highway\"~\"^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link)$\"][\"service\"!~\"driveway\"][\"tunnel\"!~\"^(yes|building_passage|avalanche_protector)$\"][\"covered\"!=\"yes\"];";
+	}
+	else if (Source == EVectorSource::OSM_Buildings)
+	{
+		OverpassShortQuery = "nwr[\"building\"];";
+	}
+	else if (Source == EVectorSource::OSM_Rivers)
+	{
+		OverpassShortQuery = "way[\"waterway\"=\"river\"];";
+	}
+	else if (Source == EVectorSource::OSM_Streams)
+	{
+		OverpassShortQuery = "way[\"waterway\"~\"^(stream|ditch|drain)$\"][!\"tunnel\"][\"covered\"!=\"yes\"][\"layer\"!~\"-\"];";
+	}
+	else if (Source == EVectorSource::OSM_Forests)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"forest\"];nwr[\"natural\"=\"wood\"];";
+	}
+	else if (Source == EVectorSource::OSM_Beaches)
+	{
+		OverpassShortQuery = "nwr[\"natural\"=\"beach\"];";
+	}
+	else if (Source == EVectorSource::OSM_Parks)
+	{
+		OverpassShortQuery = "nwr[\"leisure\"=\"park\"];";
+	}
+	else if (Source == EVectorSource::OSM_SkiSlopes)
+	{
+		OverpassShortQuery = ImportsAreas() ? "nwr[\"piste:type\"=\"downhill\"][\"area\"];" : "way[\"piste:type\"=\"downhill\"][!\"area\"];";
+	}
+	else if (Source == EVectorSource::OSM_Grass)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"grass\"];nwr[\"natural\"=\"grassland\"];";
+	}
+	else if (Source == EVectorSource::OSM_Farmland)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"farmland\"];";
+	}
+	else if (Source == EVectorSource::OSM_Orchards)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"orchard\"];";
+	}
+	else if (Source == EVectorSource::OSM_Vineyards)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"vineyard\"];";
+	}
+	else if (Source == EVectorSource::OSM_Meadows)
+	{
+		OverpassShortQuery = "nwr[\"landuse\"=\"meadow\"];";
+	}
+	else if (Source == EVectorSource::OSM_Water)
+	{
+		OverpassShortQuery = "nwr[\"natural\"=\"water\"];";
+	}
+	else if (Source == EVectorSource::OSM_Wetlands)
+	{
+		OverpassShortQuery = "nwr[\"natural\"=\"wetland\"];";
+	}
+
 	if (IsOverpassPreset()) OverpassShortQueryPreset = OverpassShortQuery;
 }
 
@@ -58,6 +119,7 @@ bool AGDALImporter::IsOverpassPreset()
 		Source == EVectorSource::OSM_Roads ||
 		Source == EVectorSource::OSM_Buildings ||
 		Source == EVectorSource::OSM_Rivers ||
+		Source == EVectorSource::OSM_Streams ||
 		Source == EVectorSource::OSM_Forests ||
 		Source == EVectorSource::OSM_Beaches ||
 		Source == EVectorSource::OSM_Parks ||
@@ -281,6 +343,19 @@ GDALDataset* AGDALImporter::LoadGDALDataset(bool bIsUserInitiated)
 }
 
 #if WITH_EDITOR
+
+AActor* AGDALImporter::Duplicate(FName FromName, FName ToName)
+{
+	AGDALImporter* NewImporter = Cast<AGDALImporter>(ILCGenerator::Duplicate(FromName, ToName));
+	if (!NewImporter)
+	{
+		LCReporter::ShowError(LOCTEXT("AGDALImporter::Duplicate", "Failed to duplicate actor."));
+		return nullptr;
+	}
+	NewImporter->BoundingZone.ActorSelection.ActorTag = ULCBlueprintLibrary::ReplaceName(BoundingZone.ActorSelection.ActorTag, FromName, ToName);
+	return NewImporter;
+}
+
 
 void AGDALImporter::PostEditChangeProperty(FPropertyChangedEvent& Event)
 {

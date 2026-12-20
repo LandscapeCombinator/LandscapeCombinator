@@ -71,68 +71,6 @@ AOGRGeometry::AOGRGeometry()
 	PreviewDecal->SetSortOrder(100);
 }
 
-void AOGRGeometry::SetOverpassShortQuery()
-{
-	if (Source == EVectorSource::OSM_Roads)
-	{
-		OverpassShortQuery = "way[\"highway\"][\"highway\"!~\"path\"][\"highway\"!~\"track\"][\"highway\"!~\"footway\"][\"service\"!~\"driveway\"];";
-	}
-	else if (Source == EVectorSource::OSM_Buildings)
-	{
-		OverpassShortQuery = "nwr[\"building\"];";
-	}
-	else if (Source == EVectorSource::OSM_Rivers)
-	{
-		OverpassShortQuery = "way[\"waterway\"=\"river\"];";
-	}
-	else if (Source == EVectorSource::OSM_Forests)
-	{
-		OverpassShortQuery = "nwr[\"landuse\"=\"forest\"];nwr[\"natural\"=\"wood\"];";
-	}
-	else if (Source == EVectorSource::OSM_Beaches)
-	{
-		OverpassShortQuery = "nwr[\"natural\"=\"beach\"];";
-	}
-	else if (Source == EVectorSource::OSM_Parks)
-	{
-		OverpassShortQuery = "nwr[\"leisure\"=\"park\"];";
-	}
-	else if (Source == EVectorSource::OSM_SkiSlopes)
-	{
-		OverpassShortQuery = "nwr[\"piste:type\"=\"downhill\"][\"area\"];";
-	}
-	else if (Source == EVectorSource::OSM_Grass)
-	{
-		OverpassShortQuery = "nwr[\"landuse\"=\"grass\"];nwr[\"natural\"=\"grassland\"];";
-	}
-	else if (Source == EVectorSource::OSM_Farmland)
-	{
-		OverpassShortQuery = "nwr[\"landuse\"=\"farmland\"];";
-	}
-	else if (Source == EVectorSource::OSM_Orchards)
-	{
-		OverpassShortQuery = "nwr[\"landuse\"=\"orchard\"];";
-	}
-	else if (Source == EVectorSource::OSM_Vineyards)
-	{
-		OverpassShortQuery = "nwr[\"landuse\"=\"vineyard\"];";
-	}
-	else if (Source == EVectorSource::OSM_Meadows)
-	{
-		OverpassShortQuery = "nwr[\"landuse\"=\"meadow\"];";
-	}
-	else if (Source == EVectorSource::OSM_Water)
-	{
-		OverpassShortQuery = "nwr[\"natural\"=\"water\"];";
-	}
-	else if (Source == EVectorSource::OSM_Wetlands)
-	{
-		OverpassShortQuery = "nwr[\"natural\"=\"wetland\"];";
-	}
-
-	Super::SetOverpassShortQuery();
-}
-
 bool AOGRGeometry::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
 	TWeakObjectPtr<AOGRGeometry> WeakThis(this);
@@ -880,27 +818,13 @@ TSharedPtr<const FOGRArealIndex> AOGRGeometry::GetArealIndex() const
 
 AActor *AOGRGeometry::Duplicate(FName FromName, FName ToName)
 {
-	if (AOGRGeometry *NewOGRGeometry =
-		Cast<AOGRGeometry>(GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(this)))
-	{
-		NewOGRGeometry->BoundingZone.ActorSelection.ActorTag =
-			ULCBlueprintLibrary::ReplaceName(
-				BoundingZone.ActorSelection.ActorTag,
-				FromName,
-				ToName
-			);
-		NewOGRGeometry->AreaTag = ULCBlueprintLibrary::ReplaceName(AreaTag, FromName, ToName);
+	AOGRGeometry* NewOGRGeometry = Cast<AOGRGeometry>(Super::Duplicate(FromName, ToName));
+	if (!NewOGRGeometry) return nullptr;
 
-		NewOGRGeometry->RebuildGeometryFromSerialized();
-		NewOGRGeometry->UpdateGeometryPreview();
-
-		return NewOGRGeometry;
-	}
-	else
-	{
-		LCReporter::ShowError(LOCTEXT("AOGRGeometry::DuplicateActor", "Failed to duplicate actor."));
-		return nullptr;
-	}
+	NewOGRGeometry->AreaTag = ULCBlueprintLibrary::ReplaceName(AreaTag, FromName, ToName);
+	NewOGRGeometry->RebuildGeometryFromSerialized();
+	NewOGRGeometry->UpdateGeometryPreview();
+	return NewOGRGeometry;
 }
 
 void AOGRGeometry::PostEditChangeProperty(FPropertyChangedEvent& Event)
