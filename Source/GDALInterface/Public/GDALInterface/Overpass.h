@@ -7,5 +7,5 @@
 class GDALINTERFACE_API Overpass
 {
 public:
-	static FString QueryFromShortQuery(FString OverpassServer, double South, double West, double North, double East, FString ShortQuery);
+	static FString QueryFromShortQuery(const FString& OverpassServer, double South, double West, double North, double East, const FString& ShortQuery, bool bIncludeEnclosingAreas = false);
 };

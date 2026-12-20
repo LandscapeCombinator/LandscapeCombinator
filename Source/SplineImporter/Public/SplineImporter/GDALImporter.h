@@ -114,6 +114,12 @@ public:
 	)
 	FString OverpassShortQuery;
 
+	/* Also import the areas that contain the whole bounding zone without any point in it, such as a large lake around a small tile. Not for queries with nested statements. */
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source == EVectorSource::OverpassShortQuery || IsOverpassPreset()", EditConditionHides, DisplayPriority = "-1")
+	)
+	bool bIncludeEnclosingAreas = false;
+
 	UPROPERTY(AdvancedDisplay, VisibleAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (EditCondition = "IsOverpassPreset()", EditConditionHides, DisplayPriority = "-1")
 	)

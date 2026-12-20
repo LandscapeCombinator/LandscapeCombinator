@@ -185,7 +185,7 @@ GDALDataset* AGDALImporter::LoadGDALDatasetFromShortQuery(FString ShortQuery, bo
 	double South, West, North, East;
 	if (!GetBounds4326(South, West, North, East)) return nullptr;
 
-	return GDALInterface::LoadGDALVectorDatasetFromQuery(Overpass::QueryFromShortQuery(OverpassServer, South, West, North, East, ShortQuery), bIsUserInitiated);
+	return GDALInterface::LoadGDALVectorDatasetFromQuery(Overpass::QueryFromShortQuery(OverpassServer, South, West, North, East, ShortQuery, bIncludeEnclosingAreas), bIsUserInitiated);
 }
 
 bool AGDALImporter::GetWorldCoverRange(double& MinClass, double& MaxClass)
