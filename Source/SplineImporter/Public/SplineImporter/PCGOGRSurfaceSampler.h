@@ -64,6 +64,9 @@ public:
 	TArray<FName> SplinesTags;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Exclusion", meta = (PCG_Overridable))
+	TArray<FName> FilledSplinesTags;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Exclusion", meta = (PCG_Overridable))
 	FName SplineComponentsTag;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Performance", AdvancedDisplay, meta = (PCG_Overridable))
@@ -92,7 +95,7 @@ class FPCGOGRSurfaceSamplerElement : public IPCGElement
 protected:
 	virtual bool ExecuteInternal(FPCGContext* Context) const override;
 
-	virtual bool CanExecuteOnlyOnMainThread(FPCGContext* Context) const override { return true; }
+	virtual bool CanExecuteOnlyOnMainThread(FPCGContext* Context) const override;
 
 	virtual bool IsCacheable(const UPCGSettings* InSettings) const override { return false; }
 };

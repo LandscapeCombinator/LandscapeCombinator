@@ -19,6 +19,8 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "HAL/PlatformTime.h"
+#include "UObject/GarbageCollection.h"
+#include "GenericQuadTree.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(PCGOGRSurfaceSampler)
 
@@ -34,8 +36,18 @@ FPCGElementPtr UPCGOGRSurfaceSamplerSettings::CreateElement() const
 #if WITH_EDITOR
 void UPCGOGRSurfaceSamplerSettings::GetStaticTrackedKeys(FPCGSelectionKeyToSettingsMap& OutKeysToSettings, TArray<TObjectPtr<const UPCGGraph>>& OutVisitedGraphs) const
 {
-	if (ExclusionRadiusCm <= 0.0 || SplinesTags.IsEmpty()) return;
-	for (const FName& Tag : SplinesTags) OutKeysToSettings.FindOrAdd(FPCGSelectionKey(Tag)).Emplace(this, /*bCulling=*/false);
+	if (ExclusionRadiusCm <= 0.0 && FilledSplinesTags.IsEmpty()) return;
+	if (ExclusionRadiusCm > 0.0)
+	{
+		for (const FName& Tag : SplinesTags) OutKeysToSettings.FindOrAdd(FPCGSelectionKey(Tag)).Emplace(this, false);
+	}
+	for (const FName& Tag : FilledSplinesTags)
+	{
+		if (ExclusionRadiusCm <= 0.0 || !SplinesTags.Contains(Tag))
+		{
+			OutKeysToSettings.FindOrAdd(FPCGSelectionKey(Tag)).Emplace(this, false);
+		}
+	}
 }
 #endif
 
@@ -89,57 +101,184 @@ namespace LCOGRSampler
 		return true;
 	}
 
-	class FSplineExclusionIndex
+	class FSplineExclusion
 	{
 	public:
-		void Init(double InRadiusCm, double InCellSizeCm)
+		bool Init(
+			const FVector& InPlanetCenter,
+			double InBodyRadiusCm,
+			const FVector& CellDirection,
+			int32 NumCandidates,
+			TFunctionRef<FVector(int32)> GetCandidateWorldPos,
+			double InRadiusCm,
+			TArray<FVector2D>& OutCandidates2D)
 		{
-			Radius = InRadiusCm;
-			RadiusSq = InRadiusCm * InRadiusCm;
-			InvCell = 1.0 / FMath::Max(InCellSizeCm, 1.0);
-		}
+			Reset();
+			if (NumCandidates <= 0 || CellDirection.IsNearlyZero()) return false;
 
-		void AddSegment(const FVector& A, const FVector& B)
-		{
-			const int32 Id = Segments.Add({ A, B });
-			const FIntVector Lo = ToCell(A.ComponentMin(B) - FVector(Radius));
-			const FIntVector Hi = ToCell(A.ComponentMax(B) + FVector(Radius));
-			for (int32 Z = Lo.Z; Z <= Hi.Z; ++Z)
-				for (int32 Y = Lo.Y; Y <= Hi.Y; ++Y)
-					for (int32 X = Lo.X; X <= Hi.X; ++X)
-						Grid.FindOrAdd(FIntVector(X, Y, Z)).Add(Id);
-		}
+			PlanetCenter = InPlanetCenter;
+			BodyRadiusCm = InBodyRadiusCm;
+			Radius = FMath::Max(InRadiusCm, 0.0);
+			RadiusSq = Radius * Radius;
+			Up = CellDirection;
+			const FVector Ref = FMath::Abs(Up.Z) < 0.9 ? FVector::UpVector : FVector::RightVector;
+			Right = FVector::CrossProduct(Up, Ref).GetSafeNormal();
+			Forward = FVector::CrossProduct(Up, Right);
 
-		bool IsNear(const FVector& P) const
-		{
-			const TArray<int32>* Ids = Grid.Find(ToCell(P));
-			if (!Ids) return false;
-			for (const int32 Id : *Ids)
+			CandBounds2D = FBox2D(ForceInit);
+			OutCandidates2D.Reset(NumCandidates);
+			for (int32 i = 0; i < NumCandidates; ++i)
 			{
-				if (FMath::PointDistToSegmentSquared(P, Segments[Id].A, Segments[Id].B) <= RadiusSq) return true;
+				const FVector Radial = GetCandidateWorldPos(i) - PlanetCenter;
+				const FVector2D Q(FVector::DotProduct(Radial, Right), FVector::DotProduct(Radial, Forward));
+				OutCandidates2D.Add(Q);
+				CandBounds2D += Q;
 			}
-			return false;
+			if (!CandBounds2D.bIsValid) return false;
+
+			const FBox2D TreeBox = CandBounds2D.ExpandBy(1.0);
+			SegmentTree = MakeUnique<TQuadTree<int32>>(TreeBox, static_cast<float>(FMath::Max(2.0 * Radius, 200.0)));
+			return true;
+		}
+
+		void Reset()
+		{
+			Segments.Empty();
+			SegmentTree.Reset();
+			Polygons.Empty();
+			PolygonIndex.Reset();
+		}
+
+		bool IsEmpty() const { return Segments.IsEmpty() && Polygons.IsEmpty() && (!PolygonIndex.IsValid() || PolygonIndex->IsEmpty()); }
+
+		void AddSpline(
+			const FInterpCurveVector& PositionCurve,
+			const FTransform& Transform,
+			bool bClosedLoop,
+			bool bExcludeBorder,
+			bool bFillInterior,
+			double CurveStepCm)
+		{
+			const TArray<FInterpCurvePoint<FVector>>& Points = PositionCurve.Points;
+			const int32 N = Points.Num();
+			const bool bWantBorder = bExcludeBorder && Radius > 0.0;
+			if (N < 2 || (!bWantBorder && !bFillInterior)) return;
+
+			const int32 NumSpans = bClosedLoop ? N : (N - 1);
+			const double ScaleMax = Transform.GetScale3D().GetAbsMax();
+			TArray<FVector2D> PolyVerts;
+			if (bFillInterior) PolyVerts.Reserve(N);
+			bool bPolyValid = bFillInterior;
+
+			for (int32 i = 0; i < NumSpans; ++i)
+			{
+				const int32 j = (i + 1 < N) ? (i + 1) : 0;
+				const FVector W0 = Transform.TransformPosition(Points[i].OutVal);
+				const FVector W1 = Transform.TransformPosition(Points[j].OutVal);
+				const bool bLinear = Points[i].InterpMode == CIM_Linear;
+				const float T0 = Points[i].InVal;
+				const float T1 = (i + 1 < N)
+					? Points[j].InVal
+					: (PositionCurve.bIsLooped ? (T0 + PositionCurve.LoopKeyOffset) : T0);
+				const double Chord = FVector::Dist(W0, W1);
+				const double TangentBound = bLinear ? 0.0 : 0.25 * (Points[i].LeaveTangent.Size() + Points[j].ArriveTangent.Size()) * ScaleMax;
+				const double StepLen = bLinear ? 50000.0 : FMath::Max(CurveStepCm, 50.0);
+				const int32 Steps = (!bLinear && T1 <= T0)
+					? 1
+					: FMath::Clamp(FMath::CeilToInt(FMath::Max(Chord, TangentBound * 2.0) / StepLen), 1, 64);
+
+				FVector2D Prev;
+				bool bHavePrev = false;
+				for (int32 s = 0; s <= Steps; ++s)
+				{
+					const FVector W = (s == 0) ? W0 : ((s == Steps) ? W1 : (bLinear
+						? FMath::Lerp(W0, W1, double(s) / double(Steps))
+						: Transform.TransformPosition(PositionCurve.Eval(FMath::Lerp(T0, T1, float(s) / float(Steps)), FVector::ZeroVector))));
+					FVector2D Curr;
+					if (!ProjectTo2D(W, Curr))
+					{
+						bPolyValid = false;
+						bHavePrev = false;
+						continue;
+					}
+					if (s > 0 && bWantBorder && bHavePrev) AddSegment(Prev, Curr);
+					if (bPolyValid && s < Steps) PolyVerts.Add(Curr);
+					Prev = Curr;
+					bHavePrev = true;
+				}
+			}
+
+			if (bPolyValid && PolyVerts.Num() >= 3 && FBox2D(PolyVerts).Intersect(CandBounds2D))
+			{
+				Polygons.Add(MoveTemp(PolyVerts));
+			}
+		}
+
+		void FinalizeGrid()
+		{
+			if (!Polygons.IsEmpty()) PolygonIndex = FOGRArealIndex::Create(Polygons);
+			Polygons.Empty();
+		}
+
+		bool IsExcluded(const FVector2D& Q) const
+		{
+			if (!Segments.IsEmpty() && SegmentTree.IsValid())
+			{
+				TArray<int32, TInlineAllocator<32>> CandidateSegs;
+				SegmentTree->GetElements(FBox2D(Q, Q), CandidateSegs);
+				for (int32 SegId : CandidateSegs)
+				{
+					const FSegment2D& Seg = Segments[SegId];
+					if (FVector2D::DistSquared(Q, FMath::ClosestPointOnSegment2D(Q, Seg.A, Seg.B)) <= RadiusSq) return true;
+				}
+			}
+			return PolygonIndex.IsValid() && PolygonIndex->Contains(Q.X, Q.Y);
 		}
 
 	private:
-		struct FSegment { FVector A; FVector B; };
+		struct FSegment2D { FVector2D A; FVector2D B; };
 
-		FIntVector ToCell(const FVector& P) const
+		bool ProjectTo2D(const FVector& WorldPos, FVector2D& Out2D) const
 		{
-			return FIntVector(FMath::FloorToInt(P.X * InvCell), FMath::FloorToInt(P.Y * InvCell), FMath::FloorToInt(P.Z * InvCell));
+			const FVector Radial = WorldPos - PlanetCenter;
+			const double RadialSq = Radial.SizeSquared();
+			if (RadialSq < 1.0 || FVector::DotProduct(Radial, Up) <= 0.0) return false;
+			const double Scale = BodyRadiusCm / FMath::Sqrt(RadialSq);
+			Out2D.X = FVector::DotProduct(Radial, Right) * Scale;
+			Out2D.Y = FVector::DotProduct(Radial, Forward) * Scale;
+			return true;
 		}
 
+		void AddSegment(const FVector2D& A, const FVector2D& B)
+		{
+			const FBox2D TreeBox = SegmentTree->GetTreeBox();
+			FBox2D SegBox(A.ComponentMin(B) - FVector2D(Radius), A.ComponentMax(B) + FVector2D(Radius));
+			if (!SegBox.Intersect(TreeBox)) return;
+			SegBox.Min = SegBox.Min.ComponentMax(TreeBox.Min);
+			SegBox.Max = SegBox.Max.ComponentMin(TreeBox.Max);
+			const int32 SegId = Segments.Add({ A, B });
+			SegmentTree->Insert(SegId, SegBox);
+		}
+
+		FVector PlanetCenter = FVector::ZeroVector;
+		FVector Up = FVector::UpVector;
+		FVector Right = FVector::RightVector;
+		FVector Forward = FVector::ForwardVector;
+		double BodyRadiusCm = 637100000.0;
 		double Radius = 0.0;
 		double RadiusSq = 0.0;
-		double InvCell = 1.0;
-		TArray<FSegment> Segments;
-		TMap<FIntVector, TArray<int32>> Grid;
+		FBox2D CandBounds2D = FBox2D(ForceInit);
+		TArray<FSegment2D> Segments;
+		TUniquePtr<TQuadTree<int32>> SegmentTree;
+		TArray<TArray<FVector2D>> Polygons;
+		TSharedPtr<const FOGRArealIndex> PolygonIndex;
 	};
 }
 
 struct FOGRSurfaceSamplerState
 {
-	enum class EStage : uint8 { Enumerate, Trace, Done };
+	enum class EStage : uint8 { Enumerate, Prepare, Exclude, Trace, Done };
+	enum class EExcludePhase : uint8 { Init, IndexSplines, FilterCandidates };
 
 	struct FCandidate
 	{
@@ -148,7 +287,17 @@ struct FOGRSurfaceSamplerState
 		int32 Seed;
 	};
 
+	struct FNearbySpline
+	{
+		FInterpCurveVector Position;
+		FTransform Transform;
+		bool bClosedLoop = false;
+		bool bExcludeBorder = false;
+		bool bFillInterior = false;
+	};
+
 	EStage Stage = EStage::Enumerate;
+	EExcludePhase ExcludePhase = EExcludePhase::Init;
 
 	TWeakObjectPtr<UWorld> World;
 	TWeakObjectPtr<UGlobalCoordinates> Coordinates;
@@ -172,9 +321,16 @@ struct FOGRSurfaceSamplerState
 	int64 Col = 0;
 	int64 ColHi = -1;
 
+	bool bInsideGeometry = false;
+	TWeakObjectPtr<AOGRGeometry> GeometryActor;
 	TSharedPtr<const FOGRArealIndex> AreaIndex;
-	LCOGRSampler::FSplineExclusionIndex Exclusion;
-	bool bHasExclusion = false;
+	TArray<FNearbySpline> NearbySplines;
+	LCOGRSampler::FSplineExclusion ExclusionIndex;
+	TArray<FVector2D> CandidatePositions2D;
+	double ExcludeCurveStepCm = 200.0;
+	int32 NextExcludeSpline = 0;
+	int32 NextExcludeCandidate = 0;
+	int32 WriteCandidateIndex = 0;
 
 	FCollisionQueryParams QueryParams;
 	TArray<FCandidate> Candidates;
@@ -192,70 +348,168 @@ namespace
 			&& P.Z >= Box.Min.Z && P.Z < Box.Max.Z;
 	}
 
-	void BuildSplineIndex(UWorld* World, const UGlobalCoordinates* G, const UPCGOGRSurfaceSamplerSettings* Settings, FOGRSurfaceSamplerState& S)
+	struct FExclusionArea
 	{
-		using namespace LCOGRSampler;
+		double Radius = 0.0;
+		double Step = 200.0;
+		double MarginAngle = 0.0;
+		FVector CellDirection = FVector::ZeroVector;
+		double CellAngle = 0.0;
+		bool bHasCap = false;
 
-		const double R = G->BodyRadiusCm;
-		const FVector PlanetCenter = G->SphereCenter();
-		const double Radius = Settings->ExclusionRadiusCm;
-		const double Step = FMath::Clamp(Radius * 0.5, 50.0, 500.0);
+		bool Init(const UGlobalCoordinates& G, const UPCGOGRSurfaceSamplerSettings& Settings, const FOGRSurfaceSamplerState& S)
+		{
+			Radius = Settings.ExclusionRadiusCm;
+			if (Radius <= 0.0 && Settings.FilledSplinesTags.IsEmpty()) return false;
+			Step = FMath::Clamp(Radius > 0.0 ? Radius * 0.5 : 200.0, 50.0, 500.0);
+			MarginAngle = (Radius + Step) / G.BodyRadiusCm;
+			bHasCap = LCOGRSampler::GetCap(G.SphereCenter(), S.CellBox.GetCenter(), S.CellBox.GetExtent().Size(), CellDirection, CellAngle);
+			if (!bHasCap)
+			{
+				CellDirection = (S.CellBox.GetCenter() - G.SphereCenter()).GetSafeNormal();
+				if (CellDirection.IsNearlyZero())
+				{
+					CellDirection = (G.ToWorld((S.LonMin + S.LonMax) * 0.5, (S.LatMin + S.LatMax) * 0.5, 0.0) - G.SphereCenter()).GetSafeNormal();
+				}
+			}
+			return !CellDirection.IsNearlyZero();
+		}
+	};
 
-		S.Exclusion.Init(Radius, FMath::Max(2.0 * Radius, 100.0));
-		S.bHasExclusion = true;
+	void CollectNearbySplines(UWorld* World, const UGlobalCoordinates& G, const UPCGOGRSurfaceSamplerSettings* Settings, FOGRSurfaceSamplerState& S)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("OGRSurfaceSampler::CollectNearbySplines");
 
-		FVector CellDirection;
-		double CellAngle;
-		if (!GetCap(PlanetCenter, S.CellBox.GetCenter(), S.CellBox.GetExtent().Size(), CellDirection, CellAngle)) return;
+		FExclusionArea Area;
+		if (!Area.Init(G, *Settings, S)) return;
 
-		const double MarginAngle = (Radius + Step) / R;
-		const double NearCos = FMath::Cos(FMath::Min(CellAngle + MarginAngle, Pi));
+		const bool bHasBorderFilter = !Settings->SplinesTags.IsEmpty();
+		const bool bHasFillFilter = !Settings->FilledSplinesTags.IsEmpty();
+		const bool bBorderAll = Area.Radius > 0.0 && !bHasBorderFilter;
+		const FVector PlanetCenter = G.SphereCenter();
 
 		for (TActorIterator<AActor> ActorIt(World); ActorIt; ++ActorIt)
 		{
 			AActor* Actor = *ActorIt;
 			if (!IsValid(Actor)) continue;
-			if (!Settings->SplinesTags.IsEmpty() && !Settings->SplinesTags.ContainsByPredicate([Actor](const FName& Tag) { return Actor->ActorHasTag(Tag); })) continue;
+			if (!bBorderAll && Actor->Tags.IsEmpty()) continue;
 
-			TArray<USplineComponent*> Splines;
-			Actor->GetComponents<USplineComponent>(Splines);
-			for (USplineComponent* Spline : Splines)
+			const bool bMatchesBorder = Area.Radius > 0.0 && (!bHasBorderFilter
+				|| Settings->SplinesTags.ContainsByPredicate([Actor](const FName& Tag) { return Actor->ActorHasTag(Tag); }));
+			const bool bMatchesFill = bHasFillFilter && Settings->FilledSplinesTags.ContainsByPredicate([Actor](const FName& Tag) { return Actor->ActorHasTag(Tag); });
+			if (!bMatchesBorder && !bMatchesFill) continue;
+
+			Actor->ForEachComponent<USplineComponent>(false, [&](USplineComponent* Spline)
 			{
-				if (!IsValid(Spline) || Spline->GetNumberOfSplinePoints() < 2) continue;
-				if (!Settings->SplineComponentsTag.IsNone() && !Spline->ComponentHasTag(Settings->SplineComponentsTag)) continue;
+				if (!IsValid(Spline) || Spline->GetNumberOfSplinePoints() < 2) return;
+				if (!Settings->SplineComponentsTag.IsNone() && !Spline->ComponentHasTag(Settings->SplineComponentsTag)) return;
+
+				const bool bClosedLoop = Spline->IsClosedLoop();
+				const bool bFillInterior = bMatchesFill && bClosedLoop;
+				if (!bMatchesBorder && !bFillInterior) return;
 
 				FVector BoundsDirection;
 				double BoundsAngle;
-				if (GetCap(PlanetCenter, Spline->Bounds.Origin, Spline->Bounds.SphereRadius, BoundsDirection, BoundsAngle))
+				if (Area.bHasCap && LCOGRSampler::GetCap(PlanetCenter, Spline->Bounds.Origin, Spline->Bounds.SphereRadius, BoundsDirection, BoundsAngle))
 				{
-					const double Between = FMath::Acos(FMath::Clamp(FVector::DotProduct(CellDirection, BoundsDirection), -1.0, 1.0));
-					if (Between > CellAngle + BoundsAngle + MarginAngle) continue;
+					const double Between = FMath::Acos(FMath::Clamp(FVector::DotProduct(Area.CellDirection, BoundsDirection), -1.0, 1.0));
+					if (Between > Area.CellAngle + BoundsAngle + Area.MarginAngle) return;
 				}
 
-				const double Length = Spline->GetSplineLength();
-				const int32 NumSteps = FMath::Max(1, FMath::CeilToInt(Length / Step));
+				S.NearbySplines.Add({ Spline->GetSplineCurves().Position, Spline->GetComponentTransform(), bClosedLoop, bMatchesBorder, bFillInterior });
+			});
+		}
+	}
 
-				FVector Previous = FVector::ZeroVector;
-				bool bPreviousNear = false;
-				for (int32 i = 0; i <= NumSteps; ++i)
+	bool StepRemoveCandidatesNearSplines(const UPCGOGRSurfaceSamplerSettings* Settings, FOGRSurfaceSamplerState& S, double Deadline)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("OGRSurfaceSampler::RemoveCandidatesNearSplines");
+
+		auto FinishExclude = [&S]()
+		{
+			S.NearbySplines.Empty();
+			S.CandidatePositions2D.Empty();
+			S.ExclusionIndex.Reset();
+			return true;
+		};
+
+		if (S.ExcludePhase == FOGRSurfaceSamplerState::EExcludePhase::Init)
+		{
+			bool bInitialized = false;
+			{
+				FGCScopeGuard GCGuard;
+				const UGlobalCoordinates* G = S.Coordinates.Get();
+				FExclusionArea Area;
+				if (G && !S.NearbySplines.IsEmpty() && !S.Candidates.IsEmpty() && Area.Init(*G, *Settings, S))
 				{
-					const double Distance = FMath::Min(double(i) * Step, Length);
-					const FVector Location = Spline->GetLocationAtDistanceAlongSpline(static_cast<float>(Distance), ESplineCoordinateSpace::World);
-
-					const FVector Radial = Location - PlanetCenter;
-					const double RadialLength = Radial.Size();
-					if (RadialLength < 1.0) continue;
-
-					const FVector Direction = Radial / RadialLength;
-					const FVector Projected = PlanetCenter + Direction * R;
-					const bool bNear = FVector::DotProduct(Direction, CellDirection) >= NearCos;
-
-					if (i > 0 && (bNear || bPreviousNear)) S.Exclusion.AddSegment(Previous, Projected);
-					Previous = Projected;
-					bPreviousNear = bNear;
+					bInitialized = S.ExclusionIndex.Init(
+						G->SphereCenter(),
+						G->BodyRadiusCm,
+						Area.CellDirection,
+						S.Candidates.Num(),
+						[G, &S](int32 Index)
+						{
+							return G->ToWorld(S.Candidates[Index].LonDeg, S.Candidates[Index].LatDeg, 0.0);
+						},
+						Area.Radius,
+						S.CandidatePositions2D);
+					S.ExcludeCurveStepCm = Area.Step;
 				}
 			}
+
+			if (!bInitialized)
+			{
+				return FinishExclude();
+			}
+
+			S.NextExcludeSpline = 0;
+			S.NextExcludeCandidate = 0;
+			S.WriteCandidateIndex = 0;
+			S.ExcludePhase = FOGRSurfaceSamplerState::EExcludePhase::IndexSplines;
 		}
+
+		if (S.ExcludePhase == FOGRSurfaceSamplerState::EExcludePhase::IndexSplines)
+		{
+			int32 Processed = 0;
+			while (S.NextExcludeSpline < S.NearbySplines.Num())
+			{
+				const FOGRSurfaceSamplerState::FNearbySpline& Spline = S.NearbySplines[S.NextExcludeSpline++];
+				S.ExclusionIndex.AddSpline(Spline.Position, Spline.Transform, Spline.bClosedLoop, Spline.bExcludeBorder, Spline.bFillInterior, S.ExcludeCurveStepCm);
+				if ((++Processed & 15) == 0 && FPlatformTime::Seconds() > Deadline) return false;
+			}
+
+			S.NearbySplines.Empty();
+			if (S.ExclusionIndex.IsEmpty())
+			{
+				return FinishExclude();
+			}
+
+			S.ExclusionIndex.FinalizeGrid();
+			S.ExcludePhase = FOGRSurfaceSamplerState::EExcludePhase::FilterCandidates;
+			if (FPlatformTime::Seconds() > Deadline) return false;
+		}
+
+		if (S.ExcludePhase == FOGRSurfaceSamplerState::EExcludePhase::FilterCandidates)
+		{
+			int32 Processed = 0;
+			while (S.NextExcludeCandidate < S.Candidates.Num())
+			{
+				const int32 Idx = S.NextExcludeCandidate++;
+				if (!S.ExclusionIndex.IsExcluded(S.CandidatePositions2D[Idx]))
+				{
+					if (S.WriteCandidateIndex != Idx) S.Candidates[S.WriteCandidateIndex] = S.Candidates[Idx];
+					++S.WriteCandidateIndex;
+				}
+				if ((++Processed & 255) == 0 && FPlatformTime::Seconds() > Deadline) return false;
+			}
+#if UE_VERSION_OLDER_THAN(5, 4, 0)
+			S.Candidates.SetNum(S.WriteCandidateIndex, false);
+#else
+			S.Candidates.SetNum(S.WriteCandidateIndex, EAllowShrinking::No);
+#endif
+		}
+
+		return FinishExclude();
 	}
 
 	bool InitializeState(FPCGOGRSurfaceSamplerContext* Context, const UPCGOGRSurfaceSamplerSettings* Settings, FOGRSurfaceSamplerState& S)
@@ -315,27 +569,8 @@ namespace
 			return false;
 		}
 
-		if (IsValid(Settings->GeometryActor))
-		{
-			S.AreaIndex = Settings->GeometryActor->GetArealIndex();
-			if (!S.AreaIndex.IsValid())
-			{
-				PCGE_LOG_C(Warning, GraphAndLog, Context,
-					FText::Format(
-						LOCTEXT("NoGeometryData", "Unable to get OGR Geometry. Please make sure the OGRGeometry actor {0} is initialized"),
-						FText::FromString(Settings->GeometryActor->GetActorNameOrLabel())
-					)
-				);
-				return false;
-			}
-		}
-
-		if (!LandscapeUtils::CustomCollisionQueryParams(World, Settings->SurfaceSelection, S.QueryParams))
-		{
-			PCGE_LOG_C(Error, GraphAndLog, Context, LOCTEXT("NoSurface", "Unable to get the surface actors. Please check the Surface Selection."));
-			return false;
-		}
-
+		S.bInsideGeometry = IsValid(Settings->GeometryActor);
+		S.GeometryActor = Settings->GeometryActor;
 		S.World = World;
 		S.Coordinates = G;
 		S.Jitter = FMath::Clamp(Settings->Jitter, 0.0, 1.0);
@@ -394,9 +629,45 @@ namespace
 			return false;
 		}
 
-		if (Settings->ExclusionRadiusCm > 0.0) BuildSplineIndex(World, G, Settings, S);
-
 		return true;
+	}
+
+	bool PrepareTrace(FPCGOGRSurfaceSamplerContext* Context, const UPCGOGRSurfaceSamplerSettings* Settings, FOGRSurfaceSamplerState& S)
+	{
+		UWorld* World = S.World.Get();
+		const UGlobalCoordinates* G = S.Coordinates.Get();
+		if (!World || !G) return false;
+
+		if (!LandscapeUtils::CustomCollisionQueryParams(World, Settings->SurfaceSelection, S.QueryParams))
+		{
+			PCGE_LOG_C(Error, GraphAndLog, Context, LOCTEXT("NoSurface", "Unable to get the surface actors. Please check the Surface Selection."));
+			return false;
+		}
+
+		CollectNearbySplines(World, *G, Settings, S);
+		return true;
+	}
+
+	bool LoadAreaIndex(FPCGOGRSurfaceSamplerContext* Context, FOGRSurfaceSamplerState& S)
+	{
+		if (!S.bInsideGeometry || S.AreaIndex.IsValid()) return true;
+
+		FString ActorName;
+		{
+			FGCScopeGuard GCGuard;
+			const AOGRGeometry* GeometryActor = S.GeometryActor.Get();
+			if (IsValid(GeometryActor)) S.AreaIndex = GeometryActor->GetArealIndex();
+			if (S.AreaIndex.IsValid()) return true;
+			ActorName = GetNameSafe(GeometryActor);
+		}
+
+		PCGE_LOG_C(Warning, GraphAndLog, Context,
+			FText::Format(
+				LOCTEXT("NoGeometryData", "Unable to get OGR Geometry. Please make sure the OGRGeometry actor {0} is initialized"),
+				FText::FromString(ActorName)
+			)
+		);
+		return false;
 	}
 
 	void ProcessCandidate(FOGRSurfaceSamplerState& S, const UGlobalCoordinates& G, int64 Row, int64 UnwrappedCol)
@@ -420,18 +691,16 @@ namespace
 
 		if (S.AreaIndex.IsValid() && !S.AreaIndex->ContainsLonLat(LonDeg, LatDeg)) return;
 
-		if (S.bHasExclusion && S.Exclusion.IsNear(G.ToWorld(LonDeg, LatDeg, 0.0))) return;
-
 		S.Candidates.Add({ LonDeg, LatDeg, int32(H & 0x7FFFFFFFull) });
 	}
 
 	bool EnumerateCandidates(FOGRSurfaceSamplerState& S, double Deadline)
 	{
+		FGCScopeGuard GCGuard;
 		const UGlobalCoordinates* G = S.Coordinates.Get();
 		if (!G)
 		{
 			S.Candidates.Reset();
-			S.Stage = EStage::Done;
 			return true;
 		}
 
@@ -506,6 +775,16 @@ namespace
 
 #endif // !UE_VERSION_OLDER_THAN(5, 7, 0)
 
+bool FPCGOGRSurfaceSamplerElement::CanExecuteOnlyOnMainThread(FPCGContext* Context) const
+{
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+	return true;
+#else
+	const FOGRSurfaceSamplerState* State = Context ? static_cast<const FPCGOGRSurfaceSamplerContext*>(Context)->State.Get() : nullptr;
+	return !State || State->Stage == EStage::Prepare;
+#endif
+}
+
 bool FPCGOGRSurfaceSamplerElement::ExecuteInternal(FPCGContext* InContext) const
 {
 #if UE_VERSION_OLDER_THAN(5, 7, 0)
@@ -522,6 +801,7 @@ bool FPCGOGRSurfaceSamplerElement::ExecuteInternal(FPCGContext* InContext) const
 	{
 		Context->State = MakeShared<FOGRSurfaceSamplerState>();
 		if (!InitializeState(Context, Settings, *Context->State)) return true;
+		return Context->State->Stage == EStage::Done;
 	}
 
 	FOGRSurfaceSamplerState& S = *Context->State;
@@ -529,12 +809,34 @@ bool FPCGOGRSurfaceSamplerElement::ExecuteInternal(FPCGContext* InContext) const
 
 	if (S.Stage == EStage::Enumerate)
 	{
+		if (!LoadAreaIndex(Context, S)) return true;
 		if (!EnumerateCandidates(S, Deadline)) return false;
-		if (S.Stage == EStage::Enumerate) S.Stage = EStage::Trace;
+		S.Stage = S.Candidates.IsEmpty() ? EStage::Done : EStage::Prepare;
+		return S.Stage == EStage::Done;
+	}
+
+	if (S.Stage == EStage::Prepare)
+	{
+		if (!PrepareTrace(Context, Settings, S)) return true;
+		S.Stage = S.NearbySplines.IsEmpty() ? EStage::Trace : EStage::Exclude;
+		return false;
+	}
+
+	if (S.Stage == EStage::Exclude)
+	{
+		if (!StepRemoveCandidatesNearSplines(Settings, S, Deadline)) return false;
+		if (S.Candidates.IsEmpty())
+		{
+			S.Stage = EStage::Done;
+			return true;
+		}
+		S.Stage = EStage::Trace;
+		if (FPlatformTime::Seconds() > Deadline) return false;
 	}
 
 	if (S.Stage == EStage::Trace)
 	{
+		FGCScopeGuard GCGuard;
 		if (!TraceCandidates(S, Deadline)) return false;
 		S.Stage = EStage::Done;
 

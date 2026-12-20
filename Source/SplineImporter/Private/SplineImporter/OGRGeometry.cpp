@@ -95,16 +95,26 @@ bool AOGRGeometry::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIniti
 	ON_SCOPE_EXIT { GDALClose(Dataset); };
 	UE_LOG(LogSplineImporter, Log, TEXT("Got a valid dataset to extract geometries, continuing..."));
 
-	if (!Concurrency::RunOnGameThreadAndWait([WeakThis]() {
+	std::unique_ptr<OGRGeometry, void(*)(OGRGeometry*)> WorkingHolder(
+		OGRGeometryFactory::createGeometry(OGRwkbGeometryType::wkbMultiPolygon),
+		OGRGeometryFactory::destroyGeometry);
+	OGRMultiPolygon* WorkingGeometry = WorkingHolder ? WorkingHolder->toMultiPolygon() : nullptr;
+	if (!WorkingGeometry)
+	{
+		LCReporter::ShowError(LOCTEXT("AOGRGeometry::OnGenerate::NoGeometry", "Internal error while creating geometry, please try again."));
+		return false;
+	}
+
+	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, WorkingGeometry]() {
 		if (!WeakThis.IsValid()) return false;
 		FScopeLock Lock(&WeakThis->GeometryLock);
 		if (WeakThis->bClearGeometryBeforeImporting || !WeakThis->Geometry)
 		{
-			if (WeakThis->Geometry) OGRGeometryFactory::destroyGeometry(WeakThis->Geometry);
-			WeakThis->Geometry = OGRGeometryFactory::createGeometry(OGRwkbGeometryType::wkbMultiPolygon);
 			WeakThis->AlreadyHandledFeatures.Empty();
-			WeakThis->ArealIndexCache.Reset();
-			WeakThis->ArealIndexSource = nullptr;
+		}
+		else
+		{
+			AppendPolygons(WorkingGeometry, WeakThis->Geometry);
 		}
 		return true;
 	}))
@@ -112,30 +122,11 @@ bool AOGRGeometry::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIniti
 		UE_LOG(LogSplineImporter, Warning, TEXT("OnGenerate: actor no longer valid before creating geometry -- aborting"));
 		return false;
 	}
-
-	if (!Geometry)
-	{
-		LCReporter::ShowError(LOCTEXT("AOGRGeometry::OnGenerate::NoGeometry", "Internal error while creating geometry, please try again."));
-		return false;
-	}
-	
-{
-// a geometry restored from older serialized data may not be a MultiPolygon
-FScopeLock Lock(&GeometryLock);
-if (wkbFlatten(Geometry->getGeometryType()) != wkbMultiPolygon)
-{
-OGRMultiPolygon* Normalized = OGRGeometryFactory::createGeometry(OGRwkbGeometryType::wkbMultiPolygon)->toMultiPolygon();
-AppendPolygons(Normalized, Geometry);
-OGRGeometryFactory::destroyGeometry(Geometry);
-Geometry = Normalized;
-ArealIndexCache.Reset();
-ArealIndexSource = nullptr;
-}
-}
 	double CropBounds[4] = { 0, 0, 0, 0 };
 	const bool bCrop = GetLocalFileCropBounds(CropBounds);
 	int n = Dataset->GetLayerCount();
 	int NumGeometries = 0;
+	FBox2D AddedBounds(ForceInit);
 
 	for (int i = 0; i < n; i++)
 	{
@@ -166,19 +157,22 @@ ArealIndexSource = nullptr;
 			if (!NewGeometry) continue;
 			if (ToWGS84 && NewGeometry->transform(ToWGS84.get()) != OGRERR_NONE) continue;
 
-int Added = 0;
-{
-FScopeLock Lock(&GeometryLock);
-Added = AppendPolygons(Geometry->toMultiPolygon(), NewGeometry);
-}
-if (Added > 0) NumGeometries++;
+			const int Added = AppendPolygons(WorkingGeometry, NewGeometry);
+			if (Added > 0)
+			{
+				NumGeometries++;
+				OGREnvelope Envelope;
+				NewGeometry->getEnvelope(&Envelope);
+				AddedBounds += FBox2D({ Envelope.MinX, Envelope.MinY }, { Envelope.MaxX, Envelope.MaxY });
+			}
 		}
 	}
 
 	UE_LOG(LogSplineImporter, Log, TEXT("Found %d geometries"), NumGeometries);
 	if (bCrop && NumGeometries == 0) UE_LOG(LogSplineImporter, Warning, TEXT("No geometry found inside the extent of the Bounding Actor"));
+	if (!WeakThis.IsValid()) return false;
+	SetGeometry(WorkingHolder.release());
 	Tags.AddUnique(AreaTag);
-	SetGeometry(Geometry);
 	const bool bTileMask = IsValid(GetPositionBasedGeneration()) && !MaskLayerName.IsNone();
 	if (bTileMask && !ExportTileMask(bIsUserInitiated)) return false;
 	if (!bTileMask && !MaskAssetPath.IsEmpty() && !ExportMask(bIsUserInitiated)) return false;
@@ -190,8 +184,8 @@ if (Added > 0) NumGeometries++;
 
 	if (NumGeometries > 0)
 	{
-		Concurrency::RunOnGameThread([WeakThis]() {
-			if (WeakThis.IsValid()) WeakThis->OnGeometriesAdded.Broadcast();
+		Concurrency::RunOnGameThread([WeakThis, AddedBounds]() {
+			if (WeakThis.IsValid()) WeakThis->OnGeometriesAdded.Broadcast(AddedBounds);
 		});
 	}
 

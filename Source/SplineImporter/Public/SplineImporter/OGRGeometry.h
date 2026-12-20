@@ -118,7 +118,8 @@ public:
 	/* Simple cache, the serialized data is saved in a UPROPERTY */
 	OGRGeometry *Geometry = nullptr;
 
-	FSimpleMulticastDelegate OnGeometriesAdded;
+	DECLARE_MULTICAST_DELEGATE_OneParam(FOnGeometriesAdded, const FBox2D& /*LonLatBounds*/);
+	FOnGeometriesAdded OnGeometriesAdded;
 
 	bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
 	virtual TArray<UObject*> GetGeneratedObjects() const override;

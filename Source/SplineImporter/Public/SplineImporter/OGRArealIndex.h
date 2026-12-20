@@ -12,6 +12,7 @@ class SPLINEIMPORTER_API FOGRArealIndex
 {
 public:
 	static TSharedRef<FOGRArealIndex> Create(const OGRGeometry* Geometry);
+	static TSharedRef<FOGRArealIndex> Create(TConstArrayView<TArray<FVector2D>> Polygons);
 
 	bool Contains(double X, double Y) const;
 
