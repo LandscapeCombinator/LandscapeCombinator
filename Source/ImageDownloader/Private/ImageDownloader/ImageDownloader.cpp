@@ -36,6 +36,9 @@
 #include "ImageDownloader/Transformers/HMConvert.h"
 #include "ImageDownloader/Transformers/HMAddMissingTiles.h"
 #include "ImageDownloader/Transformers/HMFunction.h"
+#include "ImageDownloader/Transformers/HMClip.h"
+#include "GDALInterface/GDALInterface.h"
+#include "GDALInterface/Overpass.h"
 
 #include "LCCommon/LCSettings.h"
 #include "LCCommon/LCTile.h"
@@ -83,6 +86,41 @@ static void AllowedBoundsInLayerCRS(
 UImageDownloader::UImageDownloader()
 {
 	PreprocessingTool = CreateDefaultSubobject<UExternalTool>(TEXT("Preprocessing Tool"));
+}
+
+bool UImageDownloader::IsTileOutsideCoverage()
+{
+	if (bTileOutsideCoverage) return true;
+	const FString CoverageSource = GetCoverageSource();
+	if (CoverageSource.IsEmpty()) return false;
+	TSharedPtr<OGRMultiPolygon> Polygons = HMClip::LoadCoverage(CoverageSource, IsCoverageOverpass(), false);
+	return Polygons && !GDALInterface::IntersectsBoxWGS84(Polygons.Get(), TileBoundsWGS84[0], TileBoundsWGS84[1], TileBoundsWGS84[2], TileBoundsWGS84[3]);
+}
+
+FString UImageDownloader::GetCoverageSource() const
+{
+	const FString Server = CoverageOverpassServer.TrimStartAndEnd();
+	switch (Coverage)
+	{
+	case EImageCoverage::Country:
+	{
+		const FString Country = CoverageCountry.TrimStartAndEnd().ToUpper();
+		if (Country.IsEmpty() || Server.IsEmpty()) return "";
+		return FString::Printf(
+			TEXT("%s?data=[out:xml][timeout:300];relation[\"boundary\"=\"administrative\"][\"admin_level\"=\"2\"][\"ISO3166-1\"=\"%s\"]->.r;.r>;out%%20skel;.r%%20out%%20body;"),
+			*Server, *Country
+		);
+	}
+	case EImageCoverage::OverpassShortQuery:
+	{
+		const FString ShortQuery = CoverageShortQuery.TrimStartAndEnd();
+		return (ShortQuery.IsEmpty() || Server.IsEmpty()) ? "" : Overpass::QueryFromShortQuery(Server, -90, -180, 90, 180, ShortQuery);
+	}
+	case EImageCoverage::LocalFile:
+		return CoverageFile.TrimStartAndEnd();
+	default:
+		return "";
+	}
 }
 
 bool UImageDownloader::ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY, int MaxY, int PaddingPx, bool bGeodetic)
@@ -565,7 +603,6 @@ HMFetcher* UImageDownloader::CreateFetcher(
 	Name += TileSuffix;
 	HMFetcher *Result = CreateInitialFetcher(bIsUserInitiated, Name);
 	if (!Result) return nullptr;
-	Result->SetIsUserInitiated(bIsUserInitiated);
 	if (bRemap)
 	{
 		Result = Result->AndThen(new HMDebugFetcher("Convert", new HMConvert(Name, "tif")));
@@ -637,6 +674,12 @@ HMFetcher* UImageDownloader::CreateFetcher(
 		Result = Result->AndThen(new HMDebugFetcher("Crop", new HMCrop(Name, bCropFollowing, ParametersSelection, CroppingActor, UGlobalCoordinates::GetSphereRadiusCm(GlobalCoordinates))));
 	}
 
+	const FString CoverageSource = GetCoverageSource();
+	if (!CoverageSource.IsEmpty())
+	{
+		Result = Result->AndThen(new HMDebugFetcher("Clip", new HMClip(Name, CoverageSource, IsCoverageOverpass())));
+	}
+
 	if (RunBeforePNG)
 	{
 		Result = Result->AndRun(RunBeforePNG);
@@ -657,6 +700,7 @@ HMFetcher* UImageDownloader::CreateFetcher(
 		Result = Result->AndThen(new HMDebugFetcher("PercentResolution", new HMPercentResolution(Name, PrecisionPercent, ScaleResamplingMethod)));
 	}
 
+	Result->SetIsUserInitiated(bIsUserInitiated);
 	return Result;
 }
 

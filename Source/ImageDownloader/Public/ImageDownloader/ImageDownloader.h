@@ -82,6 +82,15 @@ enum class EImageSourceKind : uint8
 	Moon_Imagery UMETA(DisplayName = "Moon Imagery (USGS)"),
 };
 
+UENUM(BlueprintType)
+enum class EImageCoverage : uint8
+{
+	None,
+	Country,
+	OverpassShortQuery,
+	LocalFile
+};
+
 DECLARE_MULTICAST_DELEGATE_OneParam(FLCOnSourceLoaded, bool);
 
 UCLASS()
@@ -95,7 +104,7 @@ public:
 	static constexpr int MetaCanopyHeightZoom = 10;
 
 	bool ConfigureForTiles(int Zoom, int MinX, int MaxX, int MinY, int MaxY, int PaddingPx = 0, bool bGeodetic = false);
-	bool IsTileOutsideCoverage() const { return bTileOutsideCoverage; }
+	bool IsTileOutsideCoverage();
 	bool bTileOutsideCoverage = false;
 	bool bCropToGeodeticTile = false;
 	FString TileSuffix;
@@ -864,7 +873,40 @@ public:
 		meta = (EditCondition = "bCropCoordinates && !CropsFollowingParametersSelection()", EditConditionHides, DisplayPriority = "3")
 	)
 	TObjectPtr<AActor> CroppingActor;
-	
+
+	/* Area where the source is used: the pixels outside are transparent, and the tiles of Position Based Generation outside are skipped */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Coverage",
+		meta = (DisplayPriority = "1")
+	)
+	EImageCoverage Coverage = EImageCoverage::None;
+
+	/* ISO 3166-1 code of the country, for example FR. Its OpenStreetMap boundary is downloaded from Overpass. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Coverage",
+		meta = (EditCondition = "Coverage == EImageCoverage::Country", EditConditionHides, DisplayPriority = "2")
+	)
+	FString CoverageCountry;
+
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "Coverage",
+		meta = (EditCondition = "Coverage == EImageCoverage::OverpassShortQuery", EditConditionHides, DisplayPriority = "3")
+	)
+	FString CoverageShortQuery;
+
+	/**
+	 * Choose an Overpass API server from https://wiki.openstreetmap.org/wiki/Overpass_API#Public_Overpass_API_instances
+	 * (while respecting their limitations)
+	 */
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "Coverage",
+		meta = (EditCondition = "Coverage == EImageCoverage::Country || Coverage == EImageCoverage::OverpassShortQuery", EditConditionHides, DisplayPriority = "4")
+	)
+	FString CoverageOverpassServer = "https://overpass-api.de/api/interpreter";
+
+	/* Vector file whose polygons are the coverage */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Coverage",
+		meta = (EditCondition = "Coverage == EImageCoverage::LocalFile", EditConditionHides, DisplayPriority = "2")
+	)
+	FString CoverageFile;
+
+
 
 	/***********
 	 * Actions *
@@ -988,6 +1030,8 @@ protected:
 
 	HMFetcher* CreateInitialFetcher(bool bIsUserInitiated, FString Name);
 
+	FString GetCoverageSource() const;
+	bool IsCoverageOverpass() const { return Coverage == EImageCoverage::Country || Coverage == EImageCoverage::OverpassShortQuery; }
 	FVector4d TileBoundsWGS84;
 
 	UFUNCTION()
