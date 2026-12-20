@@ -13,6 +13,7 @@
 #include "Internationalization/Regex.h"
 #include "Kismet/GameplayStatics.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/ScopeExit.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/EngineVersionComparison.h"
 #include "Engine/World.h"
@@ -381,9 +382,13 @@ bool LandscapeUtils::CreateMeshFromHeightmap(
 			{
 				const int k = X + Y * Width;
 				const float v = Heightmap[k];
+				if (!FMath::IsFinite(v))
+				{
+					IndexMap[k] = INDEX_NONE;
+					continue;
+				}
 
-				IndexMap[X + Y * Width] = OutVertices.Num();
-
+				IndexMap[k] = OutVertices.Num();
 				OutVertices.Add(FVector3d(FirstPixelPosition.X + StepX * X, FirstPixelPosition.Y + StepY * Y, v * 100 * ZScale));
 			}
 		}
@@ -402,8 +407,8 @@ bool LandscapeUtils::CreateMeshFromHeightmap(
 				int V3 = IndexMap[X + (Y + 1) * Width]; // bottom-left
 				int V4 = IndexMap[(X + 1) + (Y + 1) * Width]; // bottom-right
 
-				OutTriangles.Add(FIndex3i(V1, V3, V2));
-				OutTriangles.Add(FIndex3i(V2, V3, V4));
+				if (V1 != INDEX_NONE && V3 != INDEX_NONE && V2 != INDEX_NONE) OutTriangles.Add(FIndex3i(V1, V3, V2));
+				if (V2 != INDEX_NONE && V3 != INDEX_NONE && V4 != INDEX_NONE) OutTriangles.Add(FIndex3i(V2, V3, V4));
 			}
 		}
 	}
@@ -1067,9 +1072,19 @@ bool LandscapeUtils::ExtendLandscape(ALandscape *LandscapeToExtend, FString Heig
 		return false;
 	}
 
+	ON_SCOPE_EXIT { free(HeightmapDataUE); };
+
 	int OutWidth, OutHeight;
 	TArray<float> HeightmapMeters;
 	if (!GDALInterface::ReadHeightmapFromFile(Heightmap, OutWidth, OutHeight, HeightmapMeters)) return false;
+
+	for (int32 i = 0; i < SizeX * SizeY; i++)
+	{
+		HeightmapDataUE[i] = LandscapeDataAccess::MidValue;
+	}
+	FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
+	HeightmapAccessor.SetEditLayer(LandscapeToExtend->GetEditLayer(0)->GetGuid());
+	HeightmapAccessor.GetDataFast(FMinQX2, FMinQY2, FMaxQX2, FMaxQY2, HeightmapDataUE);
 
 	// fill the HeightmapDataUE with the data from the heightmap, taking into account the fact
 	// that they don't have the same resolution (bilinear interpolation)
@@ -1100,16 +1115,13 @@ bool LandscapeUtils::ExtendLandscape(ALandscape *LandscapeToExtend, FString Heig
 				(1 - Dx) * Dy       * H01 +
 				Dx       * Dy       * H11;
 
+			if (!FMath::IsFinite(GlobalHeightMeters)) continue;
 			const float LocalHeight = (GlobalHeightMeters * 100.0f - LandscapeToExtend->GetActorLocation().Z) / LandscapeToExtend->GetActorScale3D().Z;
 			HeightmapDataUE[Y * SizeX + X] = LandscapeDataAccess::GetTexHeight(LocalHeight);
 		}
 	}
-	
-	FHeightmapAccessor<false> HeightmapAccessor(LandscapeInfo);
-	
-	HeightmapAccessor.SetEditLayer(LandscapeToExtend->GetEditLayer(0)->GetGuid());	
+
 	HeightmapAccessor.SetData(FMinQX2, FMinQY2, FMaxQX2, FMaxQY2, HeightmapDataUE);
-	free(HeightmapDataUE);
 
 	return true;
 #endif

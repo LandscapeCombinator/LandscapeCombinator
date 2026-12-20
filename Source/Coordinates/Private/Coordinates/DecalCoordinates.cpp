@@ -295,8 +295,30 @@ bool UDecalCoordinates::ReprojectImage(const FString& Image, TWeakObjectPtr<UGlo
 		));
 		return false;
 	}
-	if (!GDALInterface::Warp(Image, ReprojectedImage, "", CRS, true, 0)) return false;
-	if (!GDALInterface::GetCoordinates(OutCRSBounds, { ReprojectedImage })) return false;
+
+	bool bReusedCached = false;
+	if (IFileManager::Get().FileExists(*ReprojectedImage) && IFileManager::Get().FileSize(*ReprojectedImage) > 0 &&
+		IFileManager::Get().GetTimeStamp(*ReprojectedImage) >= IFileManager::Get().GetTimeStamp(*Image))
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ReprojectImage::ReuseCached");
+		if (GDALDataset* CachedDataset = (GDALDataset*)GDALOpen(TCHAR_TO_UTF8(*ReprojectedImage), GA_ReadOnly))
+		{
+			OGRSpatialReference CachedSRS, TargetSRS;
+			if (GDALInterface::SetCRSFromDataset(CachedSRS, CachedDataset, false) &&
+				GDALInterface::SetCRSFromUserInput(TargetSRS, CRS, false) &&
+				CachedSRS.IsSame(&TargetSRS))
+			{
+				bReusedCached = GDALInterface::GetCoordinates(OutCRSBounds, CachedDataset);
+			}
+			GDALClose(CachedDataset);
+		}
+	}
+
+	if (!bReusedCached)
+	{
+		if (!GDALInterface::Warp(Image, ReprojectedImage, "", CRS, true, 0)) return false;
+		if (!GDALInterface::GetCoordinates(OutCRSBounds, { ReprojectedImage })) return false;
+	}
 
 	return Concurrency::RunOnGameThreadAndWait([&]()
 	{

@@ -739,6 +739,7 @@ bool GDALInterface::Merge(TArray<FString> SourceFiles, FString TargetFile, bool 
 		&pbUsageError
 	);
 	GDALBuildVRTOptionsFree(Options);
+	CSLDestroy(papszSrcDSNames);
 	
 	if (!DatasetVRT)
 	{
@@ -750,16 +751,6 @@ bool GDALInterface::Merge(TArray<FString> SourceFiles, FString TargetFile, bool 
 		return false;
 	}
 
-	int bandCount = GDALGetRasterCount(DatasetVRT);
-	for(int i = 1; i <= bandCount; i++)
-	{
-		GDALRasterBandH hBand = GDALGetRasterBand(DatasetVRT, i);
-		if (hBand != NULL)
-		{
-			GDALSetRasterNoDataValue(hBand, 0);
-		}
-	}
-
 	GDALClose(DatasetVRT);
 	UE_LOG(LogGDALInterface, Log, TEXT("Finished merging %s into %s"), *FString::Join(SourceFiles, TEXT(", ")), *TargetFile);
 	return true;
@@ -767,6 +758,7 @@ bool GDALInterface::Merge(TArray<FString> SourceFiles, FString TargetFile, bool 
 
 bool GDALInterface::ReadHeightmapFromFile(FString File, int& OutWidth, int& OutHeight, TArray<float>& OutHeightmap)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::ReadHeightmapFromFile");
 	GDALDataset* Dataset = (GDALDataset*)GDALOpen(TCHAR_TO_UTF8(*File), GA_ReadOnly);
 
 	if (!Dataset)
@@ -792,39 +784,53 @@ bool GDALInterface::ReadHeightmapFromFile(FString File, int& OutWidth, int& OutH
 
 	UE_LOG(LogGDALInterface, Log, TEXT("Reading heightmap from image %s of size %d x %d"), *File, OutWidth, OutHeight);
 
-	float* Buffer = new float[OutWidth * OutHeight];
-
-	if (Dataset->GetRasterBand(1)->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, Buffer, OutWidth, OutHeight, GDT_Float32, 0, 0) != CE_None)
+	const int64 SampleCount = (int64)OutWidth * OutHeight;
+	GDALRasterBand* Band = Dataset->GetRasterBand(1);
+	if (OutWidth <= 0 || OutHeight <= 0 || SampleCount > MAX_int32 || !Band)
 	{
-		delete[] Buffer;
 		GDALClose(Dataset);
+		return false;
+	}
+	int bHasNoData = 0;
+	const double NoData = Band->GetNoDataValue(&bHasNoData);
+
+	OutHeightmap.Reset();
+	OutHeightmap.SetNumUninitialized((int32)SampleCount);
+
+	if (Band->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, OutHeightmap.GetData(), OutWidth, OutHeight, GDT_Float32, 0, 0) != CE_None)
+	{
+		GDALClose(Dataset);
+		OutHeightmap.Reset();
 		UE_LOG(LogGDALInterface, Error, TEXT("Could not read heightmap in buffer."));
 		return false;
 	}
 
-	GDALClose(Dataset);
-
-	OutHeightmap.Reset();
-	OutHeightmap.SetNum(OutWidth * OutHeight);
-
-	for (int i = 0; i < OutWidth; i++)
+	const float NoDataFloat = static_cast<float>(NoData);
+	for (float& Value : OutHeightmap)
 	{
-		for (int j = 0; j < OutHeight; j++)
+		if (!FMath::IsFinite(Value) || (bHasNoData && Value == NoDataFloat))
 		{
-			const int k = i + j * OutWidth;
-			OutHeightmap[k] = Buffer[k];
+			Value = NAN;
 		}
 	}
 
+	GDALClose(Dataset);
 	UE_LOG(LogGDALInterface, Log, TEXT("Finished reading heightmap from image %s of size %d x %d"), *File, OutWidth, OutHeight);
-
-	delete[] Buffer;
-
 	return true;
+}
+
+namespace
+{
+	bool HasAlphaBand(GDALDataset* Dataset)
+	{
+		const int NumBands = Dataset ? Dataset->GetRasterCount() : 0;
+		return NumBands > 0 && Dataset->GetRasterBand(NumBands)->GetColorInterpretation() == GCI_AlphaBand;
+	}
 }
 
 bool GDALInterface::ReadColorsFromFile(FString File, int &OutWidth, int &OutHeight, TArray<FColor> &OutColors)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::ReadColorsFromFile");
 	GDALDataset *Dataset = (GDALDataset *)GDALOpen(TCHAR_TO_UTF8(*File), GA_ReadOnly);
 	if (!Dataset)
 	{
@@ -835,93 +841,285 @@ bool GDALInterface::ReadColorsFromFile(FString File, int &OutWidth, int &OutHeig
 		);
 		return false;
 	}
-	
+	ON_SCOPE_EXIT { GDALClose(Dataset); };
+
 	OutWidth = Dataset->GetRasterXSize();
 	OutHeight = Dataset->GetRasterYSize();
-	int NumBands = Dataset->GetRasterCount();
-	
+	const int NumBands = Dataset->GetRasterCount();
+
 	UE_LOG(LogGDALInterface, Log, TEXT("Reading colors from image %s of size %d x %d with %d band(s)"), *File, OutWidth, OutHeight, NumBands);
 
-	uint8_t* RedBuffer = nullptr;
-	uint8_t* GreenBuffer = nullptr;
-	uint8_t* BlueBuffer = nullptr;
-	uint8_t* AlphaBuffer = nullptr;
-
-	bool bError = false;
-
-	if (NumBands >= 1)
+	const int64 PixelCount = (int64)OutWidth * OutHeight;
+	if (OutWidth <= 0 || OutHeight <= 0 || NumBands <= 0 || PixelCount > MAX_int32)
 	{
-		RedBuffer = new uint8_t[OutWidth * OutHeight];
-		if (Dataset->GetRasterBand(1)->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, RedBuffer, OutWidth, OutHeight, GDT_Byte, 0, 0) != CE_None)
-		{
-			UE_LOG(LogGDALInterface, Error, TEXT("Could not read red buffer."));
-			bError = true;
-		}
+		return false;
+	}
+	const bool bGrayAlpha = NumBands == 2 && HasAlphaBand(Dataset);
+	OutColors.Reset();
+	if (NumBands >= 4)
+	{
+		OutColors.SetNumUninitialized((int32)PixelCount);
+	}
+	else
+	{
+		OutColors.Init(FColor::Black, (int32)PixelCount);
 	}
 
-	if (!bError && NumBands >= 2)
+	const GSpacing PixelSpace = sizeof(FColor);
+	const GSpacing LineSpace = (GSpacing)OutWidth * PixelSpace;
+	uint8* BasePtr = reinterpret_cast<uint8*>(OutColors.GetData());
+	CPLErr Err = CE_None;
+
+#if PLATFORM_LITTLE_ENDIAN
+	if (NumBands >= 4)
 	{
-		GreenBuffer = new uint8_t[OutWidth * OutHeight];
-		if (Dataset->GetRasterBand(2)->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, GreenBuffer, OutWidth, OutHeight, GDT_Byte, 0, 0) != CE_None)
+		int BandMap[4] = { 3, 2, 1, 4 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr, OutWidth, OutHeight, GDT_Byte, 4, BandMap, PixelSpace, LineSpace, 1);
+	}
+	else if (NumBands == 3)
+	{
+		int BandMap[3] = { 3, 2, 1 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr, OutWidth, OutHeight, GDT_Byte, 3, BandMap, PixelSpace, LineSpace, 1);
+	}
+	else if (bGrayAlpha)
+	{
+		int BandMap[2] = { 1, 2 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr + 2, OutWidth, OutHeight, GDT_Byte, 2, BandMap, PixelSpace, LineSpace, 1);
+		if (Err == CE_None)
 		{
-			UE_LOG(LogGDALInterface, Error, TEXT("Could not read green buffer."));
-			bError = true;
+			for (FColor& C : OutColors) { C.B = C.R; C.G = C.R; }
 		}
 	}
-
-	if (!bError && NumBands >= 3)
+	else if (NumBands == 2)
 	{
-		BlueBuffer = new uint8_t[OutWidth * OutHeight];
-		if (Dataset->GetRasterBand(3)->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BlueBuffer, OutWidth, OutHeight, GDT_Byte, 0, 0) != CE_None)
+		int BandMap[2] = { 2, 1 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr + 1, OutWidth, OutHeight, GDT_Byte, 2, BandMap, PixelSpace, LineSpace, 1);
+	}
+	else
+	{
+		int BandMap[1] = { 1 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr + 2, OutWidth, OutHeight, GDT_Byte, 1, BandMap, PixelSpace, LineSpace, 1);
+		if (Err == CE_None)
 		{
-			UE_LOG(LogGDALInterface, Error, TEXT("Could not read blue buffer."));
-			bError = true;
+			for (FColor& C : OutColors) { C.B = C.R; C.G = C.R; }
 		}
 	}
-
-	if (!bError && NumBands >= 4)
+#else
+	if (NumBands >= 4)
 	{
-		AlphaBuffer = new uint8_t[OutWidth * OutHeight];
-		if (Dataset->GetRasterBand(4)->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, AlphaBuffer, OutWidth, OutHeight, GDT_Byte, 0, 0) != CE_None)
+		int BandMap[4] = { 4, 1, 2, 3 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr, OutWidth, OutHeight, GDT_Byte, 4, BandMap, PixelSpace, LineSpace, 1);
+	}
+	else if (bGrayAlpha)
+	{
+		int BandMap[2] = { 2, 1 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr, OutWidth, OutHeight, GDT_Byte, 2, BandMap, PixelSpace, LineSpace, 1);
+		if (Err == CE_None)
 		{
-			UE_LOG(LogGDALInterface, Error, TEXT("Could not read alpha buffer."));
-			bError = true;
+			for (FColor& C : OutColors) { C.G = C.R; C.B = C.R; }
 		}
 	}
-	
-	GDALClose(Dataset);
-
-	if (bError)
+	else
 	{
-		if (RedBuffer) delete[] RedBuffer;
-		if (GreenBuffer) delete[] GreenBuffer;
-		if (BlueBuffer) delete[] BlueBuffer;
-		if (AlphaBuffer) delete[] AlphaBuffer;
+		int BandMap[3] = { 1, 2, 3 };
+		Err = Dataset->RasterIO(GF_Read, 0, 0, OutWidth, OutHeight, BasePtr + 1, OutWidth, OutHeight, GDT_Byte, NumBands, BandMap, PixelSpace, LineSpace, 1);
+		if (Err == CE_None && NumBands == 1)
+		{
+			for (FColor& C : OutColors) { C.G = C.R; C.B = C.R; }
+		}
+	}
+#endif
+
+	if (Err != CE_None)
+	{
+		UE_LOG(LogGDALInterface, Error, TEXT("Could not read color bands from '%s'."), *File);
+		OutColors.Reset();
 		return false;
 	}
 
-	OutColors.Reset();
-	OutColors.SetNum(OutWidth * OutHeight);
+	return true;
+}
 
-	for (int i = 0; i < OutWidth; i++)
+namespace
+{
+	bool TryGetUniformByteRGBNoData(GDALDataset* Dataset, uint8& OutNoData)
 	{
-		for (int j = 0; j < OutHeight; j++)
+		if (!Dataset || Dataset->GetRasterCount() != 3) return false;
+		double FirstValue = 0;
+		for (int i = 1; i <= 3; i++)
 		{
-			FColor Color = FColor::Black;
-			int k = i + j * OutWidth;
-			if (NumBands >= 1) Color.R = RedBuffer[k];
-			if (NumBands >= 2) Color.G = GreenBuffer[k];
-			if (NumBands >= 3) Color.B = BlueBuffer[k];
-			if (NumBands >= 4) Color.A = AlphaBuffer[k];
-			OutColors[k] = Color;
+			GDALRasterBand* Band = Dataset->GetRasterBand(i);
+			if (!Band || Band->GetRasterDataType() != GDT_Byte || Band->GetColorInterpretation() == GCI_AlphaBand) return false;
+			int bHasNoData = 0;
+			const double Value = Band->GetNoDataValue(&bHasNoData);
+			if (!bHasNoData || Value < 0 || Value > 255 || FMath::FloorToDouble(Value) != Value) return false;
+			if (i == 1) FirstValue = Value;
+			else if (Value != FirstValue) return false;
 		}
+		OutNoData = (uint8) FMath::RoundToInt(FirstValue);
+		return true;
 	}
 
-	if (RedBuffer) delete[] RedBuffer;
-	if (GreenBuffer) delete[] GreenBuffer;
-	if (BlueBuffer) delete[] BlueBuffer;
-	if (AlphaBuffer) delete[] AlphaBuffer;
-	return true;
+	bool HasEdgeNoDataRun(GDALDataset* Dataset, int XOff, int YOff, int SizeX, int SizeY, uint8 NoData, int MinRun)
+	{
+		const int Count = SizeX * SizeY;
+		TArray<uint8> R, G, B;
+		R.SetNumUninitialized(Count);
+		G.SetNumUninitialized(Count);
+		B.SetNumUninitialized(Count);
+		if (
+			Dataset->GetRasterBand(1)->RasterIO(GF_Read, XOff, YOff, SizeX, SizeY, R.GetData(), SizeX, SizeY, GDT_Byte, 0, 0) != CE_None ||
+			Dataset->GetRasterBand(2)->RasterIO(GF_Read, XOff, YOff, SizeX, SizeY, G.GetData(), SizeX, SizeY, GDT_Byte, 0, 0) != CE_None ||
+			Dataset->GetRasterBand(3)->RasterIO(GF_Read, XOff, YOff, SizeX, SizeY, B.GetData(), SizeX, SizeY, GDT_Byte, 0, 0) != CE_None
+		)
+		{
+			return false;
+		}
+		const int Needed = FMath::Min(MinRun, Count);
+		int Run = 0;
+		for (int i = 0; i < Count; i++)
+		{
+			if (R[i] == NoData && G[i] == NoData && B[i] == NoData)
+			{
+				if (++Run >= Needed) return true;
+			}
+			else
+			{
+				Run = 0;
+			}
+		}
+		return false;
+	}
+
+	bool HasBorderNoDataRun(GDALDataset* Dataset, uint8 NoData, int MinRun = 8)
+	{
+		const int Width = Dataset->GetRasterXSize();
+		const int Height = Dataset->GetRasterYSize();
+		if (Width <= 0 || Height <= 0) return false;
+		return
+			HasEdgeNoDataRun(Dataset, 0, 0, Width, 1, NoData, MinRun) ||
+			HasEdgeNoDataRun(Dataset, 0, Height - 1, Width, 1, NoData, MinRun) ||
+			HasEdgeNoDataRun(Dataset, 0, 0, 1, Height, NoData, MinRun) ||
+			HasEdgeNoDataRun(Dataset, Width - 1, 0, 1, Height, NoData, MinRun);
+	}
+
+	GDALDataset* StripNearNoDataCollar(GDALDataset* SrcDataset, uint8 NoData)
+	{
+		const FString Color = FString::Printf(TEXT("%d,%d,%d"), NoData, NoData, NoData);
+		const TArray<FString> NearblackArgs = {
+			TEXT("-of"), TEXT("MEM"),
+			TEXT("-alg"), TEXT("floodfill"),
+			TEXT("-setalpha"),
+			TEXT("-color"), Color,
+			TEXT("-near"), TEXT("15"),
+			TEXT("-nb"), TEXT("2")
+		};
+		char** Argv = nullptr;
+		for (const FString& Arg : NearblackArgs)
+		{
+			Argv = CSLAddString(Argv, TCHAR_TO_UTF8(*Arg));
+		}
+
+		GDALNearblackOptions* Options = GDALNearblackOptionsNew(Argv, nullptr);
+		CSLDestroy(Argv);
+		if (!Options) return nullptr;
+
+		int UsageError = 0;
+		GDALDataset* Cleaned = (GDALDataset*) GDALNearblack("", nullptr, SrcDataset, Options, &UsageError);
+		GDALNearblackOptionsFree(Options);
+		if (!Cleaned) return nullptr;
+
+		const int SrcBands = SrcDataset->GetRasterCount();
+		const int DstBands = Cleaned->GetRasterCount();
+		for (int i = 1; i <= DstBands; i++)
+		{
+			GDALRasterBand* DstBand = Cleaned->GetRasterBand(i);
+			if (!DstBand) continue;
+			DstBand->DeleteNoDataValue();
+			if (i <= SrcBands)
+			{
+				if (GDALRasterBand* SrcBand = SrcDataset->GetRasterBand(i))
+				{
+					DstBand->SetColorInterpretation(SrcBand->GetColorInterpretation());
+				}
+			}
+		}
+
+		return Cleaned;
+	}
+
+	bool WarpDataset(GDALDatasetH SrcDataset, const FString& SourceFile, const FString& TargetFile, const TArray<FString>& Args)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::WarpDataset");
+		TArray<FString> FinalArgs = Args;
+		if (!FinalArgs.Contains(TEXT("-wm")))
+		{
+			FinalArgs.Add(TEXT("-wm"));
+			FinalArgs.Add(TEXT("128"));
+		}
+		bool bHasNumThreads = false;
+		for (const FString& Arg : FinalArgs)
+		{
+			if (Arg.StartsWith(TEXT("NUM_THREADS=")))
+			{
+				bHasNumThreads = true;
+				break;
+			}
+		}
+		if (!bHasNumThreads)
+		{
+			FinalArgs.Add(TEXT("-wo"));
+			FinalArgs.Add(TEXT("NUM_THREADS=2"));
+		}
+
+		UE_LOG(LogGDALInterface, Log, TEXT("Reprojecting using gdalwarp --config GDAL_PAM_ENABLED NO %s \"%s\" \"%s\""),
+			*FString::Join(FinalArgs, TEXT(" ")),
+			*SourceFile,
+			*TargetFile
+		);
+
+		char** WarpArgv = nullptr;
+		for (const FString& Arg : FinalArgs)
+		{
+			WarpArgv = CSLAddString(WarpArgv, TCHAR_TO_UTF8(*Arg));
+		}
+
+		GDALWarpAppOptions* Options = GDALWarpAppOptionsNew(WarpArgv, NULL);
+		CSLDestroy(WarpArgv);
+
+		if (!Options)
+		{
+			LCReporter::ShowError(FText::Format(
+				LOCTEXT("GDALWarpError", "Could not parse gdalwarp options for file {0}.\nError: {1}"),
+				FText::FromString(SourceFile),
+				FText::FromString(FString(CPLGetLastErrorMsg()))
+			));
+			return false;
+		}
+
+		int WarpError = 0;
+		GDALDataset* WarpedDataset = (GDALDataset*) GDALWarp(TCHAR_TO_UTF8(*TargetFile), nullptr, 1, &SrcDataset, Options, &WarpError);
+		GDALWarpAppOptionsFree(Options);
+
+		if (!WarpedDataset)
+		{
+			LCReporter::ShowError(FText::Format(
+				LOCTEXT("GDALWarpError", "Internal GDALWarp error ({0}):\n{1}"),
+				FText::AsNumber(WarpError, &FNumberFormattingOptions::DefaultNoGrouping()),
+				FText::FromString(FString(CPLGetLastErrorMsg()))
+			));
+			return false;
+		}
+		GDALClose(WarpedDataset);
+
+		UE_LOG(LogGDALInterface, Log, TEXT("Finished reprojecting using gdalwarp --config GDAL_PAM_ENABLED NO %s \"%s\" \"%s\""),
+			*FString::Join(FinalArgs, TEXT(" ")),
+			*SourceFile,
+			*TargetFile
+		);
+
+		return true;
+	}
 }
 
 bool GDALInterface::Warp(TArray<FString> SourceFiles, FString TargetFile, FString InCRS, FString OutCRS, bool bCrop, int NoData)
@@ -938,12 +1136,6 @@ bool GDALInterface::Warp(TArray<FString> SourceFiles, FString TargetFile, FStrin
 
 bool GDALInterface::Warp(FString SourceFile, FString TargetFile, TArray<FString> Args)
 {
-	UE_LOG(LogGDALInterface, Log, TEXT("Reprojecting using gdalwarp --config GDAL_PAM_ENABLED NO %s \"%s\" \"%s\""),
-		*FString::Join(Args, TEXT(" ")),
-		*SourceFile,
-		*TargetFile
-	);
-
 	GDALDatasetH SrcDataset = GDALOpen(TCHAR_TO_UTF8(*SourceFile), GA_ReadOnly);
 
 	if (!SrcDataset)
@@ -956,85 +1148,52 @@ bool GDALInterface::Warp(FString SourceFile, FString TargetFile, TArray<FString>
 
 		return false;
 	}
-		
-	
-	char** WarpArgv = nullptr;
 
-	for (auto& Arg : Args)
-	{
-		WarpArgv = CSLAddString(WarpArgv, TCHAR_TO_UTF8(*Arg));
-	}
-
-	GDALWarpAppOptions* Options = GDALWarpAppOptionsNew(WarpArgv, NULL);
-	CSLDestroy(WarpArgv);
-
-	if (!Options)
-	{
-		LCReporter::ShowError(FText::Format(
-			LOCTEXT("GDALWarpError", "Could not parse gdalwarp options for file {0}.\nError: {1}"),
-			FText::FromString(SourceFile),
-			FText::FromString(FString(CPLGetLastErrorMsg()))
-		));
-		
-		GDALClose(SrcDataset);
-		return false;
-	}
-
-	int WarpError = 0;
-	GDALDataset* WarpedDataset = (GDALDataset*) GDALWarp(TCHAR_TO_UTF8(*TargetFile), nullptr, 1, &SrcDataset, Options, &WarpError);
-	GDALClose(SrcDataset);
-
-	if (!WarpedDataset)
-	{
-		LCReporter::ShowError(FText::Format(
-			LOCTEXT("GDALWarpError", "Internal GDALWarp error ({0}):\n{1}"),
-			FText::AsNumber(WarpError, &FNumberFormattingOptions::DefaultNoGrouping()),
-			FText::FromString(FString(CPLGetLastErrorMsg()))
-		));
-
-		return false;
-	}
-	GDALClose(WarpedDataset);
-
-	UE_LOG(LogGDALInterface, Log, TEXT("Finished reprojecting using gdalwarp --config GDAL_PAM_ENABLED NO %s \"%s\" \"%s\""),
-		*FString::Join(Args, TEXT(" ")),
-		*SourceFile,
-		*TargetFile
-	);
-
-	return true;
+	ON_SCOPE_EXIT { GDALClose(SrcDataset); };
+	return WarpDataset(SrcDataset, SourceFile, TargetFile, Args);
 }
 
 bool GDALInterface::Warp(FString SourceFile, FString TargetFile, FString InCRS, FString OutCRS, bool bCrop, int NoData)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::Warp");
+	GDALDataset* SrcDataset = (GDALDataset*) GDALOpen(TCHAR_TO_UTF8(*SourceFile), GA_ReadOnly);
+	if (!SrcDataset)
+	{
+		LCReporter::ShowError(FText::Format(
+			LOCTEXT("GDALWarpOpenError", "Could not open file {0}.\n{1}"),
+			FText::FromString(SourceFile),
+			FText::FromString(FString(CPLGetLastErrorMsg()))
+		));
+		return false;
+	}
+	ON_SCOPE_EXIT { if (SrcDataset) GDALClose(SrcDataset); };
+
 	TArray<FString> Args;
 	Args.Add("-r");
 	Args.Add("bilinear");
 	if (!InCRS.IsEmpty())
 	{
 		Args.Add("-s_srs");
-		Args.Add(TCHAR_TO_UTF8(*InCRS));
+		Args.Add(InCRS);
 	}
 	Args.Add("-t_srs");
-	Args.Add(TCHAR_TO_UTF8(*OutCRS));
-	Args.Add("-dstnodata");
-	Args.Add(TCHAR_TO_UTF8(*FString::SanitizeFloat(NoData)));
-	if (!bCrop) Args.Add("-dstalpha");
+	Args.Add(OutCRS);
 
 	FVector4d Coordinates, Converted;
 	OGRSpatialReference InRs, OutRs;
 	const bool bOutOk = SetCRSFromUserInput(OutRs, OutCRS);
 	if (bCrop && !bOutOk) return false;
 	const bool bOutGeographic = bOutOk && OutRs.IsGeographic();
+	bool bInRsReady = false;
 
 	if (bCrop || bOutGeographic)
 	{
-		if (!GDALInterface::GetCoordinates(Coordinates, { SourceFile })) return false;
-		if (!SetCRSFromUserInput(InRs, InCRS, false) && !SetCRSFromFile(InRs, SourceFile, true)) return false;
+		if (!GDALInterface::GetCoordinates(Coordinates, SrcDataset)) return false;
+		if (!SetCRSFromUserInput(InRs, InCRS, false) && !SetCRSFromDataset(InRs, SrcDataset, true)) return false;
+		bInRsReady = true;
 		if (!GDALInterface::ConvertCoordinates(Coordinates, bCrop, Converted, InRs, OutRs)) return false;
 		bool bAddExtent = bCrop;
 
-		// antimeridian: an edge at +-180 can come back with the opposite sign, which makes the target extent span the whole globe
 		if (bOutGeographic)
 		{
 			if (Converted[0] > Converted[1])
@@ -1049,14 +1208,96 @@ bool GDALInterface::Warp(FString SourceFile, FString TargetFile, FString InCRS, 
 		if (bAddExtent)
 		{
 			Args.Add("-te");
-			Args.Add(TCHAR_TO_UTF8(*FString::SanitizeFloat(FMath::Min(Converted[0], Converted[1]))));
-			Args.Add(TCHAR_TO_UTF8(*FString::SanitizeFloat(FMath::Min(Converted[2], Converted[3]))));
-			Args.Add(TCHAR_TO_UTF8(*FString::SanitizeFloat(FMath::Max(Converted[0], Converted[1]))));
-			Args.Add(TCHAR_TO_UTF8(*FString::SanitizeFloat(FMath::Max(Converted[2], Converted[3]))));
+			Args.Add(FString::SanitizeFloat(FMath::Min(Converted[0], Converted[1])));
+			Args.Add(FString::SanitizeFloat(FMath::Min(Converted[2], Converted[3])));
+			Args.Add(FString::SanitizeFloat(FMath::Max(Converted[0], Converted[1])));
+			Args.Add(FString::SanitizeFloat(FMath::Max(Converted[2], Converted[3])));
 		}
 	}
 
-	return Warp(SourceFile, TargetFile, Args);
+	int NumBands = SrcDataset->GetRasterCount();
+	bool bHasAlpha = HasAlphaBand(SrcDataset);
+	uint8 RGBNoData = 0;
+	const bool bUniformRGBNoData = !bHasAlpha && TryGetUniformByteRGBNoData(SrcDataset, RGBNoData);
+	const bool bNeedsCollarStrip = bUniformRGBNoData && HasBorderNoDataRun(SrcDataset, RGBNoData);
+
+	if (bCrop && bInRsReady && bOutOk && !bUniformRGBNoData && Coordinates[0] <= Coordinates[1])
+	{
+		GDALDriver* Driver = SrcDataset->GetDriver();
+		const bool bIsGTiff = Driver && FCStringAnsi::Stricmp(Driver->GetDescription(), "GTiff") == 0;
+		const FString TargetExt = FPaths::GetExtension(TargetFile);
+		const bool bTargetIsTiff = TargetExt.Equals(TEXT("tif"), ESearchCase::IgnoreCase) || TargetExt.Equals(TEXT("tiff"), ESearchCase::IgnoreCase);
+		bool bSingleFile = false;
+		if (bIsGTiff && bTargetIsTiff)
+		{
+			char** FileList = SrcDataset->GetFileList();
+			bSingleFile = FileList && FileList[0] && !FileList[1];
+			CSLDestroy(FileList);
+		}
+		OGRSpatialReference EmbeddedRs;
+		const bool bHasEmbeddedCRS = bSingleFile && SetCRSFromDataset(EmbeddedRs, SrcDataset, false) && !EmbeddedRs.IsEmpty();
+		double GeoTransform[6];
+		const bool bNorthUp = bHasEmbeddedCRS && SrcDataset->GetGeoTransform(GeoTransform) == CE_None && GeoTransform[1] > 0 && GeoTransform[2] == 0 && GeoTransform[4] == 0 && GeoTransform[5] < 0;
+		if (bNorthUp && EmbeddedRs.IsSame(&OutRs) && InRs.IsSame(&OutRs))
+			{
+				TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::Warp::CopyNoOp");
+				GDALClose(SrcDataset);
+				SrcDataset = nullptr;
+				if (FPaths::IsSamePath(SourceFile, TargetFile)) return true;
+				if (IFileManager::Get().Copy(*TargetFile, *SourceFile) == COPY_OK) return true;
+				SrcDataset = (GDALDataset*) GDALOpen(TCHAR_TO_UTF8(*SourceFile), GA_ReadOnly);
+				if (!SrcDataset) return false;
+			}
+	}
+
+	if (bUniformRGBNoData)
+	{
+		if (bNeedsCollarStrip)
+		{
+			if (GDALDataset* Cleaned = StripNearNoDataCollar(SrcDataset, RGBNoData))
+			{
+				GDALClose(SrcDataset);
+				SrcDataset = Cleaned;
+				NumBands = SrcDataset->GetRasterCount();
+				bHasAlpha = HasAlphaBand(SrcDataset);
+			}
+		}
+		else
+		{
+			Args.Add("-srcnodata");
+			Args.Add("None");
+		}
+	}
+
+	if (NumBands > 1)
+	{
+		Args.Add("-wo");
+		Args.Add("UNIFIED_SRC_NODATA=YES");
+	}
+
+	if (!bCrop || bHasAlpha || NumBands >= 3)
+	{
+		Args.Add("-wo");
+		Args.Add("INIT_DEST=0");
+		if (!bCrop && !bHasAlpha) Args.Add("-dstalpha");
+	}
+	else
+	{
+		if (NumBands == 1 && NoData < 0)
+		{
+			GDALRasterBand* FirstBand = SrcDataset->GetRasterBand(1);
+			const GDALDataType BandType = FirstBand ? FirstBand->GetRasterDataType() : GDT_Unknown;
+			if (BandType == GDT_Byte || BandType == GDT_UInt16 || BandType == GDT_UInt32)
+			{
+				Args.Add("-ot");
+				Args.Add("Float32");
+			}
+		}
+		Args.Add("-dstnodata");
+		Args.Add(FString::SanitizeFloat(NoData));
+	}
+
+	return WarpDataset(SrcDataset, SourceFile, TargetFile, Args);
 }
 
 namespace

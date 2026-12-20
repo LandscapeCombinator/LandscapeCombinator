@@ -87,6 +87,7 @@ void FGDALInterfaceModule::SetGDALPaths()
 	CPLSetConfigOption("PROJ_DATA", TCHAR_TO_ANSI(*PROJData));
 	CPLSetConfigOption("PROJ_LIB", TCHAR_TO_ANSI(*PROJData));
 	CPLSetConfigOption("GDAL_PAM_ENABLED", "NO");
+	CPLSetConfigOption("GDAL_CACHEMAX", "128");
 	CPLSetConfigOption("CPL_DEBUG", "YES");
 	CPLSetConfigOption("OSM_CONFIG_FILE", TCHAR_TO_ANSI(*OSMConf));
 	auto PROJDataConv = StringCast<ANSICHAR>(*PROJData);
@@ -100,6 +101,7 @@ void FGDALInterfaceModule::SetGDALPaths()
 	UE_LOG(LogGDALInterface, Log, TEXT("Set OSM_CONFIG_FILE to: %s"), *OSMConf);
 	OSRSetPROJSearchPaths(ProjPaths);
 	GDALAllRegister();
+	GDALSetCacheMax64(128LL * 1024 * 1024);
 	OGRRegisterAll();
 }
 
