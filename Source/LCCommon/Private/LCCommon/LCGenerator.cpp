@@ -440,7 +440,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool
 	uint32 DepGenCount = 0;
 
 	const TWeakObjectPtr<AActor> WeakSelf = Self;
-	auto Finish = [this, WeakSelf, &bPositionBased, &DepGenCount](bool bSuccess)
+	auto Finish = [this, WeakSelf, &bPositionBased, &DepGenCount, &MissingTiles](bool bSuccess)
 	{
 		if (!WeakSelf.IsValid()) return false;
 		const EGeneratorStatus NextStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
