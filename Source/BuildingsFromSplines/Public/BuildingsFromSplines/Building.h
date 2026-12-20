@@ -100,7 +100,9 @@ public:
 	bool GenerateBuilding_Internal(FName SpawnedActorsPathOverride);
 
 	bool PrepareBuilding();
-	static bool BuildAndFinish(TWeakObjectPtr<ABuilding> WeakThis, FName SpawnedActorsPathOverride, TFunction<void()> OnFinished = nullptr);
+	bool BuildMesh();
+	bool FinishBuilding(FName SpawnedActorsPathOverride);
+	void AbortBuilding();
 
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Building",
 		meta = (DisplayPriority = "100")
@@ -217,8 +219,6 @@ protected:
 	bool NeedsStairs() const;
 	void PlaceStairsHandle();
 	void GatherCutouts();
-	bool BuildMesh();
-	bool FinishBuilding(FName SpawnedActorsPathOverride, bool& bOutRebuild);
 	void ApplyMaterials();
 	void ApplyCollisionSettings();
 	void PublishMesh(FName SpawnedActorsPathOverride);

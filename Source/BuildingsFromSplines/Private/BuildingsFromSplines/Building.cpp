@@ -5,6 +5,7 @@
 #include "BuildingsFromSplines/LogBuildingsFromSplines.h"
 #include "OSMUserData/OSMUserData.h"
 #include "LCCommon/LCBlueprintLibrary.h"
+#include "LCCommon/ActorsGenerator.h"
 #include "LCCommon/Expression.h"
 #include "LCCommon/ActorSelection.h"
 #include "ConcurrencyHelpers/Concurrency.h"
@@ -1765,9 +1766,13 @@ void ABuilding::GenerateBuilding()
 
 bool ABuilding::GenerateBuilding_Internal(FName SpawnedActorsPathOverride)
 {
-	TWeakObjectPtr<ABuilding> WeakThis(this);
-	return Concurrency::RunOnGameThreadAndWait([WeakThis]() { return WeakThis.IsValid() && WeakThis->PrepareBuilding(); })
-		&& BuildAndFinish(WeakThis, SpawnedActorsPathOverride);
+	return AActorsGenerator::RunOffGameThreadActorBuild(
+		!Self.IsExplicitlyNull() ? Self : TWeakObjectPtr<AActor>(this),
+		[this]() { return PrepareBuilding(); },
+		[this]() { return BuildMesh(); },
+		[this, SpawnedActorsPathOverride]() { return FinishBuilding(SpawnedActorsPathOverride); },
+		[this]() { AbortBuilding(); }
+	);
 }
 
 bool ABuilding::ResolveLevels()
@@ -1863,59 +1868,42 @@ bool ABuilding::BuildMesh()
 	return bBuilt;
 }
 
-bool ABuilding::BuildAndFinish(TWeakObjectPtr<ABuilding> WeakThis, FName SpawnedActorsPathOverride, TFunction<void()> OnFinished)
+void ABuilding::AbortBuilding()
 {
-	auto Pin = [WeakThis]()
-	{
-		FGCScopeGuard Guard;
-		return TStrongObjectPtr<ABuilding>(WeakThis.Get());
-	};
-
-	TSharedRef<bool, ESPMode::ThreadSafe> bRebuild = MakeShared<bool, ESPMode::ThreadSafe>(true);
-	while (*bRebuild)
-	{
-		*bRebuild = false;
-
-		bool bBuilt = false;
-		{
-			const TStrongObjectPtr<ABuilding> This = Pin();
-			bBuilt = This.IsValid() && This->BuildMesh();
-		}
-
-		TSharedRef<std::atomic<bool>> bHopRan = MakeShared<std::atomic<bool>>(false);
-		if (!Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, bBuilt, SpawnedActorsPathOverride, OnFinished, bRebuild, bHopRan]() {
-			*bHopRan = true;
-			ABuilding* This = WeakThis.Get();
-			if (!This) return false;
-			This->bIsGenerating = false;
-			if (!bBuilt || !This->bPrepared || !This->FinishBuilding(SpawnedActorsPathOverride, *bRebuild)) return false;
-			if (!*bRebuild && OnFinished) OnFinished();
-			return true;
-		}))
-		{
-			const TStrongObjectPtr<ABuilding> This = Pin();
-			if (!*bHopRan && This.IsValid()) This->bIsGenerating = false;
-			return false;
-		}
-	}
-	return true;
+	bIsGenerating = false;
 }
 
-bool ABuilding::FinishBuilding(FName SpawnedActorsPathOverride, bool& bOutRebuild)
+bool ABuilding::FinishBuilding(FName SpawnedActorsPathOverride)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("FinishBuilding");
 
-	ApplyMaterials();
-	ApplyCollisionSettings();
-	PublishMesh(SpawnedActorsPathOverride);
-	SetReceivesDecals();
+	if (!bPrepared)
+	{
+		AbortBuilding();
+		return false;
+	}
+
+	auto Publish = [&]()
+	{
+		ApplyMaterials();
+		ApplyCollisionSettings();
+		PublishMesh(SpawnedActorsPathOverride);
+		SetReceivesDecals();
+	};
+	Publish();
 
 	if (TryPushOutOfCollision() && ResolvedBCfg->bReprojectSplineOnLandscapeAfterPush)
 	{
-		bOutRebuild = PrepareBuilding();
-		return bOutRebuild;
+		bIsGenerating = false;
+		if (!PrepareBuilding() || !BuildMesh())
+		{
+			AbortBuilding();
+			return false;
+		}
+		Publish();
 	}
 
+	bIsGenerating = false;
 	return true;
 }
 

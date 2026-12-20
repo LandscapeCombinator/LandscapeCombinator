@@ -5,24 +5,11 @@
 
 #include "OSMUserData/OSMUserData.h"
 #include "LCCommon/LCBlueprintLibrary.h"
-#include "Coordinates/LevelCoordinates.h"
-#include "ConcurrencyHelpers/Concurrency.h"
+#include "Coordinates/GlobalCoordinates.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
-#include "Components/SplineMeshComponent.h"
-#include "Logging/StructuredLog.h"
-#include "Kismet/GameplayStatics.h"
-#include "Misc/MessageDialog.h"
 #include "Misc/ScopeExit.h"
-#include "Misc/EngineVersionComparison.h"
 #include "Engine/World.h"
-#include "Engine/Engine.h"
-
-#if UE_VERSION_OLDER_THAN(5, 8, 0)
-#include "TransactionCommon.h"
-#else
-#include "Misc/TransactionCommon.h"
-#endif
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(BuildingsFromSplines)
 
@@ -63,7 +50,7 @@ std::atomic<int32> ABuildingsFromSplines::NumGenerating = 0;
 
 ABuildingsFromSplines::ABuildingsFromSplines()
 {
-	PrimaryActorTick.bCanEverTick = false;
+	SpawnedActorsPath = TEXT("BuildingsFromSplines");
 
 	FWeightedBuildingConfiguration WBCFG;
 	WBCFG.BuildingConfiguration = CreateDefaultSubobject<UBuildingConfiguration>(TEXT("BuildingConfiguration"));
@@ -75,74 +62,11 @@ bool ABuildingsFromSplines::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 	return GenerateBuildings(SpawnedActorsPathOverride, bIsUserInitiated);
 }
 
-bool ABuildingsFromSplines::Cleanup_Implementation(bool bSkipPrompt)
-{
-	ResetCancelIfIdle();
-	Modify();
-	
-	if (DeleteGeneratedObjects(bSkipPrompt))
-	{
-		Buildings.Empty();
-		ProcessedSplines.Empty();
-		return true;
-	}
-	else
-	{
-		return false;
-	}
-}
-
 bool ABuildingsFromSplines::GenerateBuildings(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
-	Modify();
-
-	if (BuildingConfigurations.IsEmpty())
-	{
-		LCReporter::ShowError(
-			LOCTEXT("NoBuildingConfiguration", "BuildingsFromSplines: No Building Configurations.")
-		);
-		return false;
-	}
-
-	if (bDeleteOldBuildingsWhenCreatingBuildings)
-	{
-		if (!Execute_Cleanup(this, !bIsUserInitiated)) return false;
-	}
-
-	TArray<TWeakObjectPtr<USplineComponent>> NewSplines;
-
-	if (!Concurrency::RunOnGameThreadAndWait([&]() {
-		if (!IsValid(GetWorld())) return false;
-		const auto SplineComponents = ULCBlueprintLibrary::FindSplineComponents(GetWorld(), bIsUserInitiated, SplinesTag, SplineComponentsTag);
-		UE_LOG(LogBuildingsFromSplines, Log, TEXT("Found %d spline components to create buildings"), SplineComponents.Num());
-
-		for (USplineComponent* SplineComponent : SplineComponents)
-		{
-			if (!bSkipExistingBuildings || !ProcessedSplines.Contains(SplineComponent)) NewSplines.Add(SplineComponent);
-		}
-		return true;
-	}))
-		return false; // fail silently because the world has ended
-
-	if (!IsValid(GetWorld())) return false; // fail silently because the world has ended
-
-	TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false).Get();
-	TWeakObjectPtr<ABuildingsFromSplines> WeakThis(this);
-
 	NumGenerating++;
 	ON_SCOPE_EXIT { NumGenerating--; };
-
-	const bool bContinue = bContinueDespiteErrors;
-	std::atomic<bool> bStop = false;
-	const bool bSuccess = Concurrency::RunManyAndWait<TWeakObjectPtr<USplineComponent>>(NewSplines, [&](TWeakObjectPtr<USplineComponent> WeakSpline)
-	{
-		if (bStop) return false;
-		if (GenerateBuilding(WeakThis, WeakSpline, WeakCoordinates, SpawnedActorsPathOverride)) return true;
-		if (!bContinue) bStop = true;
-		return false;
-	}, IsInGameThread() ? 1 : FMath::Max(1, MaxParallelBuildings));
-
-	return bSuccess || bContinue;
+	return Super::OnGenerate(SpawnedActorsPathOverride, bIsUserInitiated);
 }
 
 void ABuildingsFromSplines::ClearBuildings()
@@ -150,36 +74,17 @@ void ABuildingsFromSplines::ClearBuildings()
 	Execute_Cleanup(this, false);
 }
 
-bool ABuildingsFromSplines::GenerateBuilding(TWeakObjectPtr<ABuildingsFromSplines> WeakThis, TWeakObjectPtr<USplineComponent> WeakSpline, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FName SpawnedActorsPathOverride)
+bool ABuildingsFromSplines::BeginGeneration()
 {
-	TSharedRef<TWeakObjectPtr<ABuilding>, ESPMode::ThreadSafe> Building = MakeShared<TWeakObjectPtr<ABuilding>, ESPMode::ThreadSafe>();
+	if (!BuildingConfigurations.IsEmpty()) return true;
 
-	auto MarkProcessed = [WeakThis, WeakSpline]()
-	{
-		if (WeakThis.IsValid() && WeakSpline.IsValid()) WeakThis->ProcessedSplines.Add(WeakSpline.Get());
-	};
-
-	const bool bSpawned = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, WeakSpline, WeakCoordinates, SpawnedActorsPathOverride, Building, MarkProcessed]() {
-		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld()) || !WeakSpline.IsValid()) return false; // fail silently, the game has probably ended
-		if (!WeakThis->SpawnBuilding(WeakSpline.Get(), WeakCoordinates.Get(), SpawnedActorsPathOverride, *Building)) return false;
-		if (Building->IsExplicitlyNull()) MarkProcessed();
-		return true;
-	});
-
-	if (bSpawned && (Building->IsExplicitlyNull() || ABuilding::BuildAndFinish(*Building, SpawnedActorsPathOverride, MarkProcessed))) return true;
-
-	const bool bDestroyed = bSpawned && !Building->IsValid();
-	AsyncTask(ENamedThreads::GameThread, [WeakThis, Building]()
-	{
-		ABuilding* FailedBuilding = Building->Get();
-		if (!FailedBuilding) return;
-		if (WeakThis.IsValid()) WeakThis->Buildings.Remove(FailedBuilding);
-		FailedBuilding->Destroy();
-	});
-	return bDestroyed;
+	LCReporter::ShowError(
+		LOCTEXT("NoBuildingConfiguration", "BuildingsFromSplines: No Building Configurations.")
+	);
+	return false;
 }
 
-bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, FName SpawnedActorsPathOverride, TWeakObjectPtr<ABuilding>& OutBuilding)
+bool ABuildingsFromSplines::SpawnActorForSpline(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, AActor*& OutActor)
 {
 	int NumPoints = SplineComponent->GetNumberOfSplinePoints();
 	if (NumPoints <= 1)
@@ -197,7 +102,6 @@ bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, con
 
 	double MaxDistance = 0;
 	FRotator RotatorForLargestSegment = FRotator();
-	int MaxDistanceIndex = 0;
 	double SignedArea = 0;
 	for (int i = 0; i < NumPoints; i++)
 	{
@@ -213,7 +117,6 @@ bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, con
 		if (Distance > MaxDistance)
 		{
 			MaxDistance = Distance;
-			MaxDistanceIndex = i;
 			RotatorForLargestSegment = FQuat::FindBetweenVectors(FVector(1, 0, 0), Direction).Rotator();
 		}
 	}
@@ -230,54 +133,32 @@ bool ABuildingsFromSplines::SpawnBuilding(USplineComponent* SplineComponent, con
 		return false;
 	}
 
-	ALevelCoordinates::InheritBody(Building, this);
-
-#if WITH_EDITOR
-	ULCBlueprintLibrary::SetFolderPath2(Building, SpawnedActorsPathOverride, SpawnedActorsPath);
-#endif
-
-	Buildings.Add(Building);
-
 	UOSMUserData* SplineOSMUserData = UOSMUserData::Get(SplineComponent);
 	Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(BuildingConfigurations, SplineOSMUserData, AreaInSquareMeters);
+	CopySplinePoints(SplineComponent, Building->SplineComponent);
 
-	Building->SplineComponent->ClearSplinePoints();
-	for (int i = 0; i < NumPoints; i++)
-	{
-		Building->SplineComponent->AddSplinePoint(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World), ESplineCoordinateSpace::World, false);
-		Building->SplineComponent->SetSplinePointType(i, SplineComponent->GetSplinePointType(i), false);
-	}
-	Building->SplineComponent->UpdateSpline();
-	
-	UOSMUserData::Copy(SplineComponent, Building->GetRootComponent());
-
-#if WITH_EDITOR
-	Building->SetIsSpatiallyLoaded(bBuildingsSpatiallyLoaded);
-#endif
-
-	OutBuilding = Building;
-	return Building->PrepareBuilding();
+	OutActor = Building;
+	return true;
 }
 
-#if WITH_EDITOR
-
-AActor *ABuildingsFromSplines::Duplicate(FName FromName, FName ToName)
+bool ABuildingsFromSplines::PrepareActor(AActor* Actor)
 {
-	if (ABuildingsFromSplines *NewBuildingsFromSplines =
-		Cast<ABuildingsFromSplines>(GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(this)))
-	{
-		NewBuildingsFromSplines->SplinesTag = ULCBlueprintLibrary::ReplaceName(SplinesTag, FromName, ToName);
-		NewBuildingsFromSplines->SplineComponentsTag = ULCBlueprintLibrary::ReplaceName(SplineComponentsTag, FromName, ToName);
-
-		return NewBuildingsFromSplines;
-	}
-	else
-	{
-		LCReporter::ShowError(LOCTEXT("ABuildingsFromSplines::DuplicateActor", "Failed to duplicate actor."));
-		return nullptr;
-	}
+	return CastChecked<ABuilding>(Actor)->PrepareBuilding();
 }
 
-#endif
+bool ABuildingsFromSplines::BuildActor(AActor* Actor)
+{
+	return CastChecked<ABuilding>(Actor)->BuildMesh();
+}
+
+bool ABuildingsFromSplines::FinishActor(AActor* Actor, FName SpawnedActorsPathOverride)
+{
+	return CastChecked<ABuilding>(Actor)->FinishBuilding(SpawnedActorsPathOverride);
+}
+
+void ABuildingsFromSplines::AbortActor(AActor* Actor)
+{
+	CastChecked<ABuilding>(Actor)->AbortBuilding();
+}
 
 #undef LOCTEXT_NAMESPACE

@@ -4,21 +4,16 @@
 
 #include "BuildingsFromSplines/LogBuildingsFromSplines.h"
 #include "BuildingsFromSplines/Building.h"
-#include "LCCommon/LCGenerator.h"
-#include "ConcurrencyHelpers/LCReporter.h"
+#include "LCCommon/ActorsFromSplines.h"
 
-#include "Components/SplineComponent.h" 
 #include <atomic>
 
 #include "BuildingsFromSplines.generated.h"
 
-#define LOCTEXT_NAMESPACE "FBuildingsFromSplinesModule"
-
-class UGlobalCoordinates;
 class UOSMUserData;
 
 USTRUCT(BlueprintType)
-struct FWeightedBuildingConfiguration
+struct BUILDINGSFROMSPLINES_API FWeightedBuildingConfiguration
 {
 	GENERATED_BODY()
 
@@ -55,81 +50,19 @@ struct FWeightedBuildingConfiguration
 };
 
 
-UCLASS(PrioritizeCategories = "Buildings")
-class BUILDINGSFROMSPLINES_API ABuildingsFromSplines : public AActor, public ILCGenerator
+UCLASS(PrioritizeCategories = ("Buildings", "Generation"))
+class BUILDINGSFROMSPLINES_API ABuildingsFromSplines : public AActorsFromSplines
 {
 	GENERATED_BODY()
 
 public:
 	ABuildingsFromSplines();
 
-	/* Delete previous buildings before generating new ones */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-7")
-	)
-	bool bDeleteOldBuildingsWhenCreatingBuildings = true;
-
-	/* Check this to skip splines for which there already exist a building from previous runs */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-6")
-	)
-	bool bSkipExistingBuildings = true;
-
-	/* Maximum number of buildings generated at the same time, 1 to generate them one by one */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-5", ClampMin = "1")
-	)
-	int32 MaxParallelBuildings = 8;
-
-	/* Continue generating buildings even when some have errors */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-5")
-	)
-	bool bContinueDespiteErrors = false;
-
-	/* The folder in which to create the buildings.  This setting is unused when generating from a combination or from blueprints. */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-4")
-	)
-	FName SpawnedActorsPath = TEXT("BuildingsFromSplines");
-
-	/* The tag of the actors containing spline components to search for. If None, all actors will be used. */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-3")
-	)
-	FName SplinesTag;
-	
-	/* The tag of the Spline Components to use to generate buildings. If None, all spline components will be used. */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "-2")
-	)
-	FName SplineComponentsTag;
-	
-	/* Whether the generated buildings are spatially loaded. */
-	UPROPERTY(AdvancedDisplay,
-		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
-		meta = (DisplayPriority = "0")
-	)
-	bool bBuildingsSpatiallyLoaded = false;
-	
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "Buildings",
 		meta = (DisplayPriority = "2")
 	)
 	TArray<FWeightedBuildingConfiguration> BuildingConfigurations;
-
-	UPROPERTY(
-		EditAnywhere, DuplicateTransient, Category = "Buildings",
-		meta = (EditCondition = "false", EditConditionHides)
-	)
-	TArray<TSoftObjectPtr<ABuilding>> Buildings;
 
 	UFUNCTION(BlueprintCallable, Category = "Buildings",
 		meta = (DisplayPriority = "100")
@@ -145,35 +78,20 @@ public:
 
 	static bool IsAnyGenerating() { return NumGenerating > 0; }
 
-	virtual TArray<UObject*> GetGeneratedObjects() const {
-		TArray<UObject*> GeneratedObjects;
-		for (const TSoftObjectPtr<ABuilding>& Building : Buildings)
-		{
-			if (Building.IsValid())
-			{
-				GeneratedObjects.Add(Building.Get());
-			}
-		}
-		return GeneratedObjects;
-	}
-
-	virtual bool Cleanup_Implementation(bool bSkipPrompt) override;
-
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "Buildings",
 		meta = (DisplayPriority = "4", DisplayName = "Clear Buildings")
 	)
 	void ClearBuildings();
 
-#if WITH_EDITOR
-	virtual AActor* Duplicate(FName FromName, FName ToName) override;
-#endif
-
 protected:
+	virtual bool BeginGeneration() override;
+	virtual bool SpawnActorForSpline(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, AActor*& OutActor) override;
+	virtual bool BuildsActorsOffGameThread() const override { return true; }
+	virtual bool PrepareActor(AActor* Actor) override;
+	virtual bool BuildActor(AActor* Actor) override;
+	virtual bool FinishActor(AActor* Actor, FName SpawnedActorsPathOverride) override;
+	virtual void AbortActor(AActor* Actor) override;
 
-	static bool GenerateBuilding(TWeakObjectPtr<ABuildingsFromSplines> WeakThis, TWeakObjectPtr<USplineComponent> WeakSpline, TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates, FName SpawnedActorsPathOverride);
-	bool SpawnBuilding(USplineComponent* SplineComponent, const UGlobalCoordinates* GlobalCoordinates, FName SpawnedActorsPathOverride, TWeakObjectPtr<ABuilding>& OutBuilding);
-	TSet<USplineComponent*> ProcessedSplines;
+private:
 	static std::atomic<int32> NumGenerating;
 };
-
-#undef LOCTEXT_NAMESPACE
