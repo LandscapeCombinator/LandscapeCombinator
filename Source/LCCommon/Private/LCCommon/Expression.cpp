@@ -280,106 +280,338 @@ void FExpression::EnqueueTopLevelRepeats(TQueue<FExpression*>& Queue)
 	for (FExpression* Child: Children) if (Child) Child->EnqueueTopLevelRepeats(Queue);
 }
 
-void FExpression::UnrollOnce()
+namespace
 {
-	if (ExprType != EExprType::Repeat || !RepeatedChild) return;
+	constexpr double InfCostThreshold = DBL_MAX * 0.5;
+	constexpr double CostEpsilon = 1e-6;
 
-	FExpression* Copy = Clone();
+	double AddSaturated(double A, double B)
+	{
+		return (A >= InfCostThreshold || B >= InfCostThreshold) ? DBL_MAX : (A + B);
+	}
 
-	// Current node becomes Concat
-	ExprType = EExprType::Concat;
-	Children.Empty();
-	Children.Add(RepeatedChild); // repeat child is left of concat
-	Children.Add(Copy); // the copy is the right of concat
+	double MulSaturated(int32 Count, double Val)
+	{
+		if (Count <= 0) return 0.0;
+		if (Val >= InfCostThreshold / static_cast<double>(Count)) return DBL_MAX;
+		return static_cast<double>(Count) * Val;
+	}
 
-	RepeatedChild = nullptr;
+	struct FConcatBounds
+	{
+		double FiniteMin = 0.0;
+		double FiniteMax = 0.0;
+		int32 InfMinCount = 0;
+		int32 InfMaxCount = 0;
+
+		static FConcatBounds Build(const TArray<FExpression*>& Children)
+		{
+			FConcatBounds B;
+			for (const FExpression* Child : Children) B.Add(Child);
+			return B;
+		}
+
+		void Add(const FExpression* Child)
+		{
+			if (!Child) return;
+			if (Child->MinCost >= InfCostThreshold) InfMinCount++;
+			else FiniteMin += Child->MinCost;
+			if (Child->MaxCost >= InfCostThreshold) InfMaxCount++;
+			else FiniteMax += Child->MaxCost;
+		}
+
+		void Remove(const FExpression* Child)
+		{
+			if (!Child) return;
+			if (Child->MinCost >= InfCostThreshold) InfMinCount--;
+			else FiniteMin -= Child->MinCost;
+			if (Child->MaxCost >= InfCostThreshold) InfMaxCount--;
+			else FiniteMax -= Child->MaxCost;
+		}
+
+		TPair<double, double> ChildBudget(const FExpression* Child, double BMin, double BMax) const
+		{
+			const bool bChildInfMin = Child->MinCost >= InfCostThreshold;
+			const bool bChildInfMax = Child->MaxCost >= InfCostThreshold;
+			const bool bOthersInfMin = (InfMinCount - (bChildInfMin ? 1 : 0)) > 0;
+			const bool bOthersInfMax = (InfMaxCount - (bChildInfMax ? 1 : 0)) > 0;
+			const double OthersMin = bOthersInfMin ? DBL_MAX : FMath::Max(0.0, FiniteMin - (bChildInfMin ? 0.0 : Child->MinCost));
+			const double OthersMax = bOthersInfMax ? DBL_MAX : FMath::Max(0.0, FiniteMax - (bChildInfMax ? 0.0 : Child->MaxCost));
+			const double ChildBMin = bOthersInfMax ? 0.0 : FMath::Max(0.0, BMin - OthersMax);
+			const double ChildBMax = (BMax >= InfCostThreshold) ? DBL_MAX : (bOthersInfMin ? 0.0 : FMath::Max(0.0, BMax - OthersMin));
+			return { ChildBMin, ChildBMax };
+		}
+	};
+
+	double ComputeNonRepeatSlack(const FExpression* Expr)
+	{
+		if (!Expr || Expr->ExprType == EExprType::Repeat) return 0.0;
+		if (Expr->ExprType == EExprType::Leaf)
+		{
+			if (Expr->MaxCost >= InfCostThreshold) return DBL_MAX;
+			return FMath::Max(0.0, Expr->MaxCost - Expr->MinCost);
+		}
+		if (Expr->ExprType == EExprType::Concat)
+		{
+			double Slack = 0.0;
+			for (const FExpression* Child : Expr->Children) Slack = AddSaturated(Slack, ComputeNonRepeatSlack(Child));
+			return Slack;
+		}
+		return 0.0;
+	}
 }
 
-void FExpression::ComputeMinCost(TFunction<double(const FString&)> CostFn)
+void FExpression::ComputeCostBounds(TFunctionRef<TPair<double, double>(const FString&)> CostBoundsFn)
 {
-	double Result = 0.0;
 	switch (ExprType)
 	{
 	case EExprType::Leaf:
 	{
-		MinCost = CostFn(Symbol);
+		const TPair<double, double> Bounds = CostBoundsFn(Symbol);
+		MinCost = Bounds.Key;
+		MaxCost = FMath::Max(Bounds.Key, Bounds.Value);
 		break;
 	}
 	case EExprType::Concat:
 	{
-		MinCost = 0;
-		for (auto& Child: Children)
+		MinCost = 0.0;
+		MaxCost = 0.0;
+		for (FExpression* Child : Children)
 		{
 			if (!Child) continue;
-			
-			Child->ComputeMinCost(CostFn);
-			MinCost += Child->MinCost;
+			Child->ComputeCostBounds(CostBoundsFn);
+			MinCost = AddSaturated(MinCost, Child->MinCost);
+			MaxCost = AddSaturated(MaxCost, Child->MaxCost);
 		}
 		break;
 	}
 	case EExprType::Repeat:
 	{
-		if (!RepeatedChild) MinCost = DBL_MAX;
+		if (!RepeatedChild)
+		{
+			MinCost = DBL_MAX;
+			MaxCost = 0.0;
+		}
 		else
 		{
-			RepeatedChild->ComputeMinCost(CostFn);
-
-			if (RepeatCount > 0) MinCost = RepeatCount * RepeatedChild->MinCost;
-			else if (Repetition == ERepetitionType::ZeroOrMore) MinCost = 0;
-			else MinCost = RepeatedChild->MinCost; // OneOrMore
+			RepeatedChild->ComputeCostBounds(CostBoundsFn);
+			if (RepeatCount > 0)
+			{
+				MinCost = MulSaturated(RepeatCount, RepeatedChild->MinCost);
+				MaxCost = MulSaturated(RepeatCount, RepeatedChild->MaxCost);
+			}
+			else if (Repetition == ERepetitionType::ZeroOrMore)
+			{
+				MinCost = 0.0;
+				MaxCost = RepeatedChild->MaxCost > 0.0 ? DBL_MAX : 0.0;
+			}
+			else
+			{
+				MinCost = RepeatedChild->MinCost;
+				MaxCost = RepeatedChild->MaxCost > 0.0 ? DBL_MAX : RepeatedChild->MinCost;
+			}
 		}
 		break;
 	}
 	case EExprType::RandomChoice:
 	{
 		MinCost = DBL_MAX;
-		for (auto& Choice : Choices)
+		MaxCost = 0.0;
+		bool bAny = false;
+		for (FWeightedChild& Choice : Choices)
 		{
 			if (!Choice.Child) continue;
-
-			Choice.Child->ComputeMinCost(CostFn);
+			Choice.Child->ComputeCostBounds(CostBoundsFn);
 			MinCost = FMath::Min(MinCost, Choice.Child->MinCost);
+			MaxCost = FMath::Max(MaxCost, Choice.Child->MaxCost);
+			bAny = true;
 		}
+		if (!bAny) MinCost = 0.0;
 		break;
-	}}
+	}
+	}
+}
+
+void FExpression::ComputeMinCost(TFunction<double(const FString&)> CostFn)
+{
+	ComputeCostBounds([&CostFn](const FString& S) -> TPair<double, double>
+	{
+		const double C = CostFn(S);
+		return { C, C };
+	});
+}
+
+bool FExpression::CanMatch(double BMin, double BMax) const
+{
+	if (MinCost > BMax + CostEpsilon || MaxCost < BMin - CostEpsilon) return false;
+	if (ExprType == EExprType::Repeat)
+	{
+		if (!RepeatedChild) return false;
+		if (RepeatCount > 0)
+		{
+			return MulSaturated(RepeatCount, RepeatedChild->MinCost) <= BMax + CostEpsilon &&
+				MulSaturated(RepeatCount, RepeatedChild->MaxCost) >= BMin - CostEpsilon;
+		}
+		if (Repetition == ERepetitionType::ZeroOrMore && BMin <= CostEpsilon) return true;
+		if (RepeatedChild->MaxCost <= 0.0) return false;
+		if (RepeatedChild->MaxCost >= InfCostThreshold) return RepeatedChild->MinCost <= BMax + CostEpsilon;
+		const double KMin = FMath::Max(1.0, FMath::CeilToDouble((BMin - CostEpsilon) / RepeatedChild->MaxCost));
+		return RepeatedChild->MinCost * KMin <= BMax + CostEpsilon;
+	}
+	if (ExprType == EExprType::RandomChoice)
+	{
+		for (const FWeightedChild& Choice : Choices)
+		{
+			if (Choice.Child && Choice.Child->CanMatch(BMin, BMax)) return true;
+		}
+		return Choices.IsEmpty();
+	}
+	if (ExprType == EExprType::Concat)
+	{
+		const FConcatBounds Bounds = FConcatBounds::Build(Children);
+		for (const FExpression* Child : Children)
+		{
+			if (!Child) continue;
+			const TPair<double, double> Budget = Bounds.ChildBudget(Child, BMin, BMax);
+			if (!Child->CanMatch(Budget.Key, Budget.Value)) return false;
+		}
+	}
+	return true;
 }
 
 void FExpression::MakeChoices(const FRandomStream* RandomStream)
 {
-	// Don't go under Repeat nodes
+	MakeChoices(0.0, DBL_MAX, RandomStream);
+}
+
+void FExpression::MakeChoices(double BMin, double BMax, const FRandomStream* RandomStream)
+{
 	if (ExprType == EExprType::Repeat) return;
 
-	// Resolve RandomChoice
 	if (ExprType == EExprType::RandomChoice && !Choices.IsEmpty())
 	{
-		int Index = ULCBlueprintLibrary::GetRandomIndex(Choices, RandomStream);
+		TArray<int32> Valid;
+		for (int32 i = 0; i < Choices.Num(); i++)
+		{
+			if (Choices[i].Child && Choices[i].Child->CanMatch(BMin, BMax)) Valid.Add(i);
+		}
+		if (Valid.IsEmpty())
+		{
+			for (int32 i = 0; i < Choices.Num(); i++)
+			{
+				if (Choices[i].Child && Choices[i].Child->MinCost <= BMax + CostEpsilon) Valid.Add(i);
+			}
+		}
+		if (Valid.IsEmpty())
+		{
+			double BestMin = DBL_MAX;
+			for (const FWeightedChild& Choice : Choices)
+			{
+				if (Choice.Child) BestMin = FMath::Min(BestMin, Choice.Child->MinCost);
+			}
+			for (int32 i = 0; i < Choices.Num(); i++)
+			{
+				if (Choices[i].Child && Choices[i].Child->MinCost <= BestMin + CostEpsilon) Valid.Add(i);
+			}
+		}
+
+		TArray<FWeightedChild> Filtered;
+		Filtered.Reserve(Valid.Num());
+		for (const int32 Idx : Valid) Filtered.Add(Choices[Idx]);
+		const int32 PickedFiltered = ULCBlueprintLibrary::GetRandomIndex(Filtered, RandomStream);
+		const int32 Index = Valid.IsValidIndex(PickedFiltered) ? Valid[PickedFiltered] : (Valid.IsEmpty() ? 0 : Valid[0]);
 		FExpression* Chosen = Choices[Index].Child;
 
-		if (Chosen) Chosen->MakeChoices(RandomStream);
+		if (Chosen) Chosen->MakeChoices(BMin, BMax, RandomStream);
 
-		for (int i = 0; i < Choices.Num(); i++)
+		for (int32 i = 0; i < Choices.Num(); i++)
 			if (i != Index) delete Choices[i].Child;
 
 		Choices.Empty();
 
-		ExprType      = Chosen->ExprType;
-		Symbol        = MoveTemp(Chosen->Symbol);
-		Children      = MoveTemp(Chosen->Children);
-		RepeatedChild = Chosen->RepeatedChild;
-		Repetition    = Chosen->Repetition;
-		RepeatCount   = Chosen->RepeatCount;
+		if (Chosen)
+		{
+			ExprType      = Chosen->ExprType;
+			Symbol        = MoveTemp(Chosen->Symbol);
+			Children      = MoveTemp(Chosen->Children);
+			RepeatedChild = Chosen->RepeatedChild;
+			Repetition    = Chosen->Repetition;
+			RepeatCount   = Chosen->RepeatCount;
+			MinCost       = Chosen->MinCost;
+			MaxCost       = Chosen->MaxCost;
 
-		Chosen->Children.Empty();
-		Chosen->RepeatedChild = nullptr;
-		delete Chosen;
+			Chosen->Children.Empty();
+			Chosen->RepeatedChild = nullptr;
+			delete Chosen;
+		}
+		return;
 	}
 
-	for (FExpression* Child : Children) if (Child) Child->MakeChoices(RandomStream);
-
-	if (RepeatedChild) RepeatedChild->MakeChoices(RandomStream);
+	if (ExprType == EExprType::Concat)
+	{
+		FConcatBounds Bounds = FConcatBounds::Build(Children);
+		for (int32 i = 0; i < Children.Num(); i++)
+		{
+			FExpression* Child = Children[i];
+			if (!Child) continue;
+			const TPair<double, double> Budget = Bounds.ChildBudget(Child, BMin, BMax);
+			Bounds.Remove(Child);
+			if (Child->ExprType == EExprType::RandomChoice && !Child->Choices.IsEmpty())
+			{
+				TArray<FWeightedChild> Compatible;
+				for (const FWeightedChild& Choice : Child->Choices)
+				{
+					if (!Choice.Child || !Choice.Child->CanMatch(Budget.Key, Budget.Value)) continue;
+					bool bSiblingsOk = true;
+					Bounds.Add(Choice.Child);
+					for (int32 j = 0; j < Children.Num(); j++)
+					{
+						if (j == i || !Children[j] || Children[j]->ExprType != EExprType::Repeat) continue;
+						const TPair<double, double> SibBudget = Bounds.ChildBudget(Children[j], BMin, BMax);
+						if (!Children[j]->CanMatch(SibBudget.Key, SibBudget.Value))
+						{
+							bSiblingsOk = false;
+							break;
+						}
+					}
+					Bounds.Remove(Choice.Child);
+					if (bSiblingsOk) Compatible.Add(Choice);
+				}
+				if (!Compatible.IsEmpty() && Compatible.Num() < Child->Choices.Num())
+				{
+					TSet<const FExpression*> Kept;
+					for (const FWeightedChild& C : Compatible) Kept.Add(C.Child);
+					for (FWeightedChild& C : Child->Choices)
+					{
+						if (!Kept.Contains(C.Child)) delete C.Child;
+					}
+					Child->Choices = MoveTemp(Compatible);
+				}
+			}
+			Child->MakeChoices(Budget.Key, Budget.Value, RandomStream);
+			Bounds.Add(Child);
+		}
+		MinCost = Bounds.InfMinCount > 0 ? DBL_MAX : FMath::Max(0.0, Bounds.FiniteMin);
+		MaxCost = Bounds.InfMaxCount > 0 ? DBL_MAX : FMath::Max(0.0, Bounds.FiniteMax);
+	}
 }
 
 bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(const FString&)> CostFn, TArray<FString> &OutExpandedVars, const FRandomStream* RandomStream)
+{
+	return ExpandBounded(
+		Size,
+		ExpressionStr,
+		[&CostFn](const FString& SymbolStr) -> TPair<double, double>
+		{
+			const double C = CostFn(SymbolStr);
+			return { C, C };
+		},
+		OutExpandedVars,
+		RandomStream
+	);
+}
+
+bool FExpression::ExpandBounded(double Size, FString &ExpressionStr, TFunctionRef<TPair<double, double>(const FString&)> CostBoundsFn, TArray<FString> &OutExpandedVars, const FRandomStream* RandomStream)
 {
 	OutExpandedVars.Empty();
 
@@ -394,13 +626,14 @@ bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(c
 	}
 
 	Root->NormalizeLoops();
-	Root->MakeChoices(RandomStream);
-	Root->ComputeMinCost(CostFn);
+	Root->ComputeCostBounds(CostBoundsFn);
+	Root->MakeChoices(Size, Size, RandomStream);
 
 	double RemainingSize = Size - Root->MinCost;
 
-	if (RemainingSize >= 0)
+	if (RemainingSize >= -CostEpsilon)
 	{
+		double NonRepeatSlack = ComputeNonRepeatSlack(Root);
 		TQueue<FExpression*> Queue;
 		Root->EnqueueTopLevelRepeats(Queue);
 
@@ -409,12 +642,37 @@ bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(c
 			FExpression* Current = nullptr;
 			Queue.Dequeue(Current);
 
-			if (!Current || !Current->RepeatedChild) continue;
-			if (Current->RepeatedChild->MinCost <= 0 || Current->RepeatedChild->MinCost > RemainingSize) continue;
-			
-			RemainingSize -= Current->RepeatedChild->MinCost;
-			Current->UnrollOnce();
-			Current->MakeChoices(RandomStream);
+			if (!Current || Current->ExprType != EExprType::Repeat || !Current->RepeatedChild) continue;
+			const double ChildMin = Current->RepeatedChild->MinCost;
+			if (!FMath::IsFinite(ChildMin) || ChildMin <= CostEpsilon || ChildMin > RemainingSize + CostEpsilon) continue;
+
+			const double CandBMax = FMath::Max(0.0, RemainingSize);
+			const double CandBMin = (Queue.IsEmpty() && RemainingSize < 2.0 * ChildMin && NonRepeatSlack < InfCostThreshold)
+				? FMath::Max(0.0, RemainingSize - NonRepeatSlack)
+				: 0.0;
+			FExpression* Candidate = Current->RepeatedChild->Clone();
+			Candidate->MakeChoices(CandBMin, CandBMax, RandomStream);
+			if (!FMath::IsFinite(Candidate->MinCost) || Candidate->MinCost <= CostEpsilon || Candidate->MinCost > RemainingSize + CostEpsilon)
+			{
+				delete Candidate;
+				continue;
+			}
+
+			RemainingSize -= Candidate->MinCost;
+			NonRepeatSlack = AddSaturated(NonRepeatSlack, ComputeNonRepeatSlack(Candidate));
+			FExpression* Rest = new FExpression();
+			Rest->ExprType = EExprType::Repeat;
+			Rest->RepeatedChild = Current->RepeatedChild;
+			Rest->Repetition = Current->Repetition;
+			Rest->RepeatCount = Current->RepeatCount;
+			Rest->MinCost = Current->MinCost;
+			Rest->MaxCost = Current->MaxCost;
+
+			Current->RepeatedChild = nullptr;
+			Current->ExprType = EExprType::Concat;
+			Current->Children.Empty();
+			Current->Children.Add(Candidate);
+			Current->Children.Add(Rest);
 			Current->EnqueueTopLevelRepeats(Queue);
 		}
 	}

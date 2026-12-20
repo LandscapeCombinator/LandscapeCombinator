@@ -49,15 +49,18 @@ struct LCCOMMON_API FExpression
 	int32 RepeatCount = 0; // used for repeat, and overrides 'Repetition' if > 0
 	TArray<FWeightedChild> Choices; // used for RandomChoice
 	double MinCost = 0;
+	double MaxCost = 0;
 
 	FExpression* Clone() const;
 	FString ToString() const;
 
 	void ComputeMinCost(TFunction<double(const FString&)> CostFn);
+	void ComputeCostBounds(TFunctionRef<TPair<double, double>(const FString&)> CostBoundsFn);
+	bool CanMatch(double BMin, double BMax) const;
 	void NormalizeLoops();
 	void MakeChoices(const FRandomStream* RandomStream = nullptr);
+	void MakeChoices(double BMin, double BMax, const FRandomStream* RandomStream = nullptr);
 	void EnqueueTopLevelRepeats(TQueue<FExpression*>& Queue);
-	void UnrollOnce();
 	void Flatten(TArray<FString>& OutSymbols) const;
 	TArray<FString> Flatten() const;
 	
@@ -67,4 +70,5 @@ struct LCCOMMON_API FExpression
 	static FExpression* Parse(const FString& Input);
 
 	static bool Expand(double Size, FString &ExpressionStr, TFunction<double(const FString&)> Cost, TArray<FString> &OutExpandedVars, const FRandomStream* RandomStream = nullptr);
+	static bool ExpandBounded(double Size, FString &ExpressionStr, TFunctionRef<TPair<double, double>(const FString&)> CostBounds, TArray<FString> &OutExpandedVars, const FRandomStream* RandomStream = nullptr);
 };
