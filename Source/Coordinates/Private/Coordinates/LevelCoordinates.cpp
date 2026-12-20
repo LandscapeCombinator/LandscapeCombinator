@@ -454,15 +454,33 @@ void ALevelCoordinates::SyncBodyLocation()
 
 bool ALevelCoordinates::IsNearestSphereBody(const FVector& Location) const
 {
-	if (!UGlobalCoordinates::IsSphere(GlobalCoordinates)) return false;
-	const double Own = FMath::Abs((Location - GlobalCoordinates->SphereCenter()).Size() - GlobalCoordinates->BodyRadiusCm);
-	for (TActorIterator<ALevelCoordinates> It(GetWorld()); It; ++It)
+	return bSphereViewportNavigation && FindNearestSphereBody(GetWorld(), Location, true) == this;
+}
+
+ALevelCoordinates* ALevelCoordinates::FindNearestSphereBody(const UWorld* World, const FVector& Location, bool bViewportNavigationOnly)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("LevelCoordinates::FindNearestSphereBody");
+	if (!World) return nullptr;
+	ALevelCoordinates* Nearest = nullptr;
+	double BestDist = DBL_MAX;
+	for (TActorIterator<ALevelCoordinates> It(World); It; ++It)
 	{
-		if (*It == this || !IsValid(*It) || It->IsHidden() || !It->bSphereViewportNavigation || !UGlobalCoordinates::IsSphere(It->GlobalCoordinates)) continue;
-		const double Other = FMath::Abs((Location - It->GlobalCoordinates->SphereCenter()).Size() - It->GlobalCoordinates->BodyRadiusCm);
-		if (Other < Own) return false;
+		ALevelCoordinates* Candidate = *It;
+		if (!IsValid(Candidate) || Candidate->IsHidden() || (bViewportNavigationOnly && !Candidate->bSphereViewportNavigation) || !UGlobalCoordinates::IsSphere(Candidate->GlobalCoordinates)) continue;
+		const double Dist = FMath::Abs((Location - Candidate->GlobalCoordinates->SphereCenter()).Size() - Candidate->GlobalCoordinates->BodyRadiusCm);
+		if (Dist < BestDist)
+		{
+			BestDist = Dist;
+			Nearest = Candidate;
+		}
 	}
-	return true;
+	return Nearest;
+}
+
+FVector ALevelCoordinates::UpAt(const UWorld* World, const FVector& Location)
+{
+	const ALevelCoordinates* Body = FindNearestSphereBody(World, Location);
+	return Body ? Body->GlobalCoordinates->Up(Location) : FVector::UpVector;
 }
 
 void ALevelCoordinates::BeginDestroy()

@@ -9,6 +9,7 @@
 class ALevelCoordinates;
 class UGlobalCoordinates;
 class UEnhancedInputComponent;
+class UFloatingPawnMovement;
 class UInputAction;
 class UInputMappingContext;
 struct FInputActionValue;
@@ -26,6 +27,14 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Config, Category = "Navigation")
 	bool bAzerty = false;
+
+	static constexpr double SpeedStep = 1.4;
+
+	UFUNCTION(BlueprintCallable, Category = "Navigation")
+	void SetSpeedScale(double Scale);
+
+	UFUNCTION(BlueprintPure, Category = "Navigation")
+	double GetSpeedScale() const;
 
 	virtual void Tick(float DeltaTime) override;
 	virtual void MoveUp_World(float Value) override;
@@ -50,7 +59,7 @@ private:
 
 	UGlobalCoordinates* GetSphereCoordinates() const;
 	ALevelCoordinates* FindNearestSphereBody() const;
-	void ScaleSpeed(float Factor);
+	const UFloatingPawnMovement* GetDefaultMovement() const;
 	void HandleAxis(const FInputActionValue& Value, TFunction<void(float)> Handler);
 	void HandleLook(const FInputActionValue& Value);
 };

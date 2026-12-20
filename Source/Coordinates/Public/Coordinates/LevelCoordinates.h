@@ -73,6 +73,9 @@ public:
 	void SyncBodyLocation();
 
 	bool IsNearestSphereBody(const FVector& Location) const;
+
+	static ALevelCoordinates* FindNearestSphereBody(const UWorld* World, const FVector& Location, bool bViewportNavigationOnly = false);
+	static FVector UpAt(const UWorld* World, const FVector& Location);
 	virtual void BeginDestroy() override;
 #if WITH_EDITOR
 	virtual void PostEditMove(bool bFinished) override;

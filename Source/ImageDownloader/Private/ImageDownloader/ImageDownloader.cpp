@@ -47,6 +47,7 @@
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
 
+#include "Async/Async.h"
 #include "Containers/Ticker.h"
 #include "Engine/World.h"
 #include "HAL/FileManagerGeneric.h"
@@ -983,7 +984,7 @@ bool UImageDownloader::SetSourceParametersFromEPSG4326Box(bool bDialog)
 		double n = 1 << XYZ_Zoom;
 		XYZ_MinX = (ParametersSelection.MinLong + 180) / 360 * n;
 		XYZ_MaxX = FMath::Min((ParametersSelection.MaxLong + 180) / 360 * n, n - 1);
-		
+
 		XYZ_MinY = FMath::Max(FTile::FractionY(ParametersSelection.MaxLat, false) * n, 0.0);
 		XYZ_MaxY = FMath::Min(FTile::FractionY(ParametersSelection.MinLat, false) * n, n - 1);
 

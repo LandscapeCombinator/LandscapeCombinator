@@ -6,7 +6,6 @@
 #include "Coordinates/GlobalCoordinates.h"
 
 #include "Camera/PlayerCameraManager.h"
-#include "EngineUtils.h"
 #include "Components/InputComponent.h"
 #include "GameFramework/FloatingPawnMovement.h"
 #include "GameFramework/PlayerController.h"
@@ -60,6 +59,7 @@ void ALCPawn::BeginPlay()
 void ALCPawn::PossessedBy(AController* NewController)
 {
 	Super::PossessedBy(NewController);
+	bHasLast = false;
 
 	APlayerController* PC = Cast<APlayerController>(NewController);
 	if (PC && PC->PlayerCameraManager)
@@ -88,16 +88,19 @@ UGlobalCoordinates* ALCPawn::GetSphereCoordinates() const
 
 ALevelCoordinates* ALCPawn::FindNearestSphereBody() const
 {
-	for (TActorIterator<ALevelCoordinates> It(GetWorld()); It; ++It)
-	{
-		if (IsValid(*It) && !It->IsHidden() && It->IsNearestSphereBody(GetActorLocation())) return *It;
-	}
-	return LevelCoordinates.Get();
+	ALevelCoordinates* Nearest = ALevelCoordinates::FindNearestSphereBody(GetWorld(), GetActorLocation());
+	return Nearest ? Nearest : LevelCoordinates.Get();
 }
 
 void ALCPawn::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
+
+	if (!bSphereNavigation || !IsValid(Controller))
+	{
+		bHasLast = false;
+		return;
+	}
 
 	ALevelCoordinates* Nearest = FindNearestSphereBody();
 	if (Nearest != LevelCoordinates.Get())
@@ -107,7 +110,7 @@ void ALCPawn::Tick(float DeltaTime)
 	}
 
 	const UGlobalCoordinates* Coordinates = GetSphereCoordinates();
-	if (!IsValid(Controller) || !IsValid(Coordinates))
+	if (!IsValid(Coordinates))
 	{
 		bHasLast = false;
 		return;
@@ -175,7 +178,7 @@ void ALCPawn::SetupInputMappings(UEnhancedInputComponent& Input, UInputMappingCo
 	UInputAction* Forward = MakeAxis(Input, [this](float Value) { MoveForward(Value); });
 	UInputAction* Right = MakeAxis(Input, [this](float Value) { MoveRight(Value); });
 	UInputAction* Up = MakeAxis(Input, [this](float Value) { MoveUp_World(Value); });
-	UInputAction* Speed = MakeAxis(Input, [this](float Value) { ScaleSpeed(FMath::Pow(1.4f, Value)); });
+	UInputAction* Speed = MakeAxis(Input, [this](float Value) { SetSpeedScale(GetSpeedScale() * FMath::Pow(SpeedStep, Value)); });
 
 	const FKey Left = bAzerty ? EKeys::Q : EKeys::A;
 	const FKey Down = bAzerty ? EKeys::A : EKeys::Q;
@@ -193,11 +196,26 @@ void ALCPawn::SetupInputMappings(UEnhancedInputComponent& Input, UInputMappingCo
 	Input.BindAction(Look, ETriggerEvent::Triggered, this, &ALCPawn::HandleLook);
 }
 
-void ALCPawn::ScaleSpeed(float Factor)
+const UFloatingPawnMovement* ALCPawn::GetDefaultMovement() const
+{
+	return Cast<UFloatingPawnMovement>(GetDefault<ALCPawn>(GetClass())->GetMovementComponent());
+}
+
+double ALCPawn::GetSpeedScale() const
+{
+	const UFloatingPawnMovement* Movement = Cast<UFloatingPawnMovement>(GetMovementComponent());
+	const UFloatingPawnMovement* Default = GetDefaultMovement();
+	return Movement && Default && Default->MaxSpeed > 0 ? static_cast<double>(Movement->MaxSpeed) / Default->MaxSpeed : 1.0;
+}
+
+void ALCPawn::SetSpeedScale(double Scale)
 {
 	UFloatingPawnMovement* Movement = Cast<UFloatingPawnMovement>(GetMovementComponent());
-	if (!Movement) return;
-	Movement->MaxSpeed *= Factor;
-	Movement->Acceleration *= Factor;
-	Movement->Deceleration *= Factor;
+	const UFloatingPawnMovement* Default = GetDefaultMovement();
+	if (!Movement || !Default || Default->MaxSpeed <= 0.f) return;
+	Scale = FMath::Clamp(Scale, 1.0 / Default->MaxSpeed, 1e18 / Default->MaxSpeed);
+	Movement->MaxSpeed = Default->MaxSpeed * Scale;
+	Movement->Acceleration = FMath::Min<double>(Default->Acceleration * Scale, 1e30);
+	Movement->Deceleration = FMath::Min<double>(Default->Deceleration * Scale, 1e30);
+	Movement->Velocity = Movement->Velocity.GetClampedToMaxSize(Movement->MaxSpeed);
 }
