@@ -25,7 +25,7 @@ public:
 
 	void Construct(const FArguments& InArgs);
 
-	void CycleTab();
+	bool CycleTab();
 
 	static FLinearColor GetStatusColor(AActor* Actor);
 

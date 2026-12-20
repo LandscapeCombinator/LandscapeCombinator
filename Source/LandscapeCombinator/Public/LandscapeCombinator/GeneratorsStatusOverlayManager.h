@@ -14,7 +14,7 @@ public:
 
 	static void ShowInGameViewport(UWorld* World);
 	static void HideFromGameViewport();
-	static void ToggleInGameViewport(UWorld* World);
+	static void CycleInGameViewport(UWorld* World);
 
 	static bool IsVisibleInGameViewport() { return GameViewportOverlay.IsValid(); }
 

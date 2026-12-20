@@ -8,29 +8,10 @@
 #include "Engine/World.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SDPIScaler.h"
-#include "Components/InputComponent.h"
-#include "GameFramework/PlayerController.h"
-#include "InputCoreTypes.h"
 
 namespace
 {
 	TWeakPtr<SGeneratorsStatus> OverlayStatus;
-	TWeakObjectPtr<UInputComponent> BoundInput;
-
-	void BindTab(UWorld* World)
-	{
-		APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
-		if (!PC || !PC->InputComponent || BoundInput == PC->InputComponent) return;
-
-		FInputKeyBinding Binding(FInputChord(EKeys::Tab), IE_Pressed);
-		Binding.bConsumeInput = false;
-		Binding.KeyDelegate.GetDelegateForManualSet().BindLambda([]()
-		{
-			if (TSharedPtr<SGeneratorsStatus> Status = OverlayStatus.Pin()) Status->CycleTab();
-		});
-		PC->InputComponent->KeyBindings.Add(Binding);
-		BoundInput = PC->InputComponent;
-	}
 }
 
 TWeakPtr<SWidget> FGeneratorsStatusOverlayManager::GameViewportOverlay;
@@ -69,7 +50,6 @@ void FGeneratorsStatusOverlayManager::ShowInGameViewport(UWorld* World)
 	TSharedRef<SWidget> Overlay = CreateOverlayWidget(World);
 	GEngine->GameViewport->AddViewportWidgetContent(Overlay);
 	GameViewportOverlay = Overlay;
-	BindTab(World);
 }
 
 void FGeneratorsStatusOverlayManager::HideFromGameViewport()
@@ -82,18 +62,24 @@ void FGeneratorsStatusOverlayManager::HideFromGameViewport()
 	GameViewportOverlay.Reset();
 }
 
-void FGeneratorsStatusOverlayManager::ToggleInGameViewport(UWorld* World)
+void FGeneratorsStatusOverlayManager::CycleInGameViewport(UWorld* World)
 {
-	IsVisibleInGameViewport() ? HideFromGameViewport() : ShowInGameViewport(World);
+	if (!IsVisibleInGameViewport())
+	{
+		ShowInGameViewport(World);
+		return;
+	}
+	TSharedPtr<SGeneratorsStatus> Status = OverlayStatus.Pin();
+	if (!Status.IsValid() || !Status->CycleTab()) HideFromGameViewport();
 }
 
 static FAutoConsoleCommandWithWorld CVarOverlay(
 	TEXT("LC.Overlay"),
-	TEXT("Toggles the Landscape Combinator generators status overlay."),
+	TEXT("Shows the Landscape Combinator generators status overlay, then its next tab, then hides it after the last tab."),
 	FConsoleCommandWithWorldDelegate::CreateStatic(
 		[](UWorld* World)
 		{
-			FGeneratorsStatusOverlayManager::ToggleInGameViewport(World);
+			FGeneratorsStatusOverlayManager::CycleInGameViewport(World);
 		}
 	)
 );

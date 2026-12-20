@@ -637,13 +637,13 @@ void SGeneratorsStatus::SelectTab(int32 Index)
 	OnGeneratorPicked.ExecuteIfBound(Tabs[Index].TabActor.Get());
 }
 
-void SGeneratorsStatus::CycleTab()
+bool SGeneratorsStatus::CycleTab()
 {
-	if (Tabs.Num() < 2) return;
-
-	const int32 Index = (ActiveTab + 1) % Tabs.Num();
+	const bool bWrapped = ActiveTab + 1 >= Tabs.Num();
+	const int32 Index = bWrapped ? 0 : ActiveTab + 1;
 	SelectTab(Index);
 	if (TabCombo.IsValid() && TabLabels.IsValidIndex(Index)) TabCombo->SetSelectedItem(TabLabels[Index]);
+	return !bWrapped;
 }
 
 void SGeneratorsStatus::PickActor(AActor* Actor)
