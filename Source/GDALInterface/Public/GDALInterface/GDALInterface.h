@@ -100,6 +100,8 @@ public:
 	// returns false if feature was already there, and true otherwise
 	static bool AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature *Feature);
 
+	static bool IsInFeatureSubset(OGRFeature* Feature, int32 SubsetCount, int32 SubsetIndex);
+
 	/* Sets a WGS84 spatial filter on Layer if Bounds4326 (South, West, North, East) is not null. OutToWGS84 receives a transformation from the layer CRS to WGS84 (free it with OGRCoordinateTransformation::DestroyCT), or nullptr if the layer has no CRS. Returns false if the transformation could not be created. */
 	static bool PrepareLayerForWGS84(OGRLayer* Layer, const double* Bounds4326, OGRCoordinateTransformation*& OutToWGS84);
 

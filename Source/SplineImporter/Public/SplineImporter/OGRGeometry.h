@@ -7,6 +7,7 @@
 #include "SplineImporter/GDALImporter.h"
 #include "SplineImporter/OGRArealIndex.h"
 #include "GDALInterface/GDALInterface.h"
+#include "Coordinates/LCMaterialBinding.h"
 
 #include "Materials/Material.h"
 #include "OGRGeometry.generated.h"
@@ -35,6 +36,17 @@ public:
 	)
 	bool bClearGeometryBeforeImporting = true;
 
+	/* Keep only the features whose OSM id modulo Feature Subset Count equals Feature Subset Index, to split one source into several masks. 1 keeps every feature. */
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (DisplayPriority = "7", ClampMin = "1")
+	)
+	int32 FeatureSubsetCount = 1;
+
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (DisplayPriority = "8", ClampMin = "0", EditCondition = "FeatureSubsetCount > 1")
+	)
+	int32 FeatureSubsetIndex = 0;
+
 	/* Show a colored decal overlay of Geometry on the landscape. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter|Preview",
 		meta = (DisplayPriority = "10")
@@ -44,14 +56,7 @@ public:
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter|Preview",
 		meta = (DisplayPriority = "11")
 	)
-	TObjectPtr<UMaterialInterface> PreviewMaterial =
-		Cast<UMaterial>(
-			StaticLoadObject(
-				UMaterial::StaticClass(),
-				nullptr,
-				*FString("/Script/Engine.Material'/LandscapeCombinator/Materials/M_GeoDecal.M_GeoDecal'")
-			)
-		);
+	TObjectPtr<UMaterialInterface> PreviewMaterial = nullptr;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter|Preview", meta = (DisplayPriority = "12"))
 	int32 PreviewResolution = 256;
@@ -88,10 +93,21 @@ public:
 	)
 	int32 MaskResolution = 4096;
 
+	/* The mask is rasterized at this many times its resolution and averaged down, so its edges follow the polygons instead of the pixel grid. */
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter|Mask",
+		meta = (DisplayPriority = "23", ClampMin = "1", ClampMax = "8")
+	)
+	int32 MaskSupersampling = 4;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter|Mask",
 		meta = (DisplayPriority = "23")
 	)
 	FName MaskLayerName;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "GDALImporter|Mask",
+		meta = (DisplayPriority = "24")
+	)
+	FActorSelection MaskTargetSelection;
 
 	UPROPERTY()
 	FVector2D MaskWorldBoundsMin = FVector2D::ZeroVector;
@@ -105,6 +121,8 @@ public:
 	FSimpleMulticastDelegate OnGeometriesAdded;
 
 	bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
+	virtual TArray<UObject*> GetGeneratedObjects() const override;
+	virtual bool RefreshGeneratedTiles_GameThread(bool bIsUserInitiated) override;
 
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "GDALImporter")
 	void UpdateGeometryPreview();
@@ -126,6 +144,7 @@ public:
 
 	/* Rasterizes Geometry on the extent of the Bounding Actor and saves it as a G8 texture asset at MaskAssetPath. */
 	bool ExportMask(bool bIsUserInitiated);
+	bool ExportTileMask(bool bIsUserInitiated);
 	void RemoveMaskBinding();
 
 	UFUNCTION(BlueprintCallable, CallInEditor, Category = "GDALImporter|Mask")
@@ -135,6 +154,11 @@ protected:
 	virtual void SetOverpassShortQuery() override;
 
 	void HideGeometryPreview();
+	OGRGeometry* CloneProjectedGeometry(UGlobalCoordinates* GlobalCoordinates) const;
+	void GetCRSBoundsOfWorldBox(UGlobalCoordinates* GlobalCoordinates, double WorldMinX, double WorldMaxX, double WorldMinY, double WorldMaxY, double& MinCX, double& MaxCX, double& MinCY, double& MaxCY) const;
+
+	UPROPERTY(DuplicateTransient)
+	TArray<FLCBoundTile> MaskTiles;
 	void ApplyPreviewTexture();
 
 	UPROPERTY()

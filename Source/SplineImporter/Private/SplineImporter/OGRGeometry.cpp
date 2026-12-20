@@ -221,6 +221,7 @@ ArealIndexSource = nullptr;
 		{
 			if (!Feature) continue;
 
+			if (!GDALInterface::IsInFeatureSubset(Feature.get(), FeatureSubsetCount, FeatureSubsetIndex)) continue;
 			if (!GDALInterface::AddFeature(AlreadyHandledFeatures, Feature.get())) continue;
 
 			OGRGeometry* NewGeometry = Feature->GetGeometryRef();
@@ -240,7 +241,9 @@ if (Added > 0) NumGeometries++;
 	if (bCrop && NumGeometries == 0) UE_LOG(LogSplineImporter, Warning, TEXT("No geometry found inside the extent of the Bounding Actor"));
 	Tags.AddUnique(AreaTag);
 	SetGeometry(Geometry);
-	if (!MaskAssetPath.IsEmpty()) ExportMask(bIsUserInitiated);
+	const bool bTileMask = IsValid(GetPositionBasedGeneration()) && !MaskLayerName.IsNone();
+	if (bTileMask && !ExportTileMask(bIsUserInitiated)) return false;
+	if (!bTileMask && !MaskAssetPath.IsEmpty() && !ExportMask(bIsUserInitiated)) return false;
 
 	if (NumGeometries == 0 && bIsUserInitiated && IsRaster() && BoundingZone.Method == EBoundingMethod::BoundingActor)
 	{
@@ -318,7 +321,7 @@ void AOGRGeometry::UpdateGeometryPreview()
 {
 	OGRGeometry* ProjectedGeometry = CloneGeometry();
 
-	if (!bShowGeometryPreview || !ProjectedGeometry || !IsValid(PreviewMaterial))
+	if (!bShowGeometryPreview || !ProjectedGeometry)
 	{
 		if (ProjectedGeometry) OGRGeometryFactory::destroyGeometry(ProjectedGeometry);
 		HideGeometryPreview();
@@ -412,11 +415,6 @@ void AOGRGeometry::UpdateGeometryPreview()
 			UE_LOG(LogSplineImporter, Error, TEXT("UpdateGeometryPreview: PreviewDecal component invalid on game thread"));
 			return;
 		}
-		if (!IsValid(WeakThis->PreviewMaterial))
-		{
-			UE_LOG(LogSplineImporter, Error, TEXT("UpdateGeometryPreview: PreviewMaterial became invalid on game thread"));
-			return;
-		}
 
 		UDecalComponent* Decal = WeakThis->PreviewDecal;
 		if (!IsValid(Decal))
@@ -433,7 +431,7 @@ void AOGRGeometry::UpdateGeometryPreview()
 		WeakThis->bPreviewSphere = bSphere;
 		WeakThis->PreviewBoundsMin = BoundsMin;
 		WeakThis->PreviewBoundsMax = BoundsMax;
-		UMaterialInstanceDynamic* MID = IsValid(WeakThis->PreviewTexture) ? UDecalCoordinates::SetDecalTexture(Decal, WeakThis->PreviewMaterial, WeakThis->PreviewTexture, WeakThis.Get()) : nullptr;
+		UMaterialInstanceDynamic* MID = IsValid(WeakThis->PreviewTexture) ? UDecalCoordinates::SetDecalTexture(Decal, UDecalCoordinates::ResolveDecalMaterial(WeakThis->PreviewMaterial, bSphere), WeakThis->PreviewTexture, WeakThis.Get()) : nullptr;
 
 		if (!IsValid(MID))
 		{
@@ -448,6 +446,12 @@ void AOGRGeometry::UpdateGeometryPreview()
 
 		Decal->SetVisibility(true);
 	});
+}
+
+static void FitMaskSize(double DX, double DY, int32 Resolution, int32& SizeX, int32& SizeY)
+{
+	SizeX = DX >= DY ? Resolution : FMath::Max(2, FMath::RoundToInt(Resolution * DX / DY));
+	SizeY = DX >= DY ? FMath::Max(2, FMath::RoundToInt(Resolution * DY / DX)) : Resolution;
 }
 
 bool AOGRGeometry::ExportMask(bool bIsUserInitiated)
@@ -504,8 +508,7 @@ bool AOGRGeometry::ExportMask(bool bIsUserInitiated)
 			const double DX = WorldMaxX - WorldMinX;
 			const double DY = WorldMaxY - WorldMinY;
 			if (DX <= 0 || DY <= 0) return false;
-			SizeX = DX >= DY ? Resolution : FMath::Max(2, FMath::RoundToInt(Resolution * DX / DY));
-			SizeY = DX >= DY ? FMath::Max(2, FMath::RoundToInt(Resolution * DY / DX)) : Resolution;
+			FitMaskSize(DX, DY, Resolution, SizeX, SizeY);
 		}
 		return true;
 	}))
@@ -514,38 +517,12 @@ bool AOGRGeometry::ExportMask(bool bIsUserInitiated)
 		return false;
 	}
 
-	double MinCX = DBL_MAX, MaxCX = -DBL_MAX, MinCY = DBL_MAX, MaxCY = -DBL_MAX;
-	if (!bSphere)
-	{
-		for (const double X : { WorldMinX, WorldMaxX })
-		{
-			for (const double Y : { WorldMinY, WorldMaxY })
-			{
-				FVector2D C;
-				GlobalCoordinates->GetCRSCoordinatesFromUnrealLocation(FVector2D(X, Y), C);
-				MinCX = FMath::Min(MinCX, C.X); MaxCX = FMath::Max(MaxCX, C.X);
-				MinCY = FMath::Min(MinCY, C.Y); MaxCY = FMath::Max(MaxCY, C.Y);
-			}
-		}
-	}
+	double MinCX = 0, MaxCX = 0, MinCY = 0, MaxCY = 0;
+	if (!bSphere) GetCRSBoundsOfWorldBox(GlobalCoordinates, WorldMinX, WorldMaxX, WorldMinY, WorldMaxY, MinCX, MaxCX, MinCY, MaxCY);
 
-	OGRGeometry* Projected = CloneGeometry();
-	if (!Projected)
-	{
-		LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::NoGeometry", "There is no geometry to export, please generate first."));
-		return false;
-	}
+	OGRGeometry* Projected = CloneProjectedGeometry(GlobalCoordinates);
+	if (!Projected) return false;
 	ON_SCOPE_EXIT { OGRGeometryFactory::destroyGeometry(Projected); };
-
-	OGRCoordinateTransformation* Transform = GlobalCoordinates->GetCRSTransformer("EPSG:4326");
-	if (!Transform) return false;
-	const OGRErr TransformErr = Projected->transform(Transform);
-	OGRCoordinateTransformation::DestroyCT(Transform);
-	if (TransformErr != OGRERR_NONE)
-	{
-		LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::Reproject", "Could not reproject the geometry to the coordinate system of the GlobalCoordinates."));
-		return false;
-	}
 
 	if (bSphere)
 	{
@@ -560,14 +537,13 @@ bool AOGRGeometry::ExportMask(bool bIsUserInitiated)
 			LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::EmptyExtent", "The geometry has an empty extent."));
 			return false;
 		}
-		SizeX = DX >= DY ? Resolution : FMath::Max(2, FMath::RoundToInt(Resolution * DX / DY));
-		SizeY = DX >= DY ? FMath::Max(2, FMath::RoundToInt(Resolution * DY / DX)) : Resolution;
+		FitMaskSize(DX, DY, Resolution, SizeX, SizeY);
 		WorldMinX = MinCX; WorldMaxX = MaxCX;
 		WorldMinY = MinCY; WorldMaxY = MaxCY;
 	}
 
 	TArray<uint8> Mask;
-	if (!GDALInterface::RasterizeGeometryMask(Projected, MinCX, MaxCX, MinCY, MaxCY, SizeX, SizeY, Mask, false))
+	if (!GDALInterface::RasterizeGeometryMask(Projected, MinCX, MaxCX, MinCY, MaxCY, SizeX, SizeY, Mask, false, MaskSupersampling))
 	{
 		LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::Rasterize", "Could not rasterize the geometry."));
 		return false;
@@ -637,6 +613,111 @@ bool AOGRGeometry::ExportMask(bool bIsUserInitiated)
 #endif
 }
 
+OGRGeometry* AOGRGeometry::CloneProjectedGeometry(UGlobalCoordinates* GlobalCoordinates) const
+{
+	OGRGeometry* Projected = CloneGeometry();
+	if (!Projected)
+	{
+		LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::NoGeometry", "There is no geometry to export, please generate first."));
+		return nullptr;
+	}
+
+	OGRCoordinateTransformation* Transform = GlobalCoordinates->GetCRSTransformer("EPSG:4326");
+	const OGRErr TransformErr = Transform ? Projected->transform(Transform) : OGRERR_FAILURE;
+	if (Transform) OGRCoordinateTransformation::DestroyCT(Transform);
+	if (TransformErr != OGRERR_NONE)
+	{
+		OGRGeometryFactory::destroyGeometry(Projected);
+		LCReporter::ShowError(LOCTEXT("AOGRGeometry::ExportMask::Reproject", "Could not reproject the geometry to the coordinate system of the GlobalCoordinates."));
+		return nullptr;
+	}
+	return Projected;
+}
+
+void AOGRGeometry::GetCRSBoundsOfWorldBox(UGlobalCoordinates* GlobalCoordinates, double WorldMinX, double WorldMaxX, double WorldMinY, double WorldMaxY, double& MinCX, double& MaxCX, double& MinCY, double& MaxCY) const
+{
+	MinCX = DBL_MAX; MaxCX = -DBL_MAX; MinCY = DBL_MAX; MaxCY = -DBL_MAX;
+	for (const double X : { WorldMinX, WorldMaxX })
+	{
+		for (const double Y : { WorldMinY, WorldMaxY })
+		{
+			FVector2D C;
+			GlobalCoordinates->GetCRSCoordinatesFromUnrealLocation(FVector2D(X, Y), C);
+			MinCX = FMath::Min(MinCX, C.X); MaxCX = FMath::Max(MaxCX, C.X);
+			MinCY = FMath::Min(MinCY, C.Y); MaxCY = FMath::Max(MaxCY, C.Y);
+		}
+	}
+}
+
+bool AOGRGeometry::ExportTileMask(bool bIsUserInitiated)
+{
+	UGlobalCoordinates* GlobalCoordinates = nullptr;
+	bool bSphere = false;
+	const int32 Resolution = FMath::Clamp(MaskResolution, 2, 16384);
+
+	double South = 0, West = 0, North = 0, East = 0;
+	if (!Concurrency::RunOnGameThreadAndWait([&]() {
+		GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this);
+		if (!IsValid(GlobalCoordinates)) return false;
+		bSphere = GlobalCoordinates->IsSphere();
+		return BoundingZone.GetBounds4326(GetWorld(), South, West, North, East);
+	}))
+	{
+		return false;
+	}
+
+	double WorldMinX = West, WorldMaxX = East, WorldMinY = South, WorldMaxY = North;
+	double MinCX = West, MaxCX = East, MinCY = South, MaxCY = North;
+	if (!bSphere)
+	{
+		FVector2D A, B;
+		if (!GlobalCoordinates->GetUnrealCoordinatesFromCRS(West, South, "EPSG:4326", A) || !GlobalCoordinates->GetUnrealCoordinatesFromCRS(East, North, "EPSG:4326", B)) return false;
+		WorldMinX = FMath::Min(A.X, B.X); WorldMaxX = FMath::Max(A.X, B.X);
+		WorldMinY = FMath::Min(A.Y, B.Y); WorldMaxY = FMath::Max(A.Y, B.Y);
+		GetCRSBoundsOfWorldBox(GlobalCoordinates, WorldMinX, WorldMaxX, WorldMinY, WorldMaxY, MinCX, MaxCX, MinCY, MaxCY);
+	}
+	if (WorldMaxX <= WorldMinX || WorldMaxY <= WorldMinY) return false;
+
+	int32 SizeX = 0, SizeY = 0;
+	FitMaskSize(WorldMaxX - WorldMinX, WorldMaxY - WorldMinY, Resolution, SizeX, SizeY);
+
+	OGRGeometry* Projected = CloneProjectedGeometry(GlobalCoordinates);
+	if (!Projected) return false;
+	ON_SCOPE_EXIT { OGRGeometryFactory::destroyGeometry(Projected); };
+
+	TArray<uint8> Mask;
+	if (!GDALInterface::RasterizeGeometryMask(Projected, MinCX, MaxCX, MinCY, MaxCY, SizeX, SizeY, Mask, false, MaskSupersampling)) return false;
+
+	return Concurrency::RunOnGameThreadThrottledAndWait([&]() {
+		UTexture2D* Texture = UDecalCoordinates::CreateMaskTexture(SizeX, SizeY, Mask, this, TEXT("T_Mask_") + GetActorNameOrLabel(), true);
+		if (!IsValid(Texture)) return false;
+
+		Modify();
+		MaskTiles.Add({ Texture, FVector2D(WorldMinX, WorldMinY), FVector2D(WorldMaxX, WorldMaxY) });
+		return true;
+	});
+}
+
+bool AOGRGeometry::RefreshGeneratedTiles_GameThread(bool bIsUserInitiated)
+{
+	if (MaskLayerName.IsNone()) return true;
+	if (const ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration())
+	{
+		ULCMaterialBinding::RemoveTilesExcept(MaskTiles, PBG->GetGeneratedObjects());
+	}
+	return ULCMaterialBinding::BindTilesToTargets(this, MaskTiles, MaskLayerName, true, MaskTargetSelection.GetAllActors(GetWorld(), bIsUserInitiated));
+}
+
+TArray<UObject*> AOGRGeometry::GetGeneratedObjects() const
+{
+	TArray<UObject*> Result;
+	for (const FLCBoundTile& Tile : MaskTiles)
+	{
+		if (IsValid(Tile.Texture)) Result.Add(Tile.Texture);
+	}
+	return Result;
+}
+
 bool AOGRGeometry::ApplyMaskToMaterial()
 {
 #if WITH_EDITOR
@@ -685,8 +766,18 @@ void AOGRGeometry::RemoveMaskBinding()
 {
 	Concurrency::RunOnGameThreadAndWait([this]()
 	{
-		AActor* Target = BoundingZone.ActorSelection.GetActor(GetWorld());
-		if (IsValid(Target)) ULCMaterialBinding::RemoveSource(Target, ULCMaterialBinding::GetSourceKeyOf(this));
+		const FString Key = ULCMaterialBinding::GetSourceKeyOf(this);
+		const FString TileKey = Key + TEXT("_tile");
+		if (AActor* Target = BoundingZone.ActorSelection.GetActor(GetWorld()))
+		{
+			ULCMaterialBinding::RemoveSource(Target, Key);
+			ULCMaterialBinding::RemoveSource(Target, TileKey);
+		}
+		for (AActor* Target : MaskTargetSelection.GetAllActors(GetWorld(), false))
+		{
+			ULCMaterialBinding::RemoveSource(Target, Key);
+			ULCMaterialBinding::RemoveSource(Target, TileKey);
+		}
 		return true;
 	});
 }
@@ -710,6 +801,7 @@ bool AOGRGeometry::Cleanup_Implementation(bool bSkipPrompt)
 	{
 		SetGeometry(nullptr);
 		AlreadyHandledFeatures.Empty();
+		MaskTiles.Empty();
 		RemoveMaskBinding();
 		return true;
 	}
@@ -721,9 +813,9 @@ bool AOGRGeometry::Cleanup_Implementation(bool bSkipPrompt)
 
 void AOGRGeometry::ApplyPreviewTexture()
 {
-	if (!bShowGeometryPreview || !IsValid(PreviewDecal) || !IsValid(PreviewMaterial) || !IsValid(PreviewTexture)) return;
+	if (!bShowGeometryPreview || !IsValid(PreviewDecal) || !IsValid(PreviewTexture)) return;
 
-	UMaterialInstanceDynamic* MID = UDecalCoordinates::SetDecalTexture(PreviewDecal, PreviewMaterial, PreviewTexture, this);
+	UMaterialInstanceDynamic* MID = UDecalCoordinates::SetDecalTexture(PreviewDecal, UDecalCoordinates::ResolveDecalMaterial(PreviewMaterial, bPreviewSphere), PreviewTexture, this);
 	if (!IsValid(MID) || !bPreviewSphere) return;
 
 	const UGlobalCoordinates* G = ALevelCoordinates::GetGlobalCoordinatesFor(this, false);

@@ -2001,6 +2001,19 @@ bool GDALInterface::PrepareLayerForWGS84(OGRLayer* Layer, const double* Bounds43
 	return true;
 }
 
+bool GDALInterface::IsInFeatureSubset(OGRFeature* Feature, int32 SubsetCount, int32 SubsetIndex)
+{
+	if (SubsetCount <= 1) return true;
+	if (!Feature || SubsetIndex < 0 || SubsetIndex >= SubsetCount) return false;
+
+	int64 Value = Feature->GetFID();
+	int FieldIdx = Feature->GetFieldIndex("osm_way_id");
+	if (FieldIdx < 0 || !Feature->IsFieldSetAndNotNull(FieldIdx)) FieldIdx = Feature->GetFieldIndex("osm_id");
+	if (FieldIdx >= 0 && Feature->IsFieldSetAndNotNull(FieldIdx)) Value = Feature->GetFieldAsInteger64(FieldIdx);
+	if (Value < 0) Value = -(Value + 1);
+	return Value % SubsetCount == SubsetIndex;
+}
+
 bool GDALInterface::AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature *Feature)
 {
 	if (!Feature) return false;
