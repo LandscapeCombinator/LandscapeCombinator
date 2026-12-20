@@ -33,6 +33,7 @@ public class BuildingsFromSplines : ModuleRules
 			new string[]
 			{
 				// Unreal Engine Dependencies
+				"GeometryAlgorithms",
 				"GeometryScriptingCore",
 				"SlateCore",
 

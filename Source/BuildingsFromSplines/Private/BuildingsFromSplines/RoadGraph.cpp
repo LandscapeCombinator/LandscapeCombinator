@@ -90,12 +90,37 @@ void FRoadGraph::Reset()
 	Nodes.Empty();
 	Edges.Empty();
 	Spatial = MakeUnique<FRoadGraphSpatial>();
+	ProtectedEndpoints.Empty();
 	NextChainId = 0;
+}
+
+bool FRoadGraph::IsProtectedNode(int32 NodeIndex) const
+{
+	if (!Nodes.IsValidIndex(NodeIndex)) return false;
+	for (const FVector& Endpoint : ProtectedEndpoints)
+		if (FVector::DistSquared(Endpoint, Nodes[NodeIndex].Location) <= FMath::Square(JoinDistance)) return true;
+	return false;
 }
 
 bool FRoadGraph::IsJunctionNode(int32 NodeIndex) const
 {
 	return Nodes.IsValidIndex(NodeIndex) && Nodes[NodeIndex].EdgeIndices.Num() > 2;
+}
+
+TArray<int32, TInlineAllocator<4>> FRoadGraph::GetValidEdges(int32 NodeIndex) const
+{
+	TArray<int32, TInlineAllocator<4>> Result;
+	if (Nodes.IsValidIndex(NodeIndex))
+		for (const int32 EdgeIndex : Nodes[NodeIndex].EdgeIndices)
+			if (Edges.IsValidIndex(EdgeIndex) && Edges[EdgeIndex].bValid) Result.Add(EdgeIndex);
+	return Result;
+}
+
+int32 FRoadGraph::GetOtherNode(int32 EdgeIndex, int32 NodeIndex) const
+{
+	if (!Edges.IsValidIndex(EdgeIndex)) return INDEX_NONE;
+	const FRoadEdge& Edge = Edges[EdgeIndex];
+	return Edge.StartNodeIndex == NodeIndex ? Edge.EndNodeIndex : Edge.StartNodeIndex;
 }
 
 int32 FRoadGraph::AddNode(const FVector& Location)
@@ -534,14 +559,34 @@ TArray<int32> FRoadGraph::ClusterNearbyJunctions(const TArray<int32>& Seeds, FOn
 	return Active;
 }
 
-bool FRoadGraph::AbsorbDanglingStubs(const TArray<int32>& JunctionSeeds, FOnEdgeRemoved OnEdgeRemoved)
+bool FRoadGraph::AbsorbDanglingStubs(const TArray<int32>& JunctionSeeds, TArray<int32>& OutTouchedNodeIndices, TArray<int32>& OutChangedJunctions, FOnEdgeRemoved OnEdgeRemoved)
 {
 	bool bAnyChanged = false;
+	const double ClearRadiusSq = FMath::Square(IntersectionClearRadius);
 
 	for (int32 JunctionNode : JunctionSeeds)
 	{
 		if (!Nodes.IsValidIndex(JunctionNode) || !IsJunctionNode(JunctionNode)) continue;
 		const FVector Location = Nodes[JunctionNode].Location;
+		bool bJunctionChanged = false;
+
+		for (const int32 Nearby : QueryNodesNear(Location, IntersectionClearRadius))
+		{
+			if (!Nodes.IsValidIndex(Nearby) || Nearby == JunctionNode || !Nodes[Nearby].bValid || Nodes[Nearby].EdgeIndices.Num() != 1 || IsProtectedNode(Nearby)) continue;
+			if (FVector::DistSquared(Location, Nodes[Nearby].Location) > ClearRadiusSq) continue;
+			if (IsSameChainWithinDistance(Nearby, JunctionNode, IntersectionClearRadius)) continue;
+			const int32 EdgeIndex = Nodes[Nearby].EdgeIndices[0];
+			if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) continue;
+			const FRoadEdge& Stub = Edges[EdgeIndex];
+			const int32 Neighbor = (Stub.StartNodeIndex == Nearby) ? Stub.EndNodeIndex : Stub.StartNodeIndex;
+			if (!Nodes.IsValidIndex(Neighbor) || !Nodes[Neighbor].bValid || Neighbor == JunctionNode) continue;
+			const FVector Heading = (Nodes[Nearby].Location - Nodes[Neighbor].Location).GetSafeNormal();
+			if (FVector::DotProduct(Heading, (Location - Nodes[Nearby].Location).GetSafeNormal()) < 0.7) continue;
+			MergeNodeInto(Nearby, JunctionNode, OnEdgeRemoved);
+			OutTouchedNodeIndices.AddUnique(Neighbor);
+			bJunctionChanged = true;
+			bAnyChanged = true;
+		}
 
 		bool bChanged = true;
 		while (bChanged)
@@ -557,7 +602,7 @@ bool FRoadGraph::AbsorbDanglingStubs(const TArray<int32>& JunctionSeeds, FOnEdge
 				UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("AbsorbDanglingStubs: Junction %d arm Edge %d reaches Node %d (Degree %d, Dist %f)"),
 					JunctionNode, EdgeIndex, FarNode, Nodes[FarNode].EdgeIndices.Num(), Dist);
 
-				if (Dist >= IntersectionClearRadius) continue; // arm already clears the intersection
+				if (Dist >= IntersectionClearRadius || IsProtectedNode(FarNode)) continue;
 
 				if (Nodes[FarNode].EdgeIndices.Num() == 1)
 				{
@@ -565,19 +610,33 @@ bool FRoadGraph::AbsorbDanglingStubs(const TArray<int32>& JunctionSeeds, FOnEdge
 					OnEdgeRemoved(EdgeIndex);
 					DeleteEdge(EdgeIndex);
 					bChanged = true;
+					bJunctionChanged = true;
 					bAnyChanged = true;
 					break;
 				}
 				else if (Nodes[FarNode].EdgeIndices.Num() == 2)
 				{
 					UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("AbsorbDanglingStubs: Absorbing pass-through Node %d into Junction %d (within IntersectionClearRadius)"), FarNode, JunctionNode);
+					for (const int32 FarEdgeIndex : Nodes[FarNode].EdgeIndices)
+					{
+						if (FarEdgeIndex == EdgeIndex || !Edges.IsValidIndex(FarEdgeIndex) || !Edges[FarEdgeIndex].bValid) continue;
+						const FRoadEdge& FarEdge = Edges[FarEdgeIndex];
+						const int32 Beyond = (FarEdge.StartNodeIndex == FarNode) ? FarEdge.EndNodeIndex : FarEdge.StartNodeIndex;
+						if (Nodes.IsValidIndex(Beyond) && Nodes[Beyond].bValid && Beyond != JunctionNode)
+							OutTouchedNodeIndices.AddUnique(Beyond);
+					}
 					MergeNodeInto(FarNode, JunctionNode, OnEdgeRemoved);
 					bChanged = true;
+					bJunctionChanged = true;
 					bAnyChanged = true;
 					break;
 				}
-				// else FarNode is itself another junction
 			}
+		}
+
+		if (bJunctionChanged)
+		{
+			OutChangedJunctions.Add(JunctionNode);
 		}
 	}
 
@@ -623,12 +682,11 @@ TArray<int32> FRoadGraph::AddNodedChain(
 	// Noding
 	ResolveCrossings(ChainSet, OutTouchedNodeIndices, OnEdgeSplit, OnEdgeRemoved);
 
-	// Endpoint snapping
-	TArray<int32> DangleCandidates;
+	TSet<int32> DangleCandidateSet;
 	if (!bClosedLoop && ChainNodes.Num() > 0)
 	{
-		DangleCandidates.Add(ChainNodes[0]);
-		DangleCandidates.Add(ChainNodes.Last());
+		DangleCandidateSet.Add(ChainNodes[0]);
+		DangleCandidateSet.Add(ChainNodes.Last());
 	}
 
 	for (int32 NodeIndex : OutTouchedNodeIndices)
@@ -638,14 +696,11 @@ TArray<int32> FRoadGraph::AddNodedChain(
 		{
 			if (Nodes.IsValidIndex(Nearby) && Nodes[Nearby].bValid && Nodes[Nearby].EdgeIndices.Num() == 1)
 			{
-				DangleCandidates.AddUnique(Nearby);
+				DangleCandidateSet.Add(Nearby);
 			}
 		}
 	}
 
-	// Collect pre-existing dangling ends lying near the segments of this chain, so that
-	// a dead-end from an earlier chain that touches the middle of one of our edges is
-	// considered for TrySnapToSegment.
 	for (int32 EdgeIndex : ChainSet.Array())
 	{
 		if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) continue;
@@ -655,65 +710,86 @@ TArray<int32> FRoadGraph::AddNodedChain(
 		{
 			if (Nodes[Nearby].EdgeIndices.Num() == 1)
 			{
-				DangleCandidates.AddUnique(Nearby);
+				DangleCandidateSet.Add(Nearby);
 			}
 		}
 	}
 
-	SnapDanglingNodes(DangleCandidates, OutTouchedNodeIndices, OnEdgeSplit, OnEdgeRemoved, &ChainSet);
+	SnapDanglingNodes(DangleCandidateSet.Array(), OutTouchedNodeIndices, OnEdgeSplit, OnEdgeRemoved, &ChainSet);
 
-	// Junction clustering
 	OutTouchedNodeIndices = ClusterNearbyJunctions(OutTouchedNodeIndices, OnEdgeRemoved);
 
-	// Dangle absorption
-	TArray<int32> JunctionSeeds;
+	TSet<int32> FrontierSet;
 	for (int32 NodeIndex : OutTouchedNodeIndices)
-		if (IsJunctionNode(NodeIndex)) JunctionSeeds.Add(NodeIndex);
-
-	while (true)
 	{
-		const bool bChanged = AbsorbDanglingStubs(JunctionSeeds, OnEdgeRemoved);
-
-		TArray<int32> Expanded = JunctionSeeds;
-		for (int32 NodeIndex : JunctionSeeds)
+		if (!Nodes.IsValidIndex(NodeIndex) || !Nodes[NodeIndex].bValid) continue;
+		if (IsJunctionNode(NodeIndex))
 		{
-			if (!Nodes.IsValidIndex(NodeIndex) || !Nodes[NodeIndex].bValid) continue;
-			for (int32 EdgeIndex : Nodes[NodeIndex].EdgeIndices)
+			FrontierSet.Add(NodeIndex);
+		}
+		else if (Nodes[NodeIndex].EdgeIndices.Num() == 1)
+		{
+			for (const int32 Nearby : QueryNodesNear(Nodes[NodeIndex].Location, IntersectionClearRadius))
+			{
+				if (Nodes.IsValidIndex(Nearby) && Nodes[Nearby].bValid && IsJunctionNode(Nearby))
+				{
+					FrontierSet.Add(Nearby);
+				}
+			}
+		}
+	}
+
+	TSet<int32> ChangedJunctions;
+	while (!FrontierSet.IsEmpty())
+	{
+		const TArray<int32> Frontier = FrontierSet.Array();
+		FrontierSet.Reset();
+		TArray<int32> StepChanged;
+		if (!AbsorbDanglingStubs(Frontier, OutTouchedNodeIndices, StepChanged, OnEdgeRemoved)) break;
+
+		for (const int32 JunctionNode : StepChanged)
+		{
+			ChangedJunctions.Add(JunctionNode);
+			if (!Nodes.IsValidIndex(JunctionNode) || !Nodes[JunctionNode].bValid) continue;
+			if (IsJunctionNode(JunctionNode)) FrontierSet.Add(JunctionNode);
+			for (const int32 EdgeIndex : Nodes[JunctionNode].EdgeIndices)
 			{
 				if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) continue;
 				const FRoadEdge& Edge = Edges[EdgeIndex];
-				const int32 Other = (Edge.StartNodeIndex == NodeIndex) ? Edge.EndNodeIndex : Edge.StartNodeIndex;
+				const int32 Other = (Edge.StartNodeIndex == JunctionNode) ? Edge.EndNodeIndex : Edge.StartNodeIndex;
 				if (Nodes.IsValidIndex(Other) && Nodes[Other].bValid && IsJunctionNode(Other))
-					Expanded.AddUnique(Other);
+				{
+					FrontierSet.Add(Other);
+				}
 			}
 		}
-
-		const bool bGrew = Expanded.Num() != JunctionSeeds.Num();
-		JunctionSeeds = MoveTemp(Expanded);
-
-		if (!bChanged && !bGrew) break;
 	}
 
-	// AbsorbDanglingStubs can merge this chain's nodes into a different (untouched) junction
-	for (int32 NodeIndex : JunctionSeeds)
+	TSet<int32> TouchedSet(OutTouchedNodeIndices);
+	for (const int32 NodeIndex : ChangedJunctions)
+	{
 		if (Nodes.IsValidIndex(NodeIndex) && Nodes[NodeIndex].bValid)
-			OutTouchedNodeIndices.AddUnique(NodeIndex);
+		{
+			TouchedSet.Add(NodeIndex);
+		}
+	}
 
-	// Any junction on the far side of an edge needs a remesh too
-	TArray<int32> ExpandedTouched = OutTouchedNodeIndices;
-	for (int32 NodeIndex : OutTouchedNodeIndices)
+	const TArray<int32> BaseTouched = TouchedSet.Array();
+	for (const int32 NodeIndex : BaseTouched)
 	{
 		if (!Nodes.IsValidIndex(NodeIndex)) continue;
-		for (int32 EdgeIndex : Nodes[NodeIndex].EdgeIndices)
+		for (const int32 EdgeIndex : Nodes[NodeIndex].EdgeIndices)
 		{
 			if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) continue;
 			const FRoadEdge& Edge = Edges[EdgeIndex];
 			const int32 Other = (Edge.StartNodeIndex == NodeIndex) ? Edge.EndNodeIndex : Edge.StartNodeIndex;
 			if (Nodes.IsValidIndex(Other) && Nodes[Other].bValid && IsJunctionNode(Other))
-				ExpandedTouched.AddUnique(Other);
+			{
+				TouchedSet.Add(Other);
+			}
 		}
 	}
-	OutTouchedNodeIndices = ExpandedTouched;
+	OutTouchedNodeIndices = TouchedSet.Array();
 
 	return ChainSet.Array();
 }

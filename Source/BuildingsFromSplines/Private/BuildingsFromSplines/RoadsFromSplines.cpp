@@ -28,6 +28,9 @@
 #include "Engine/OverlapResult.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Materials/MaterialLayersFunctions.h"
+#include "OSMUserData/OSMUserData.h"
+#include "Async/Async.h"
+#include "Misc/ScopeExit.h"
 #include "UObject/GarbageCollection.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(RoadsFromSplines)
@@ -73,6 +76,20 @@ namespace
 
 		for (int32 i : Order) { OutArms.Add(Arms[i]); OutTangents.Add(Tangents[i]); }
 	}
+
+	using UE::Geometry::FDynamicMesh3;
+
+	RoadStrips::FSettings StripSettings(const ARoadsFromSplines& Roads)
+	{
+		RoadStrips::FSettings Settings;
+		Settings.Spacing = Roads.StripSpacing;
+		Settings.SamplesAcross = Roads.StripSamplesAcross;
+		Settings.Offset = Roads.StripOffset;
+		Settings.BevelWidth = Roads.StripBevelWidth;
+		Settings.BevelDepth = Roads.StripBevelDepth;
+		Settings.WidthTaperLength = Roads.StripWidthTaperLength;
+		return Settings;
+	}
 }
 
 ARoadsFromSplines::ARoadsFromSplines()
@@ -84,6 +101,67 @@ ARoadsFromSplines::ARoadsFromSplines()
 	RootComponent = EmptySceneComponent;
 
 	ULCBlueprintLibrary::AddActorTag(this, "can-push-buildings");
+
+	HighwayWidths = RoadStrips::DefaultHighwayWidths();
+	HighwaysWithMarkings = RoadStrips::DefaultHighwaysWithMarkings();
+}
+
+double ARoadsFromSplines::GetRoadHalfWidth(const UOSMUserData* OSMUserData) const
+{
+	const TOptional<double> OSMWidth = UOSMUserData::GetMeters(OSMUserData, TEXT("width"));
+	const FString* Lanes = UOSMUserData::FindField(OSMUserData, TEXT("lanes"));
+	const int32 NumLanes = Lanes ? FCString::Atoi(**Lanes) : 0;
+	const FString* Highway = UOSMUserData::FindField(OSMUserData, TEXT("highway"));
+	const double* HighwayWidth = Highway ? HighwayWidths.Find(FName(**Highway)) : nullptr;
+
+	double Width = DefaultRoadWidth;
+	if (OSMWidth.IsSet() && OSMWidth.GetValue() > 0) Width = OSMWidth.GetValue() * 100.0;
+	else if (NumLanes > 0) Width = NumLanes * RoadLaneWidth;
+	else if (HighwayWidth)
+	{
+		Width = *HighwayWidth;
+		const FString* OneWay = UOSMUserData::FindField(OSMUserData, TEXT("oneway"));
+		if (OneWay && Width > RoadLaneWidth)
+		{
+			const FString OneWayTrimmed = OneWay->TrimStartAndEnd();
+			if (OneWayTrimmed.Equals(TEXT("yes"), ESearchCase::IgnoreCase)
+				|| OneWayTrimmed == TEXT("1")
+				|| OneWayTrimmed == TEXT("-1"))
+			{
+				Width = FMath::Max(RoadLaneWidth, 0.5 * Width);
+			}
+		}
+	}
+	return 0.5 * Width * RoadWidthScale;
+}
+
+bool ARoadsFromSplines::HasLaneMarkings(const UOSMUserData* OSMUserData) const
+{
+	const FString* LaneMarkings = UOSMUserData::FindField(OSMUserData, TEXT("lane_markings"));
+	if (LaneMarkings && LaneMarkings->TrimStartAndEnd().Equals(TEXT("no"), ESearchCase::IgnoreCase)) return false;
+	const FString* Lanes = UOSMUserData::FindField(OSMUserData, TEXT("lanes"));
+	const int32 NumLanes = Lanes ? FCString::Atoi(**Lanes) : 0;
+	if (NumLanes == 1) return false;
+	if (NumLanes >= 2) return true;
+	const FString* Highway = UOSMUserData::FindField(OSMUserData, TEXT("highway"));
+	return Highway && HighwaysWithMarkings.Contains(FName(**Highway));
+}
+
+double ARoadsFromSplines::MaxStripArmReach() const
+{
+	return FMath::Max(IntersectionSize, 3.0 * FMath::Max(MaxObservedRoadHalfWidth, 0.5 * DefaultRoadWidth * RoadWidthScale));
+}
+
+bool ARoadsFromSplines::IsEdgeOwnedByJunction(int32 EdgeIndex) const
+{
+	if (MeshMode != ERoadMeshMode::TerrainStrips) return EdgeTouchesJunction(EdgeIndex);
+	return RoadStrips::IsEdgeOwnedByJunction(
+		RoadGraph,
+		GlobalCoordinates.Get(),
+		EdgeIndex,
+		IntersectionSize,
+		MaxStripArmReach() + 1.0,
+		[this](int32 E) { return GetRoadHalfWidth(GetEdgeOSMUserData(E)); });
 }
 
 void ARoadsFromSplines::CreateStraightJunctionMeshes(int32 JunctionNode)
@@ -94,10 +172,7 @@ void ARoadsFromSplines::CreateStraightJunctionMeshes(int32 JunctionNode)
 	const FVector Center = RoadGraph.Nodes[JunctionNode].Location;
 	const FTransform& ActorTransform = GetActorTransform();
 
-	TArray<int32> ValidEdgeIndices;
-	for (int32 EdgeIndex : RoadGraph.Nodes[JunctionNode].EdgeIndices)
-		if (RoadGraph.Edges.IsValidIndex(EdgeIndex) && RoadGraph.Edges[EdgeIndex].bValid)
-			ValidEdgeIndices.Add(EdgeIndex);
+	const TArray<int32, TInlineAllocator<4>> ValidEdgeIndices = RoadGraph.GetValidEdges(JunctionNode);
 
 	const int32 NumArms = ValidEdgeIndices.Num();
 	TArray<FEdgeSplinePoints> ArmPoints;
@@ -358,27 +433,12 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 		Algo::Reverse(Heights);
 	}
 
-	if (!JunctionFillMeshComponents.Contains(JunctionNode))
-	{
-		UDynamicMeshComponent* FillComponent = NewObject<ULCDynamicMeshComponent>(RootComponent);
-		FillComponent->SetMobility(EComponentMobility::Static);
-		FillComponent->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
-		FillComponent->CreationMethod = EComponentCreationMethod::Instance;
-		FillComponent->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-		FillComponent->SetCollisionProfileName(bDisableCollision ? TEXT("NoCollision") : TEXT("BlockAll"));
-		FillComponent->bEnableComplexCollision = true;
-		FillComponent->SetComplexAsSimpleCollisionEnabled(true);
-		FillComponent->SetTangentsType(EDynamicMeshComponentTangentsMode::AutoCalculated);
-		FillComponent->SetCastShadow(bCastShadow);
-		FillComponent->bAffectDistanceFieldLighting = bAffectDistanceFieldLighting;
-		FillComponent->bReceivesDecals = bRoadsReceiveDecals;
-		FillComponent->SetRelativeLocationAndRotation(Pivot, Frame);
-		FillComponent->RegisterComponent();
-		AddInstanceComponent(FillComponent);
-		JunctionFillMeshComponents.Add(JunctionNode, FillComponent);
-	}
+	TObjectPtr<UDynamicMeshComponent>& FillSlot = JunctionFillMeshComponents.FindOrAdd(JunctionNode);
+	if (!IsValid(FillSlot))
+		FillSlot = SpawnSurfaceComponent(Pivot, Frame, FDynamicMesh3(), nullptr, {});
 
-	UDynamicMeshComponent* FillComponent = JunctionFillMeshComponents[JunctionNode];
+	UDynamicMeshComponent* FillComponent = FillSlot.Get();
+	if (!IsValid(FillComponent)) return;
 	if (!FillComponent->GetRelativeLocation().Equals(Pivot) || !FillComponent->GetRelativeTransform().GetRotation().Equals(Frame))
 	{
 		if (GetWorld()->IsGameWorld()) FillComponent->SetMobility(EComponentMobility::Movable);
@@ -389,16 +449,20 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 		new TStrongObjectPtr<UDynamicMesh>(NewObject<UDynamicMesh>()),
 		[](TStrongObjectPtr<UDynamicMesh>* Ptr) { Concurrency::RunOnGameThread([Ptr]() { delete Ptr; }); }
 	);
-	const uint32 ThisGeneration = ++JunctionFillGeneration.FindOrAdd(JunctionNode);
+	if (TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe>* ExistingToken = JunctionFillCancelTokens.Find(JunctionNode); ExistingToken && *ExistingToken)
+		(*ExistingToken)->store(true, std::memory_order_relaxed);
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> CancelToken = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+	JunctionFillCancelTokens.Add(JunctionNode, CancelToken);
 	const double FillHeight = JunctionFillHeight;
 	const double UVScale = DefaultRoadMeshLength * FillJunctionUVScale;
 
 	TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
 	TWeakObjectPtr<UDynamicMeshComponent> WeakFill(FillComponent);
 
-	Concurrency::RunAsync([WeakThis, WeakFill, ScratchMesh, JunctionNode, ThisGeneration, Boundary2D = MoveTemp(Boundary2D), Heights = MoveTemp(Heights), MinZ, FillHeight, UVScale]()
+	Concurrency::RunAsync([WeakThis, WeakFill, ScratchMesh, JunctionNode, CancelToken, Boundary2D = MoveTemp(Boundary2D), Heights = MoveTemp(Heights), MinZ, FillHeight, UVScale]()
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ARoadsFromSplines::FillJunctionInterior::Async");
+		if (CancelToken->load(std::memory_order_relaxed)) return;
 		UDynamicMesh* Scratch = ScratchMesh->Get();
 
 		UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
@@ -444,17 +508,19 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 			Scratch, 0, ProjectionTransform, FGeometryScriptMeshSelection());
 
 		UGeometryScriptLibrary_MeshNormalsFunctions::RecomputeNormals(Scratch, FGeometryScriptCalculateNormalsOptions());
+		if (CancelToken->load(std::memory_order_relaxed)) return;
 
-		Concurrency::RunOnGameThreadThrottled([WeakThis, WeakFill, ScratchMesh, JunctionNode, ThisGeneration]()
+		Concurrency::RunOnGameThreadThrottled([WeakThis, WeakFill, ScratchMesh, JunctionNode, CancelToken]()
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE_STR("ARoadsFromSplines::FillJunctionInterior::Commit");
 
+			if (CancelToken->load(std::memory_order_relaxed)) return;
 			ARoadsFromSplines* StrongThis = WeakThis.Get();
 			UDynamicMeshComponent* Fill = WeakFill.Get();
 			if (!IsValid(StrongThis) || !IsValid(Fill) || !IsValid(StrongThis->GetWorld()) || !ScratchMesh->IsValid()) return;
 
-			const uint32* CurrentGeneration = StrongThis->JunctionFillGeneration.Find(JunctionNode);
-			if (!CurrentGeneration || *CurrentGeneration != ThisGeneration) return;
+			if (TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe>* CurrentToken = StrongThis->JunctionFillCancelTokens.Find(JunctionNode); CurrentToken && *CurrentToken == CancelToken)
+				StrongThis->JunctionFillCancelTokens.Remove(JunctionNode);
 
 			Fill->GetDynamicMesh()->GetMeshRef() = MoveTemp((*ScratchMesh)->GetMeshRef());
 
@@ -473,6 +539,154 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 	}
 }
 
+void ARoadsFromSplines::CreateStripJunction(int32 JunctionNode)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
+
+	if (!RoadGraph.Nodes.IsValidIndex(JunctionNode) || !RoadGraph.IsJunctionNode(JunctionNode)) return;
+
+	const FVector Center = RoadGraph.Nodes[JunctionNode].Location;
+	const TArray<RoadStrips::FResolvedJunctionArm> ResolvedArms = RoadStrips::ResolveJunctionArms(
+		RoadGraph,
+		GlobalCoordinates.Get(),
+		JunctionNode,
+		IntersectionSize,
+		[this](int32 E) { return GetRoadHalfWidth(GetEdgeOSMUserData(E)); });
+	TArray<RoadStrips::FJunctionArm> Arms;
+	Arms.Reserve(ResolvedArms.Num());
+	for (const RoadStrips::FResolvedJunctionArm& Resolved : ResolvedArms)
+	{
+		RoadStrips::FJunctionArm& Arm = Arms.AddDefaulted_GetRef();
+		Arm.Curves.Reserve(Resolved.EdgeIndices.Num());
+		for (int32 k = 0; k < Resolved.EdgeIndices.Num(); k++)
+		{
+			const FRoadEdgeSplineData* Data = EdgeSplineData.Find(Resolved.EdgeIndices[k]);
+			Arm.Curves.Add(RoadStrips::BuildEdgeCurve(
+				RoadGraph,
+				Resolved.EdgeIndices[k],
+				Resolved.NodeIndices[k],
+				Data ? Data->BlendedStartTangent : TOptional<FVector>(),
+				Data ? Data->BlendedEndTangent : TOptional<FVector>()));
+		}
+		Arm.TEnd = Resolved.LastEdgeTEnd;
+		Arm.HalfWidth = Resolved.HalfWidth;
+		if (Arm.TEnd >= 1.0) Arm.EndTaper = FindWidthChange(Resolved.NodeIndices.Last(), Resolved.EdgeIndices.Last(), Arm.HalfWidth);
+	}
+
+	const FVector RelativeLocation = GetActorTransform().InverseTransformPosition(Center);
+	if (TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe>* ExistingToken = JunctionFillCancelTokens.Find(JunctionNode); ExistingToken && *ExistingToken)
+		(*ExistingToken)->store(true, std::memory_order_relaxed);
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> CancelToken = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+	JunctionFillCancelTokens.Add(JunctionNode, CancelToken);
+	const TArray<float> CustomPrimitiveData = MakeStripPrimitiveData(false, 0.0);
+
+	DrapeSurfaceAsync(
+		[Center, Arms = MoveTemp(Arms), Settings = StripSettings(*this)](const UGlobalCoordinates* Coordinates, RoadStrips::FSurfaceMesh& OutSurface)
+		{
+			OutSurface = RoadStrips::MakeJunctionSurface(Center, Coordinates, Arms, Settings);
+			return OutSurface.Mesh.TriangleCount() > 0;
+		},
+		RelativeLocation,
+		[JunctionNode, CancelToken, RelativeLocation, CustomPrimitiveData](ARoadsFromSplines& This, FDynamicMesh3&& Mesh)
+		{
+			if (CancelToken->load(std::memory_order_relaxed)) return;
+			if (!This.RoadGraph.Nodes.IsValidIndex(JunctionNode) || !This.RoadGraph.IsJunctionNode(JunctionNode)) return;
+
+			if (TObjectPtr<UDynamicMeshComponent>* Existing = This.JunctionFillMeshComponents.Find(JunctionNode); Existing && IsValid(*Existing))
+				(*Existing)->DestroyComponent();
+
+			UMaterialInterface* Material = IsValid(This.JunctionFillMaterial) ? This.JunctionFillMaterial.Get() : This.RoadMaterial.Get();
+			UDynamicMeshComponent* Component = This.SpawnSurfaceComponent(RelativeLocation, FQuat::Identity, MoveTemp(Mesh), Material, CustomPrimitiveData);
+			This.JunctionFillMeshComponents.Add(JunctionNode, Component);
+			if (TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe>* CurrentToken = This.JunctionFillCancelTokens.Find(JunctionNode); CurrentToken && *CurrentToken == CancelToken)
+				This.JunctionFillCancelTokens.Remove(JunctionNode);
+			if (This.bPushBuildingsOnSpawn) This.PushOverlappingBuildings(Component);
+		},
+		CancelToken);
+}
+
+void ARoadsFromSplines::CancelPendingDrapes()
+{
+	DrapeQueue.CancelAll();
+	for (TPair<int32, TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe>>& Pair : JunctionFillCancelTokens)
+		if (Pair.Value) Pair.Value->store(true, std::memory_order_relaxed);
+	JunctionFillCancelTokens.Empty();
+	for (TPair<int32, FStripGroup>& Pair : StripGroups)
+		if (Pair.Value.PendingCancel) Pair.Value.PendingCancel->store(true, std::memory_order_relaxed);
+}
+
+void ARoadsFromSplines::DrapeSurfaceAsync(TUniqueFunction<bool(const UGlobalCoordinates*, RoadStrips::FSurfaceMesh&)> MakeSurface, const FVector& RelativeLocation, TFunction<void(ARoadsFromSplines&, FDynamicMesh3&&)> Commit, TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> CancelToken)
+{
+	if (IsEngineExitRequested() || !IsValid(GetWorld()) || GetWorld()->bIsTearingDown) return;
+
+	TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
+	DrapeQueue.Enqueue(
+		RoadStrips::FSurfaceSampler{ GetWorld(), LandscapeSurfaceFilter, GlobalCoordinates },
+		bConformToTerrainRidges,
+		FTransform(RelativeLocation) * GetActorTransform(),
+		MaxConcurrentDrapeTasks,
+		MoveTemp(MakeSurface),
+		[WeakThis, Commit = MoveTemp(Commit)](FDynamicMesh3&& Mesh)
+		{
+			ARoadsFromSplines* This = WeakThis.Get();
+			if (IsValid(This) && IsValid(This->GetWorld()) && !This->GetWorld()->bIsTearingDown && Commit)
+			{
+				Commit(*This, MoveTemp(Mesh));
+			}
+		},
+		MoveTemp(CancelToken));
+}
+
+TArray<float> ARoadsFromSplines::MakeStripPrimitiveData(bool bMarkings, double HalfWidth) const
+{
+	TArray<float> Data;
+	auto Set = [&](int32 Index, float Value)
+	{
+		if (Index < 0) return;
+		if (Data.Num() <= Index) Data.SetNumZeroed(Index + 1);
+		Data[Index] = Value;
+	};
+	Set(MarkingsPrimitiveDataIndex, bMarkings ? 1.f : 0.f);
+	Set(HalfWidthPrimitiveDataIndex, static_cast<float>(HalfWidth / 100.0));
+	return Data;
+}
+
+UDynamicMeshComponent* ARoadsFromSplines::SpawnSurfaceComponent(const FVector& RelativeLocation, const FQuat& RelativeRotation, FDynamicMesh3&& Mesh, UMaterialInterface* Material, const TArray<float>& CustomPrimitiveData)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
+
+	UDynamicMeshComponent* Component = NewObject<ULCDynamicMeshComponent>(RootComponent);
+	Component->SetMobility(EComponentMobility::Static);
+	Component->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
+	Component->CreationMethod = EComponentCreationMethod::Instance;
+	Component->bUseAsyncCooking = true;
+	Component->SetCollisionEnabled(bDisableCollision ? ECollisionEnabled::NoCollision : ECollisionEnabled::QueryAndPhysics);
+	Component->SetCollisionProfileName(bDisableCollision ? TEXT("NoCollision") : TEXT("BlockAll"));
+	Component->bEnableComplexCollision = true;
+	Component->SetComplexAsSimpleCollisionEnabled(true, false);
+	Component->SetTangentsType(EDynamicMeshComponentTangentsMode::AutoCalculated);
+	Component->SetCastShadow(bCastShadow);
+	Component->bAffectDistanceFieldLighting = bAffectDistanceFieldLighting;
+	Component->bAffectDynamicIndirectLighting = false;
+	Component->SetCanEverAffectNavigation(false);
+	Component->bReceivesDecals = bRoadsReceiveDecals;
+	Component->bRenderCustomDepth = bRoadsRenderCustomDepth;
+	Component->CustomDepthStencilValue = FMath::Clamp(RoadsCustomDepthStencilValue, 0, 255);
+	Component->SetRelativeLocationAndRotation(RelativeLocation, RelativeRotation);
+	for (int32 Index = 0; Index < CustomPrimitiveData.Num(); Index++)
+		Component->SetDefaultCustomPrimitiveDataFloat(Index, CustomPrimitiveData[Index]);
+	if (IsValid(Material)) Component->SetMaterial(0, Material);
+
+	const bool bHasTriangles = Mesh.TriangleCount() > 0;
+	Component->bDeferCollisionUpdates = true;
+	Component->RegisterComponent();
+	AddInstanceComponent(Component);
+	if (bHasTriangles) Component->SetMesh(MoveTemp(Mesh));
+	Component->bDeferCollisionUpdates = false;
+	if (bHasTriangles && !bDisableCollision) Component->UpdateCollision(false);
+	return Component;
+}
+
 void ARoadsFromSplines::CreateMeshesForJunctions(const TArray<int32>& TouchedNodeIndices)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
@@ -487,20 +701,26 @@ void ARoadsFromSplines::CreateMeshesForJunctions(const TArray<int32>& TouchedNod
 
 		if (!bIsJunction)
 		{
-			for (int32 EdgeIndex : RoadGraph.Nodes[NodeIndex].EdgeIndices)
+			for (const int32 EdgeIndex : RoadGraph.GetValidEdges(NodeIndex))
 			{
-				if (EdgeTouchesJunction(EdgeIndex))
+				if (IsEdgeOwnedByJunction(EdgeIndex))
 				{
-					UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("  Node %d skip Edge %d (other end is a junction)"), NodeIndex, EdgeIndex);
+					UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("  Node %d skip Edge %d (owned by junction)"), NodeIndex, EdgeIndex);
 					continue;
 				}
 				FRoadEdgeSplineData* Data = EdgeSplineData.Find(EdgeIndex);
-				if (Data && !IsValid(Data->MeshComponent) && !Data->bMeshSpawnPending)
+				if (Data && !Data->MeshComponent.IsValid() && !Data->bMeshSpawnPending)
 				{
 					UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("  Node %d meshing plain Edge %d"), NodeIndex, EdgeIndex);
-					CreateSplineMeshForEdge(EdgeIndex, ZOffset);
+					CreateEdgeMesh(EdgeIndex);
 				}
 			}
+			continue;
+		}
+
+		if (MeshMode == ERoadMeshMode::TerrainStrips)
+		{
+			CreateStripJunction(NodeIndex);
 			continue;
 		}
 
@@ -536,7 +756,7 @@ TArray<UObject*> ARoadsFromSplines::GetGeneratedObjects() const
 		if (IsValid(CornerMeshComponent)) GeneratedObjects.Add(CornerMeshComponent);
 
 	for (auto &[i, DynamicMeshComponent] : JunctionFillMeshComponents)
-		GeneratedObjects.Add(DynamicMeshComponent);
+		if (IsValid(DynamicMeshComponent)) GeneratedObjects.Add(DynamicMeshComponent);
 
 	TArray<USplineMeshComponent*> OwnedSplineMeshes;
 	GetComponents<USplineMeshComponent>(OwnedSplineMeshes);
@@ -574,7 +794,7 @@ void ARoadsFromSplines::OnObjectsEvicted(const ILCGenerator* Source, const TSet<
 			TouchedNodes.Add(RoadGraph.Edges[EdgeIndex].StartNodeIndex);
 			TouchedNodes.Add(RoadGraph.Edges[EdgeIndex].EndNodeIndex);
 		}
-		DestroyEdgeMesh(EdgeIndex);
+		DestroyEdgeMesh(EdgeIndex, &TouchedNodes);
 		EdgeSplineData.Remove(EdgeIndex);
 		RoadGraph.DeleteEdge(EdgeIndex);
 	}
@@ -600,13 +820,17 @@ bool ARoadsFromSplines::Cleanup_Implementation(bool bSkipPrompt)
 			return false;
 		}
 
+		WeakThis->CancelPendingDrapes();
 		WeakThis->SplineMeshComponents.Empty();
 		WeakThis->CornerMeshComponents.Empty();
 		WeakThis->RoadGraph.Reset();
 		WeakThis->SplineToEdgeIndices.Empty();
 		WeakThis->EdgeSplineData.Empty();
+		WeakThis->StripGroups.Empty();
+		WeakThis->MaxObservedRoadHalfWidth = 0.0;
 		WeakThis->JunctionMeshComponents.Empty();
 		WeakThis->JunctionFillMeshComponents.Empty();
+		WeakThis->ClearPendingBuildingPushes();
 
 		if (IsValid(WeakThis->GetWorld()))
 			FlushPersistentDebugLines(WeakThis->GetWorld());
@@ -626,6 +850,13 @@ void ARoadsFromSplines::Destroyed()
 	Super::Destroyed();
 }
 
+void ARoadsFromSplines::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	CancelPendingDrapes();
+	ClearPendingBuildingPushes();
+	Super::EndPlay(EndPlayReason);
+}
+
 void ARoadsFromSplines::ClearRoads()
 {
 	Execute_Cleanup(this, false);
@@ -635,7 +866,7 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
-	if (IsValid(IntersectionMesh) && !IntersectionMesh->bAllowCPUAccess)
+	if (MeshMode == ERoadMeshMode::SplineMeshes && IsValid(IntersectionMesh) && !IntersectionMesh->bAllowCPUAccess)
 	{
 		LCReporter::ShowError(FText::Format(
 			LOCTEXT("IntersectionMeshNoCPUAccess", "Enable 'Allow CPU Access' on the intersection mesh '{0}': the junction fill needs its vertex data."),
@@ -646,26 +877,28 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 
 	TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
 
-	UWorld* World = GetWorld();
-	TArray<TWeakObjectPtr<USplineComponent>> NewSplines;
-
 	if (bDeleteOldRoadsWhenCreatingRoads)
 	{
 		if (!Execute_Cleanup(this, !bIsUserInitiated)) return false;
 	}
 
-	if (!Concurrency::RunOnGameThreadAndWait([&, WeakThis]() {
-		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false;
+	TArray<TWeakObjectPtr<USplineComponent>> PendingSplines;
+	if (!Concurrency::RunOnGameThreadAndWait([WeakThis, &PendingSplines, bIsUserInitiated]() {
+		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld()) || WeakThis->GetWorld()->bIsTearingDown) return false;
+		UWorld* LocalWorld = WeakThis->GetWorld();
 		WeakThis->Modify();
-		for (USplineComponent* SplineComponent : ULCBlueprintLibrary::FindSplineComponents(World, bIsUserInitiated, SplinesTag, SplineComponentsTag))
+		WeakThis->GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(WeakThis.Get(), false).Get();
+		WeakThis->RoadGraph.JoinDistance = WeakThis->JoinDistance;
+		WeakThis->RoadGraph.IntersectionClearRadius = (WeakThis->MeshMode == ERoadMeshMode::TerrainStrips) ? WeakThis->JoinDistance : WeakThis->IntersectionSize;
+		for (USplineComponent* SplineComponent : ULCBlueprintLibrary::FindSplineComponents(LocalWorld, bIsUserInitiated, WeakThis->SplinesTag, WeakThis->SplineComponentsTag))
 		{
-			if (!SplineToEdgeIndices.Contains(SplineComponent)) NewSplines.Emplace(SplineComponent);
+			if (!WeakThis->SplineToEdgeIndices.Contains(SplineComponent)) PendingSplines.Emplace(SplineComponent);
 		}
-		if (bAdaptSplineMeshRollToLandscape)
+		if (WeakThis->MeshMode == ERoadMeshMode::TerrainStrips || WeakThis->bAdaptSplineMeshRollToLandscape)
 		{
-			FLCSurfaceFilter Filter = FLCSurfaceFilter::FromSelection(World, LandscapeSelection);
+			FLCSurfaceFilter Filter = FLCSurfaceFilter::FromSelection(LocalWorld, WeakThis->LandscapeSelection);
 			if (!Filter.IsValid()) return false;
-			LandscapeSurfaceFilter = MakeShared<FLCSurfaceFilter>(MoveTemp(Filter));
+			WeakThis->LandscapeSurfaceFilter = MakeShared<FLCSurfaceFilter>(MoveTemp(Filter));
 			return true;
 		}
 		else
@@ -675,30 +908,38 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 		return false;
 	}
 
-	GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false).Get();
+	struct FSplineBuildEntry
+	{
+		TWeakObjectPtr<USplineComponent> Spline;
+		TArray<FVector> Points;
+		TArray<FVector> Tangents;
+		bool bClosedLoop = false;
+	};
 
-	RoadGraph.JoinDistance = JoinDistance;
-	RoadGraph.IntersectionClearRadius = IntersectionSize;
+	TSharedRef<TArray<FSplineBuildEntry>, ESPMode::ThreadSafe> Entries = MakeShared<TArray<FSplineBuildEntry>, ESPMode::ThreadSafe>();
+	Entries->Reserve(PendingSplines.Num());
 
-	for (const TWeakObjectPtr<USplineComponent>& NewSpline : NewSplines)
+	for (const TWeakObjectPtr<USplineComponent>& NewSpline : PendingSplines)
 	{
 		if (Concurrency::IsCancelRequested()) return false;
 		TArray<FVector> Points;
 		TArray<FVector> Tangents;
 		bool bClosedLoop = false;
-		USplineComponent* SplineComponent = nullptr;
 		{
 			FGCScopeGuard GCGuard;
-			SplineComponent = NewSpline.Get();
+			USplineComponent* SplineComponent = NewSpline.Get();
 			if (!IsValid(SplineComponent)) continue;
 			bClosedLoop = SplineComponent->IsClosedLoop();
 			if (bResampleSplines)
 			{
-				if (!BuildResampledPoints(SplineComponent, SplineMaxSpacing, Points, Tangents)) continue;
+				if (!BuildResampledPoints(SplineComponent, SplineMaxSpacing, Points, Tangents))
+					continue;
 			}
 			else
 			{
 				const int32 NumPoints = SplineComponent->GetNumberOfSplinePoints();
+				Points.Reserve(NumPoints);
+				Tangents.Reserve(NumPoints);
 				for (int32 i = 0; i < NumPoints; i++)
 				{
 					Points.Add(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World));
@@ -707,12 +948,44 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 			}
 		}
 
-		if (!Concurrency::RunOnGameThreadAndWait([&, WeakThis]() {
-			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false;
-			if (!IsValid(SplineComponent)) return true;
-			TArray<int32> NewEdgeIndices;
-			if (BuildEdgesForSpline(SplineComponent, Points, Tangents, bClosedLoop, NewEdgeIndices))
-				CreateMeshesForNewEdges(NewEdgeIndices);
+		if (Points.Num() < 2) continue;
+
+		FSplineBuildEntry& Entry = Entries->AddDefaulted_GetRef();
+		Entry.Spline = NewSpline;
+		Entry.Points = MoveTemp(Points);
+		Entry.Tangents = MoveTemp(Tangents);
+		Entry.bClosedLoop = bClosedLoop;
+	}
+
+	struct FGenerateRoadsBatchState
+	{
+		TArray<int32> AllNewEdges;
+		TSet<int32> AllTouchedNodes;
+	};
+	TSharedRef<FGenerateRoadsBatchState, ESPMode::ThreadSafe> BatchState = MakeShared<FGenerateRoadsBatchState, ESPMode::ThreadSafe>();
+
+	if (!Entries->IsEmpty())
+	{
+		if (!Concurrency::RunManyOnGameThreadThrottledAndWait(Entries->Num(), [WeakThis, Entries, BatchState](int32 Index) {
+			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld()) || WeakThis->GetWorld()->bIsTearingDown) return false;
+			const FSplineBuildEntry& Entry = (*Entries)[Index];
+			USplineComponent* SplineComponent = Entry.Spline.Get();
+			if (!IsValid(SplineComponent) || !IsValid(SplineComponent->GetOwner()) || SplineComponent->GetOwner()->IsActorBeingDestroyed()) return true;
+			WeakThis->BuildEdgesForSpline(SplineComponent, Entry.Points, Entry.Tangents, Entry.bClosedLoop, BatchState->AllNewEdges, BatchState->AllTouchedNodes);
+			return true;
+		}))
+		{
+			return false;
+		}
+	}
+
+	if (!BatchState->AllTouchedNodes.IsEmpty() || !BatchState->AllNewEdges.IsEmpty())
+	{
+		if (Concurrency::IsCancelRequested()) return false;
+		if (!Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, BatchState]() {
+			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld()) || WeakThis->GetWorld()->bIsTearingDown) return false;
+			WeakThis->RebuildMeshesAtNodes(BatchState->AllTouchedNodes.Array());
+			WeakThis->CreateMeshesForNewEdges(BatchState->AllNewEdges);
 			return true;
 		}))
 		{
@@ -741,7 +1014,7 @@ FVector ARoadsFromSplines::LocalUp(const FVector& World) const
 bool ARoadsFromSplines::EdgeTouchesJunction(int32 EdgeIndex) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
-	
+
 	if (!RoadGraph.Edges.IsValidIndex(EdgeIndex)) return false;
 	const FRoadEdge& Edge = RoadGraph.Edges[EdgeIndex];
 	return RoadGraph.IsJunctionNode(Edge.StartNodeIndex) || RoadGraph.IsJunctionNode(Edge.EndNodeIndex);
@@ -755,21 +1028,21 @@ void ARoadsFromSplines::CreateMeshesForNewEdges(const TArray<int32>& EdgeIndices
 	{
 		if (!RoadGraph.Edges.IsValidIndex(EdgeIndex) || !RoadGraph.Edges[EdgeIndex].bValid) continue;
 
-		if (EdgeTouchesJunction(EdgeIndex))
+		if (IsEdgeOwnedByJunction(EdgeIndex))
 		{
-			UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("CreateMeshesForNewEdges: skip Edge %d (touches junction)"), EdgeIndex);
+			UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("CreateMeshesForNewEdges: skip Edge %d (owned by junction)"), EdgeIndex);
 			continue;
 		}
 
 		FRoadEdgeSplineData* Data = EdgeSplineData.Find(EdgeIndex);
-		if (Data && (IsValid(Data->MeshComponent) || Data->bMeshSpawnPending))
+		if (Data && (Data->MeshComponent.IsValid() || Data->bMeshSpawnPending))
 		{
 			UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("CreateMeshesForNewEdges: Edge %d already meshed"), EdgeIndex);
 			continue;
 		}
 
 		UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("CreateMeshesForNewEdges: meshing Edge %d"), EdgeIndex);
-		CreateSplineMeshForEdge(EdgeIndex, ZOffset);
+		CreateEdgeMesh(EdgeIndex);
 	}
 }
 
@@ -798,6 +1071,8 @@ USplineMeshComponent* ARoadsFromSplines::SpawnSplineMeshComponent(const FEdgeSpl
 	MeshComponent->SetCastShadow(bCastShadow);
 	MeshComponent->bAffectDistanceFieldLighting = bAffectDistanceFieldLighting;
 	MeshComponent->bReceivesDecals = bRoadsReceiveDecals;
+	MeshComponent->bRenderCustomDepth = bRoadsRenderCustomDepth;
+	MeshComponent->CustomDepthStencilValue = FMath::Clamp(RoadsCustomDepthStencilValue, 0, 255);
 	MeshComponent->SetbNeverNeedsCookedCollisionData(bDisableCollision);
 	UWorld* MeshWorld = GetWorld();
 	if ((!bDisableCollision || (IsValid(MeshWorld) && !MeshWorld->IsGameWorld())) && IsValid(Mesh->GetBodySetup()))
@@ -861,31 +1136,62 @@ USplineMeshComponent* ARoadsFromSplines::SpawnSplineMeshComponent(const FEdgeSpl
 	return MeshComponent;
 }
 
-USplineMeshComponent* ARoadsFromSplines::DetachEdgeMesh(int32 EdgeIndex)
+UPrimitiveComponent* ARoadsFromSplines::DetachEdgeMesh(int32 EdgeIndex, TSet<int32>* OutOrphanedNodes)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
 	FRoadEdgeSplineData* Data = EdgeSplineData.Find(EdgeIndex);
-	if (!Data || !IsValid(Data->MeshComponent)) return nullptr;
+	if (!Data) return nullptr;
 
-	USplineMeshComponent* Mesh = Data->MeshComponent;
-	Data->MeshComponent = nullptr;
+	if (Data->StripGroupId != INDEX_NONE)
+	{
+		const int32 GroupId = Data->StripGroupId;
+		FStripGroup Group;
+		if (StripGroups.RemoveAndCopyValue(GroupId, Group))
+		{
+			if (Group.PendingCancel) Group.PendingCancel->store(true, std::memory_order_relaxed);
+			for (const int32 SiblingEdge : Group.EdgeIndices)
+			{
+				if (FRoadEdgeSplineData* SiblingData = EdgeSplineData.Find(SiblingEdge))
+				{
+					SiblingData->StripGroupId = INDEX_NONE;
+					SiblingData->MeshComponent.Reset();
+					SiblingData->bMeshSpawnPending = false;
+					SiblingData->MeshGeneration = ++MeshGenerationCounter;
+				}
+				if (OutOrphanedNodes && SiblingEdge != EdgeIndex && RoadGraph.Edges.IsValidIndex(SiblingEdge) && RoadGraph.Edges[SiblingEdge].bValid)
+				{
+					OutOrphanedNodes->Add(RoadGraph.Edges[SiblingEdge].StartNodeIndex);
+					OutOrphanedNodes->Add(RoadGraph.Edges[SiblingEdge].EndNodeIndex);
+				}
+			}
+			UDynamicMeshComponent* GroupMesh = Group.MeshComponent.Get();
+			return IsValid(GroupMesh) ? GroupMesh : nullptr;
+		}
+		Data->StripGroupId = INDEX_NONE;
+	}
 
-	SplineMeshComponents.Remove(Mesh);
+	Data->MeshGeneration = ++MeshGenerationCounter;
+	Data->bMeshSpawnPending = false;
+	UPrimitiveComponent* Mesh = Data->MeshComponent.Get();
+	Data->MeshComponent.Reset();
+	if (!IsValid(Mesh)) return nullptr;
+
+	SplineMeshComponents.Remove(Cast<USplineMeshComponent>(Mesh));
 	return Mesh;
 }
 
-void ARoadsFromSplines::DestroyEdgeMesh(int32 EdgeIndex)
+void ARoadsFromSplines::DestroyEdgeMesh(int32 EdgeIndex, TSet<int32>* OutOrphanedNodes)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
-	if (USplineMeshComponent* Mesh = DetachEdgeMesh(EdgeIndex))
+	if (UPrimitiveComponent* Mesh = DetachEdgeMesh(EdgeIndex, OutOrphanedNodes))
 	{
 		TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
-		Concurrency::RunOnGameThreadThrottled([WeakThis, Mesh]() {
+		TWeakObjectPtr<UPrimitiveComponent> WeakMesh(Mesh);
+		Concurrency::RunOnGameThreadThrottled([WeakThis, WeakMesh]() {
 			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return;
-			if (!IsValid(Mesh)) return;
-			Mesh->DestroyComponent();
+			if (UPrimitiveComponent* Mesh = WeakMesh.Get()) Mesh->DestroyComponent();
 		});
 	}
 }
@@ -923,30 +1229,22 @@ bool ARoadsFromSplines::CreateSplineMeshForEdge(int32 EdgeIndex, float ZStagger)
 	Points.StartTangentLocal = ActorTransform.InverseTransformVector(StartTangentWorld);
 	Points.EndTangentLocal   = ActorTransform.InverseTransformVector(EndTangentWorld);
 
-	if (USplineComponent* OrigSpline = Data->OriginalSplineComponent.Get())
-	{
-		const float Key = OrigSpline->FindInputKeyClosestToWorldLocation(StartWorld);
-		const float DistAlong = OrigSpline->GetDistanceAlongSplineAtSplineInputKey(Key);
-		Points.TilingOffset = (DefaultRoadMeshLength > KINDA_SMALL_NUMBER) ? FMath::Fmod(DistAlong / DefaultRoadMeshLength, 1.0) : 0.0;
-		const float EndKey = OrigSpline->FindInputKeyClosestToWorldLocation(EndWorld);
-		double EndDistAlong = OrigSpline->GetDistanceAlongSplineAtSplineInputKey(EndKey);
-		Points.TilingLength = EndDistAlong - DistAlong;
-		if (OrigSpline->IsClosedLoop())
-		{
-			const double SplineLength = OrigSpline->GetSplineLength();
-			Points.TilingLength = FMath::Fmod(Points.TilingLength + 1.5 * SplineLength, SplineLength) - 0.5 * SplineLength;
-		}
-	}
+	double StartDistance, TilingLength;
+	ComputeEdgeTiling(*Data, StartWorld, EndWorld, StartDistance, TilingLength);
+	Points.TilingOffset = (DefaultRoadMeshLength > KINDA_SMALL_NUMBER) ? FMath::Fmod(StartDistance / DefaultRoadMeshLength, 1.0) : 0.0;
+	Points.TilingLength = TilingLength;
 
 	// claim synchronously so a second caller doesn't re-queue before this runs
 	Data->bMeshSpawnPending = true; 
+	const uint64 Generation = Data->MeshGeneration = ++MeshGenerationCounter;
 
 	TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
-	Concurrency::RunOnGameThreadThrottled([WeakThis, EdgeIndex, Points = MoveTemp(Points), CapturedStartNode, CapturedEndNode]() {
+	Concurrency::RunOnGameThreadThrottled([WeakThis, EdgeIndex, Generation, Points = MoveTemp(Points), CapturedStartNode, CapturedEndNode]() {
 		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return;
 
 		FRoadEdgeSplineData* Data = WeakThis->EdgeSplineData.Find(EdgeIndex);
-		if (Data) Data->bMeshSpawnPending = false;
+		if (!Data || Data->MeshGeneration != Generation) return;
+		Data->bMeshSpawnPending = false;
 
 		USplineMeshComponent* Mesh = WeakThis->SpawnSplineMeshComponent(Points, WeakThis->RoadMesh, WeakThis->DefaultRoadMeshLength);
 		if (!IsValid(Mesh)) return;
@@ -989,11 +1287,350 @@ bool ARoadsFromSplines::CreateSplineMeshForEdge(int32 EdgeIndex, float ZStagger)
 			return;
 		}
 
+		if (UPrimitiveComponent* Existing = Data->MeshComponent.Get(); IsValid(Existing))
+			Existing->DestroyComponent();
 		Data->MeshComponent = Mesh;
 		WeakThis->SplineMeshComponents.Add(Mesh);
 		WeakThis->OnSplineMeshCreated(Data->OriginalSplineComponent.Get(), Mesh);
 	});
 	return true;
+}
+
+bool ARoadsFromSplines::CreateEdgeMesh(int32 EdgeIndex)
+{
+	return MeshMode == ERoadMeshMode::TerrainStrips ? CreateStripForEdge(EdgeIndex) : CreateSplineMeshForEdge(EdgeIndex, ZOffset);
+}
+
+void ARoadsFromSplines::ComputeEdgeTiling(const FRoadEdgeSplineData& Data, const FVector& StartWorld, const FVector& EndWorld, double& OutStartDistance, double& OutLength) const
+{
+	OutStartDistance = 0.0;
+	OutLength = 0.0;
+	USplineComponent* OrigSpline = Data.OriginalSplineComponent.Get();
+	if (!IsValid(OrigSpline)) return;
+
+	OutStartDistance = OrigSpline->GetDistanceAlongSplineAtSplineInputKey(OrigSpline->FindInputKeyClosestToWorldLocation(StartWorld));
+	OutLength = OrigSpline->GetDistanceAlongSplineAtSplineInputKey(OrigSpline->FindInputKeyClosestToWorldLocation(EndWorld)) - OutStartDistance;
+	if (OrigSpline->IsClosedLoop())
+	{
+		const double SplineLength = OrigSpline->GetSplineLength();
+		OutLength = FMath::Fmod(OutLength + 1.5 * SplineLength, SplineLength) - 0.5 * SplineLength;
+	}
+}
+
+const UOSMUserData* ARoadsFromSplines::GetEdgeOSMUserData(int32 EdgeIndex) const
+{
+	const FRoadEdgeSplineData* Data = EdgeSplineData.Find(EdgeIndex);
+	USplineComponent* Spline = Data ? Data->OriginalSplineComponent.Get() : nullptr;
+	return IsValid(Spline) ? UOSMUserData::Get(Spline) : nullptr;
+}
+
+RoadStrips::FTaperEnd ARoadsFromSplines::FindWidthChange(int32 NodeIndex, int32 FromEdge, double ReferenceHalfWidth) const
+{
+	RoadStrips::FTaperEnd Result;
+	int32 Node = NodeIndex;
+	int32 Edge = FromEdge;
+	double Distance = 0.0;
+	for (int32 Step = 0; Step < RoadGraph.Edges.Num(); Step++)
+	{
+		const TArray<int32, TInlineAllocator<4>> Edges = RoadGraph.GetValidEdges(Node);
+		if (Edges.Num() != 2) break;
+		const int32 NextEdge = Edges[0] == Edge ? Edges[1] : Edges[0];
+		const double NextHalfWidth = GetRoadHalfWidth(GetEdgeOSMUserData(NextEdge));
+		if (!FMath::IsNearlyEqual(ReferenceHalfWidth, NextHalfWidth, 1.0))
+		{
+			Result.Distance = Distance;
+			Result.TargetHalfWidth = 0.5 * (ReferenceHalfWidth + NextHalfWidth);
+			break;
+		}
+		if (Distance >= StripWidthTaperLength) break;
+		const int32 NextNode = RoadGraph.GetOtherNode(NextEdge, Node);
+		if (!RoadGraph.Nodes.IsValidIndex(NextNode) || !RoadGraph.Nodes[NextNode].bValid || NextNode == NodeIndex) break;
+		Distance += FVector::Dist(RoadGraph.Nodes[Node].Location, RoadGraph.Nodes[NextNode].Location);
+		if (Distance >= StripWidthTaperLength) break;
+		Node = NextNode;
+		Edge = NextEdge;
+	}
+	return Result;
+}
+
+double ARoadsFromSplines::GetNodeHalfWidth(int32 NodeIndex, double FallbackHalfWidth) const
+{
+	const TArray<int32, TInlineAllocator<4>> Edges = RoadGraph.GetValidEdges(NodeIndex);
+	if (Edges.Num() != 2) return FallbackHalfWidth;
+	const double HalfWidth = GetRoadHalfWidth(GetEdgeOSMUserData(Edges[0]));
+	const double OtherHalfWidth = GetRoadHalfWidth(GetEdgeOSMUserData(Edges[1]));
+	if (!FMath::IsNearlyEqual(HalfWidth, OtherHalfWidth, 1.0)) return 0.5 * (HalfWidth + OtherHalfWidth);
+	const RoadStrips::FTaperEnd TaperA = FindWidthChange(NodeIndex, Edges[0], HalfWidth);
+	const RoadStrips::FTaperEnd TaperB = FindWidthChange(NodeIndex, Edges[1], HalfWidth);
+	return RoadStrips::EvaluateTaper(HalfWidth, TaperA, TaperB, 0.0, 0.0, StripWidthTaperLength);
+}
+
+int32 ARoadsFromSplines::FindChainEnd(int32 NodeIndex, int32 FromEdge, double& OutDistance, int32& OutEndEdge) const
+{
+	OutDistance = 0.0;
+	OutEndEdge = FromEdge;
+	int32 Node = NodeIndex;
+	int32 Edge = FromEdge;
+	for (int32 Step = 0; Step < RoadGraph.Edges.Num(); Step++)
+	{
+		const TArray<int32, TInlineAllocator<4>> Edges = RoadGraph.GetValidEdges(Node);
+		if (Edges.Num() != 2)
+		{
+			OutEndEdge = Edge;
+			return Node;
+		}
+		Edge = Edges[0] == Edge ? Edges[1] : Edges[0];
+		const int32 Next = RoadGraph.GetOtherNode(Edge, Node);
+		OutDistance += FVector::Dist(RoadGraph.Nodes[Node].Location, RoadGraph.Nodes[Next].Location);
+		Node = Next;
+		if (Node == NodeIndex) return INDEX_NONE;
+	}
+	return INDEX_NONE;
+}
+
+bool ARoadsFromSplines::CreateStripGroup(const TArray<FOrientedStripEdge>& ChunkEdges, double HalfWidth, bool bHasMarkings)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
+
+	if (ChunkEdges.IsEmpty()) return false;
+
+	const FOrientedStripEdge& FirstEdge = ChunkEdges[0];
+	const FRoadEdgeSplineData* FirstData = EdgeSplineData.Find(FirstEdge.EdgeIndex);
+	if (!FirstData) return false;
+
+	double StartChain = 0.0, EndChain = 0.0;
+	int32 StartEndEdge = INDEX_NONE, EndEndEdge = INDEX_NONE;
+	const int32 StartEnd = FindChainEnd(FirstEdge.StartNode, FirstEdge.EdgeIndex, StartChain, StartEndEdge);
+	const int32 EndEnd = FindChainEnd(FirstEdge.EndNode, FirstEdge.EdgeIndex, EndChain, EndEndEdge);
+
+	double CurrentV = 0.0;
+	double VSign = 1.0;
+	if (StartEnd == INDEX_NONE || EndEnd == INDEX_NONE)
+	{
+		double StartDistance = 0.0, TilingLength = 0.0;
+		ComputeEdgeTiling(*FirstData, RoadGraph.Nodes[FirstEdge.StartNode].Location, RoadGraph.Nodes[FirstEdge.EndNode].Location, StartDistance, TilingLength);
+		CurrentV = FMath::Fmod(StartDistance, 90000.0) / 100.0;
+		VSign = (TilingLength < 0.0) ? -1.0 : 1.0;
+	}
+	else
+	{
+		const bool bForward = StartEnd != EndEnd ? StartEnd < EndEnd : StartEndEdge < EndEndEdge;
+		CurrentV = FMath::Fmod(bForward ? StartChain : EndChain + FirstEdge.Length, 90000.0) / 100.0;
+		VSign = bForward ? 1.0 : -1.0;
+	}
+
+	TArray<RoadStrips::FEdgeStrip> Strips;
+	Strips.Reserve(ChunkEdges.Num());
+	FBox ChunkBounds(ForceInit);
+
+	for (const FOrientedStripEdge& OE : ChunkEdges)
+	{
+		const FRoadEdgeSplineData* Data = EdgeSplineData.Find(OE.EdgeIndex);
+		if (!Data || !RoadGraph.Edges.IsValidIndex(OE.EdgeIndex) || !RoadGraph.Edges[OE.EdgeIndex].bValid) return false;
+
+		RoadStrips::FEdgeStrip& Strip = Strips.AddDefaulted_GetRef();
+		Strip.Curve = RoadStrips::BuildEdgeCurve(RoadGraph, OE.EdgeIndex, OE.StartNode, Data->BlendedStartTangent, Data->BlendedEndTangent);
+		ChunkBounds += Strip.Curve.P0;
+		ChunkBounds += Strip.Curve.P1;
+
+		Strip.VStart = CurrentV;
+		Strip.VLength = (VSign * OE.Length) / 100.0;
+		CurrentV += Strip.VLength;
+
+		Strip.HalfWidth = HalfWidth;
+		Strip.StartTaper = FindWidthChange(OE.StartNode, OE.EdgeIndex, HalfWidth);
+		Strip.EndTaper = FindWidthChange(OE.EndNode, OE.EdgeIndex, HalfWidth);
+	}
+
+	const TArray<float> CustomPrimitiveData = MakeStripPrimitiveData(bHasMarkings, HalfWidth);
+	const FVector RelativeLocation = GetActorTransform().InverseTransformPosition(ChunkBounds.GetCenter());
+
+	const int32 GroupId = ++NextStripGroupId;
+	TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> CancelToken = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+
+	FStripGroup& Group = StripGroups.Add(GroupId);
+	Group.PendingCancel = CancelToken;
+	Group.EdgeIndices.Reserve(ChunkEdges.Num());
+
+	for (const FOrientedStripEdge& OE : ChunkEdges)
+	{
+		Group.EdgeIndices.Add(OE.EdgeIndex);
+		if (FRoadEdgeSplineData* Data = EdgeSplineData.Find(OE.EdgeIndex))
+		{
+			Data->StripGroupId = GroupId;
+			Data->bMeshSpawnPending = true;
+		}
+	}
+
+	DrapeSurfaceAsync(
+		[Strips = MoveTemp(Strips), Settings = StripSettings(*this)](const UGlobalCoordinates* Coordinates, RoadStrips::FSurfaceMesh& OutSurface)
+		{
+			OutSurface = RoadStrips::MakeEdgeStripChain(Strips, Coordinates, Settings);
+			return OutSurface.Mesh.TriangleCount() > 0;
+		},
+		RelativeLocation,
+		[GroupId, RelativeLocation, CustomPrimitiveData](ARoadsFromSplines& This, FDynamicMesh3&& Mesh)
+		{
+			FStripGroup* Group = This.StripGroups.Find(GroupId);
+			if (!Group) return;
+			Group->PendingCancel.Reset();
+
+			bool bAllLive = !Group->EdgeIndices.IsEmpty();
+			for (const int32 EdgeIdx : Group->EdgeIndices)
+			{
+				const FRoadEdgeSplineData* Data = This.EdgeSplineData.Find(EdgeIdx);
+				if (!Data || Data->StripGroupId != GroupId || !This.RoadGraph.Edges.IsValidIndex(EdgeIdx) || !This.RoadGraph.Edges[EdgeIdx].bValid || This.IsEdgeOwnedByJunction(EdgeIdx))
+				{
+					bAllLive = false;
+					break;
+				}
+			}
+
+			if (!bAllLive)
+			{
+				const TArray<int32> Siblings = Group->EdgeIndices;
+				for (const int32 EdgeIdx : Siblings)
+				{
+					if (FRoadEdgeSplineData* Data = This.EdgeSplineData.Find(EdgeIdx); Data && Data->StripGroupId == GroupId)
+					{
+						Data->StripGroupId = INDEX_NONE;
+						Data->bMeshSpawnPending = false;
+					}
+				}
+				This.StripGroups.Remove(GroupId);
+				for (const int32 EdgeIdx : Siblings)
+					This.CreateStripForEdge(EdgeIdx);
+				return;
+			}
+
+			if (UDynamicMeshComponent* Existing = Group->MeshComponent.Get(); IsValid(Existing))
+				Existing->DestroyComponent();
+
+			UDynamicMeshComponent* Component = This.SpawnSurfaceComponent(RelativeLocation, FQuat::Identity, MoveTemp(Mesh), This.RoadMaterial, CustomPrimitiveData);
+			Group->MeshComponent = Component;
+			for (const int32 EdgeIdx : Group->EdgeIndices)
+			{
+				if (FRoadEdgeSplineData* Data = This.EdgeSplineData.Find(EdgeIdx))
+				{
+					Data->MeshComponent = Component;
+					Data->bMeshSpawnPending = false;
+				}
+			}
+			if (This.bPushBuildingsOnSpawn) This.PushOverlappingBuildings(Component);
+		},
+		CancelToken);
+	return true;
+}
+
+bool ARoadsFromSplines::CreateStripForEdge(int32 EdgeIndex)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
+
+	FRoadEdgeSplineData* SeedData = EdgeSplineData.Find(EdgeIndex);
+	if (!SeedData || !RoadGraph.Edges.IsValidIndex(EdgeIndex) || !RoadGraph.Edges[EdgeIndex].bValid || IsEdgeOwnedByJunction(EdgeIndex)) return false;
+	if (SeedData->MeshComponent.IsValid() || SeedData->bMeshSpawnPending || SeedData->StripGroupId != INDEX_NONE) return false;
+
+	const FRoadEdge& SeedEdge = RoadGraph.Edges[EdgeIndex];
+	if (FVector::Dist(RoadGraph.Nodes[SeedEdge.StartNodeIndex].Location, RoadGraph.Nodes[SeedEdge.EndNodeIndex].Location) < KINDA_SMALL_NUMBER) return false;
+
+	const UOSMUserData* SeedOSM = GetEdgeOSMUserData(EdgeIndex);
+	const double SeedHalfWidth = GetRoadHalfWidth(SeedOSM);
+	const bool bSeedMarkings = HasLaneMarkings(SeedOSM);
+
+	auto CanMergeEdge = [&](int32 CandidateEdge) -> bool
+	{
+		if (!RoadGraph.Edges.IsValidIndex(CandidateEdge) || !RoadGraph.Edges[CandidateEdge].bValid) return false;
+		if (IsEdgeOwnedByJunction(CandidateEdge)) return false;
+		const FRoadEdgeSplineData* CandidateData = EdgeSplineData.Find(CandidateEdge);
+		if (!CandidateData || CandidateData->MeshComponent.IsValid() || CandidateData->bMeshSpawnPending || CandidateData->StripGroupId != INDEX_NONE) return false;
+		const FRoadEdge& Candidate = RoadGraph.Edges[CandidateEdge];
+		if (FVector::Dist(RoadGraph.Nodes[Candidate.StartNodeIndex].Location, RoadGraph.Nodes[Candidate.EndNodeIndex].Location) < KINDA_SMALL_NUMBER) return false;
+		const UOSMUserData* CandidateOSM = GetEdgeOSMUserData(CandidateEdge);
+		if (HasLaneMarkings(CandidateOSM) != bSeedMarkings) return false;
+		return FMath::IsNearlyEqual(GetRoadHalfWidth(CandidateOSM), SeedHalfWidth, 1.0);
+	};
+
+	auto EdgeTangentAtNode = [&](int32 EIdx, int32 NodeIdx, bool bOutgoing) -> FVector
+	{
+		const FRoadEdge& E = RoadGraph.Edges[EIdx];
+		const FRoadEdgeSplineData* D = EdgeSplineData.Find(EIdx);
+		const bool bIsStart = (E.StartNodeIndex == NodeIdx);
+		const FVector Outgoing = bIsStart
+			? (D ? D->BlendedStartTangent.Get(E.StartTangentWorld) : E.StartTangentWorld)
+			: -(D ? D->BlendedEndTangent.Get(E.EndTangentWorld) : E.EndTangentWorld);
+		return (bOutgoing ? Outgoing : -Outgoing).GetSafeNormal();
+	};
+
+	auto CanStepAcrossNode = [&](int32 NodeIdx, int32 FromEdge, int32& OutNextEdge) -> bool
+	{
+		const TArray<int32, TInlineAllocator<4>> ValidEdges = RoadGraph.GetValidEdges(NodeIdx);
+		if (ValidEdges.Num() != 2) return false;
+		const int32 NextEdge = (ValidEdges[0] == FromEdge) ? ValidEdges[1] : ValidEdges[0];
+		if (!CanMergeEdge(NextEdge)) return false;
+		const FVector DirIn = (RoadGraph.Nodes[NodeIdx].Location - RoadGraph.Nodes[RoadGraph.GetOtherNode(FromEdge, NodeIdx)].Location).GetSafeNormal();
+		const FVector DirOut = (RoadGraph.Nodes[RoadGraph.GetOtherNode(NextEdge, NodeIdx)].Location - RoadGraph.Nodes[NodeIdx].Location).GetSafeNormal();
+		if (FVector::DotProduct(DirIn, DirOut) < 0.7) return false;
+		if (FVector::DotProduct(EdgeTangentAtNode(FromEdge, NodeIdx, false), EdgeTangentAtNode(NextEdge, NodeIdx, true)) < 0.99) return false;
+		OutNextEdge = NextEdge;
+		return true;
+	};
+
+	int32 FirstEdge = EdgeIndex;
+	int32 FirstStartNode = SeedEdge.StartNodeIndex;
+	if (StripMaxChunkLength > 0.0)
+	{
+		TSet<int32> BackVisited;
+		BackVisited.Add(FirstEdge);
+		int32 PrevEdge = INDEX_NONE;
+		while (CanStepAcrossNode(FirstStartNode, FirstEdge, PrevEdge) && !BackVisited.Contains(PrevEdge))
+		{
+			BackVisited.Add(PrevEdge);
+			FirstEdge = PrevEdge;
+			FirstStartNode = RoadGraph.GetOtherNode(PrevEdge, FirstStartNode);
+		}
+	}
+
+	TArray<FOrientedStripEdge> Run;
+	TSet<int32> ForwardVisited;
+	int32 CurEdge = FirstEdge;
+	int32 CurStart = FirstStartNode;
+	while (true)
+	{
+		ForwardVisited.Add(CurEdge);
+		const int32 CurEnd = RoadGraph.GetOtherNode(CurEdge, CurStart);
+		const double Length = FVector::Dist(RoadGraph.Nodes[CurStart].Location, RoadGraph.Nodes[CurEnd].Location);
+		Run.Add({ CurEdge, CurStart, CurEnd, Length });
+		if (StripMaxChunkLength <= 0.0) break;
+		int32 NextEdge = INDEX_NONE;
+		if (!CanStepAcrossNode(CurEnd, CurEdge, NextEdge) || ForwardVisited.Contains(NextEdge)) break;
+		CurEdge = NextEdge;
+		CurStart = CurEnd;
+	}
+
+	if (Run.Num() <= 1 || StripMaxChunkLength <= 0.0)
+		return CreateStripGroup(Run, SeedHalfWidth, bSeedMarkings);
+
+	double TotalLength = 0.0;
+	for (const FOrientedStripEdge& OE : Run) TotalLength += OE.Length;
+	const int32 NumChunks = FMath::Max(1, FMath::CeilToInt(TotalLength / StripMaxChunkLength));
+	const double TargetLength = TotalLength / NumChunks;
+
+	bool bCreatedAny = false;
+	TArray<FOrientedStripEdge> Chunk;
+	double ChunkLength = 0.0;
+	for (const FOrientedStripEdge& OE : Run)
+	{
+		if (!Chunk.IsEmpty() && (ChunkLength + OE.Length > StripMaxChunkLength || (ChunkLength >= 0.5 * TargetLength && ChunkLength + OE.Length > TargetLength * 1.15)))
+		{
+			bCreatedAny |= CreateStripGroup(Chunk, SeedHalfWidth, bSeedMarkings);
+			Chunk.Reset();
+			ChunkLength = 0.0;
+		}
+		Chunk.Add(OE);
+		ChunkLength += OE.Length;
+	}
+	if (!Chunk.IsEmpty()) bCreatedAny |= CreateStripGroup(Chunk, SeedHalfWidth, bSeedMarkings);
+	return bCreatedAny;
 }
 
 bool ARoadsFromSplines::ComputeLandscapeRoll(const FVector& LocationWorld, const FVector& TangentWorld, float& OutRoll, const UStaticMesh* Mesh) const
@@ -1093,7 +1730,7 @@ bool ARoadsFromSplines::BuildResampledPoints(USplineComponent* Source, float Max
 	return true;
 }
 
-bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, const TArray<FVector>& Points, const TArray<FVector>& Tangents, bool bClosedLoop, TArray<int32>& OutNewEdgeIndices)
+bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, const TArray<FVector>& Points, const TArray<FVector>& Tangents, bool bClosedLoop, TArray<int32>& OutNewEdgeIndices, TSet<int32>& OutTouchedNodeIndices)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
@@ -1112,7 +1749,7 @@ bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, co
 	};
 
 	auto OnEdgeSplit = [&](int32 NewEdgeIndex, int32 SourceEdgeIndex) {
-		DestroyEdgeMesh(SourceEdgeIndex);
+		DestroyEdgeMesh(SourceEdgeIndex, &OutTouchedNodeIndices);
 		SplitSourceEdges.Add(SourceEdgeIndex);
 		if (NewEdgeIndex == INDEX_NONE) return;
 
@@ -1122,10 +1759,11 @@ bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, co
 			: TWeakObjectPtr<USplineComponent>(OriginalSpline);
 		EdgeSplineData.Add(NewEdgeIndex).OriginalSplineComponent = SourceSpline;
 		SplineToEdgeIndices.FindOrAdd(SourceSpline).AddUnique(NewEdgeIndex);
+		OutNewEdgeIndices.Add(NewEdgeIndex);
 	};
 
 	auto OnEdgeRemoved = [&](int32 RemovedEdgeIndex) {
-		DestroyEdgeMesh(RemovedEdgeIndex);
+		DestroyEdgeMesh(RemovedEdgeIndex, &OutTouchedNodeIndices);
 		RemoveEdgeRecord(RemovedEdgeIndex);
 	};
 
@@ -1133,7 +1771,11 @@ bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, co
 	TArray<int32> NewEdgeIndices = RoadGraph.AddNodedChain(Points, Tangents, bClosedLoop, TouchedNodeIndices, OnEdgeSplit, OnEdgeRemoved);
 	for (const int32 SplitEdge : SplitSourceEdges) RemoveEdgeRecord(SplitEdge);
 
+	OutTouchedNodeIndices.Append(TouchedNodeIndices);
 	if (NewEdgeIndices.Num() == 0) return false;
+
+	if (MeshMode == ERoadMeshMode::TerrainStrips)
+		MaxObservedRoadHalfWidth = FMath::Max(MaxObservedRoadHalfWidth, GetRoadHalfWidth(IsValid(OriginalSpline) ? UOSMUserData::Get(OriginalSpline) : nullptr));
 
 	for (int32 EdgeIndex : NewEdgeIndices)
 	{
@@ -1141,7 +1783,6 @@ bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, co
 			EdgeSplineData.Add(EdgeIndex).OriginalSplineComponent = OriginalSpline;
 	}
 
-	RebuildMeshesAtNodes(TouchedNodeIndices);
 	SplineToEdgeIndices.FindOrAdd(OriginalSpline).Append(NewEdgeIndices);
 	OutNewEdgeIndices.Append(NewEdgeIndices);
 
@@ -1152,19 +1793,20 @@ void ARoadsFromSplines::DestroyJunctionMeshes(int32 JunctionNode)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
-	TArray<TObjectPtr<USplineMeshComponent>>* Meshes = JunctionMeshComponents.Find(JunctionNode);
+	TArray<TWeakObjectPtr<USplineMeshComponent>>* Meshes = JunctionMeshComponents.Find(JunctionNode);
 	UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("DestroyJunctionMeshes: Junction %d destroying %d meshes"), JunctionNode, Meshes ? Meshes->Num() : 0);
 	if (Meshes)
 	{
-		for (USplineMeshComponent* Mesh : *Meshes)
+		for (const TWeakObjectPtr<USplineMeshComponent>& WeakMesh : *Meshes)
 		{
+			USplineMeshComponent* Mesh = WeakMesh.Get();
 			if (!IsValid(Mesh)) continue;
 			CornerMeshComponents.Remove(Mesh);
 			TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
-			Concurrency::RunOnGameThreadThrottled([WeakThis, Mesh]() {
+			Concurrency::RunOnGameThreadThrottled([WeakThis, WeakMesh]() {
 				if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return;
-				if (!IsValid(Mesh)) return;
-				Mesh->DestroyComponent();
+				if (USplineMeshComponent* MeshToDestroy = WeakMesh.Get(); IsValid(MeshToDestroy))
+					MeshToDestroy->DestroyComponent();
 			});
 		}
 		JunctionMeshComponents.Remove(JunctionNode);
@@ -1181,9 +1823,11 @@ void ARoadsFromSplines::DestroyJunctionMeshes(int32 JunctionNode)
 		}
 		JunctionFillMeshComponents.Remove(JunctionNode);
 	}
+	if (TSharedPtr<std::atomic<bool>, ESPMode::ThreadSafe> Token; JunctionFillCancelTokens.RemoveAndCopyValue(JunctionNode, Token) && Token)
+		Token->store(true, std::memory_order_relaxed);
 }
 
-void ARoadsFromSplines::DestroyMeshesAtJunctionNodes(const TArray<int32>& TouchedNodeIndices)
+void ARoadsFromSplines::DestroyMeshesAtJunctionNodes(const TArray<int32>& TouchedNodeIndices, TSet<int32>* OutOrphanedNodes)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 	
@@ -1193,15 +1837,72 @@ void ARoadsFromSplines::DestroyMeshesAtJunctionNodes(const TArray<int32>& Touche
 
 		if (!RoadGraph.Nodes.IsValidIndex(NodeIndex)) continue;
 		for (int32 EdgeIndex : RoadGraph.Nodes[NodeIndex].EdgeIndices)
-			DestroyEdgeMesh(EdgeIndex);
+			DestroyEdgeMesh(EdgeIndex, OutOrphanedNodes);
 	}
 }
 
 void ARoadsFromSplines::RebuildMeshesAtNodes(const TArray<int32>& NodeIndices)
 {
-	for (int32 NodeIndex : NodeIndices) UpdateBlendedTangentsAtNode(NodeIndex);
-	DestroyMeshesAtJunctionNodes(NodeIndices);
-	CreateMeshesForJunctions(NodeIndices);
+	TSet<int32> Expanded(NodeIndices);
+	if (MeshMode == ERoadMeshMode::TerrainStrips)
+	{
+		const double ArmReachBound = MaxStripArmReach() + 1.0;
+		const double MaxBound = FMath::Max(StripWidthTaperLength, ArmReachBound);
+		for (const int32 Seed : NodeIndices)
+		{
+			if (!RoadGraph.Nodes.IsValidIndex(Seed) || !RoadGraph.Nodes[Seed].bValid) continue;
+			for (const int32 StartEdge : RoadGraph.GetValidEdges(Seed))
+			{
+				int32 Previous = Seed;
+				int32 Edge = StartEdge;
+				double Distance = 0.0;
+				bool bCrossedMaxBound = false;
+				double PostCrossDist = 0.0;
+				for (int32 Step = 0; Step < RoadGraph.Edges.Num(); Step++)
+				{
+					const int32 Next = RoadGraph.GetOtherNode(Edge, Previous);
+					if (!RoadGraph.Nodes.IsValidIndex(Next) || !RoadGraph.Nodes[Next].bValid) break;
+					const double EdgeLen = FVector::Dist(RoadGraph.Nodes[Previous].Location, RoadGraph.Nodes[Next].Location);
+					Distance += EdgeLen;
+					const double PrevPostCross = PostCrossDist;
+					if (bCrossedMaxBound) PostCrossDist += EdgeLen;
+					const TArray<int32, TInlineAllocator<4>> NextEdges = RoadGraph.GetValidEdges(Next);
+					if (NextEdges.Num() != 2)
+					{
+						if (RoadGraph.IsJunctionNode(Next) && (!bCrossedMaxBound || PrevPostCross <= ArmReachBound))
+							Expanded.Add(Next);
+						break;
+					}
+					if (!bCrossedMaxBound)
+					{
+						if (Distance > MaxBound)
+						{
+							bCrossedMaxBound = true;
+							PostCrossDist = 0.0;
+						}
+						else
+						{
+							bool bAlreadyIn = false;
+							Expanded.Add(Next, &bAlreadyIn);
+							if (bAlreadyIn) break;
+						}
+					}
+					else if (PostCrossDist > ArmReachBound)
+					{
+						break;
+					}
+					Edge = NextEdges[0] == Edge ? NextEdges[1] : NextEdges[0];
+					Previous = Next;
+				}
+			}
+		}
+	}
+
+	DestroyMeshesAtJunctionNodes(Expanded.Array(), &Expanded);
+
+	const TArray<int32> NodesToRebuild = Expanded.Array();
+	for (const int32 NodeIndex : NodesToRebuild) UpdateBlendedTangentsAtNode(NodeIndex);
+	CreateMeshesForJunctions(NodesToRebuild);
 }
 
 void ARoadsFromSplines::DebugDrawGraph()
@@ -1251,18 +1952,16 @@ void ARoadsFromSplines::UpdateBlendedTangentsAtNode(int32 NodeIndex)
 
 	if (!RoadGraph.Nodes.IsValidIndex(NodeIndex)) return;
 
-	TArray<int32> ValidEdges;
-	for (int32 EdgeIndex : RoadGraph.Nodes[NodeIndex].EdgeIndices)
-		if (RoadGraph.Edges.IsValidIndex(EdgeIndex) && RoadGraph.Edges[EdgeIndex].bValid)
-			ValidEdges.Add(EdgeIndex);
+	const TArray<int32, TInlineAllocator<4>> ValidEdges = RoadGraph.GetValidEdges(NodeIndex);
 
 	if (ValidEdges.Num() != 2)
 	{
-		for (int32 EdgeIndex : ValidEdges)
+		for (const int32 EdgeIndex : ValidEdges)
 			if (FRoadEdgeSplineData* Data = EdgeSplineData.Find(EdgeIndex))
 			{
-				Data->BlendedStartTangent.Reset();
-				Data->BlendedEndTangent.Reset();
+				const FRoadEdge& Edge = RoadGraph.Edges[EdgeIndex];
+				if (Edge.StartNodeIndex == NodeIndex) Data->BlendedStartTangent.Reset();
+				if (Edge.EndNodeIndex == NodeIndex) Data->BlendedEndTangent.Reset();
 			}
 		return;
 	}
@@ -1298,10 +1997,63 @@ void ARoadsFromSplines::UpdateBlendedTangentsAtNode(int32 NodeIndex)
 	}
 }
 
-void ARoadsFromSplines::PushOverlappingBuildings(UPrimitiveComponent* MeshComponent) const
+void ARoadsFromSplines::ClearPendingBuildingPushes()
+{
+	PendingBuildingPushes.Reset();
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PendingBuildingPushTimer);
+	}
+}
+
+void ARoadsFromSplines::DrainPendingBuildingPushes()
+{
+	UWorld* World = GetWorld();
+	if (!IsValid(World) || World->bIsTearingDown)
+	{
+		ClearPendingBuildingPushes();
+		return;
+	}
+
+	const double Now = FPlatformTime::Seconds();
+	for (int32 i = PendingBuildingPushes.Num() - 1; i >= 0; --i)
+	{
+		UDynamicMeshComponent* Comp = PendingBuildingPushes[i].Component.Get();
+		if (!IsValid(Comp) || !Comp->IsRegistered() || Now >= PendingBuildingPushes[i].Deadline)
+		{
+			PendingBuildingPushes.RemoveAtSwap(i);
+			continue;
+		}
+		if (!Comp->BodyInstance.IsValidBodyInstance()) continue;
+
+		PendingBuildingPushes.RemoveAtSwap(i);
+		PushOverlappingBuildings(Comp);
+	}
+
+	if (PendingBuildingPushes.IsEmpty())
+	{
+		World->GetTimerManager().ClearTimer(PendingBuildingPushTimer);
+	}
+}
+
+void ARoadsFromSplines::PushOverlappingBuildings(UPrimitiveComponent* MeshComponent)
 {
 	UWorld* World = IsValid(MeshComponent) ? MeshComponent->GetWorld() : nullptr;
-	if (!IsValid(World)) return;
+	if (!IsValid(World) || World->bIsTearingDown) return;
+
+	if (UDynamicMeshComponent* DynMesh = Cast<UDynamicMeshComponent>(MeshComponent);
+		DynMesh && DynMesh->bUseAsyncCooking && DynMesh->IsCollisionEnabled() && DynMesh->GetMesh() && DynMesh->GetMesh()->TriangleCount() > 0 && World->IsGameWorld())
+	{
+		if (!DynMesh->BodyInstance.IsValidBodyInstance())
+		{
+			PendingBuildingPushes.Add({ DynMesh, FPlatformTime::Seconds() + 3.0 });
+			if (!World->GetTimerManager().IsTimerActive(PendingBuildingPushTimer))
+			{
+				World->GetTimerManager().SetTimer(PendingBuildingPushTimer, this, &ARoadsFromSplines::DrainPendingBuildingPushes, 0.05f, true);
+			}
+			return;
+		}
+	}
 
 	FComponentQueryParams QueryParams;
 	QueryParams.AddIgnoredActor(this);
