@@ -549,7 +549,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Building|Levels", meta = (DisplayPriority = "0"))
 	/**
 	  * if false, then the same level can be generated in different ways due to randomization in the wall segments
-	  * if true, then all occurrences of a given level in the building will be identical
+	  * if true, then all occurrences of a given level in the building will be identical, and the same wall makes the same random
+	  * choices in every level: levels with the same choices keep their openings aligned
 	  */
 	bool bCacheLevelsWithinBuilding = true;
 

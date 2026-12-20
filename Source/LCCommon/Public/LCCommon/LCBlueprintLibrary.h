@@ -40,7 +40,7 @@ public:
 	static bool GetFirstPlayerPosition(const UWorld *World, FVector &OutPosition);
 
 	template<class T>
-	static int GetRandomIndex(const TArray<T> &WeightedElements)
+	static int GetRandomIndex(const TArray<T> &WeightedElements, const FRandomStream* RandomStream = nullptr)
 	{
 		int NumWeights = WeightedElements.Num();
 		if (NumWeights == 0) return -1;
@@ -48,7 +48,7 @@ public:
 		double TotalWeight = 0.0;
 		for (const auto &Element: WeightedElements) TotalWeight += Element.Weight;
 
-		double RandomValue = FMath::RandRange(0.0, TotalWeight);
+		const double RandomValue = RandomStream ? RandomStream->FRandRange(0.0, TotalWeight) : FMath::RandRange(0.0, TotalWeight);
 		double CurrentWeight = 0.0;
 		for (int i = 0; i < NumWeights; i++)
 		{

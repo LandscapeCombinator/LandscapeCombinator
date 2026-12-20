@@ -342,7 +342,7 @@ void FExpression::ComputeMinCost(TFunction<double(const FString&)> CostFn)
 	}}
 }
 
-void FExpression::MakeChoices()
+void FExpression::MakeChoices(const FRandomStream* RandomStream)
 {
 	// Don't go under Repeat nodes
 	if (ExprType == EExprType::Repeat) return;
@@ -350,10 +350,10 @@ void FExpression::MakeChoices()
 	// Resolve RandomChoice
 	if (ExprType == EExprType::RandomChoice && !Choices.IsEmpty())
 	{
-		int Index = ULCBlueprintLibrary::GetRandomIndex(Choices);
+		int Index = ULCBlueprintLibrary::GetRandomIndex(Choices, RandomStream);
 		FExpression* Chosen = Choices[Index].Child;
 
-		if (Chosen) Chosen->MakeChoices();
+		if (Chosen) Chosen->MakeChoices(RandomStream);
 
 		for (int i = 0; i < Choices.Num(); i++)
 			if (i != Index) delete Choices[i].Child;
@@ -372,12 +372,12 @@ void FExpression::MakeChoices()
 		delete Chosen;
 	}
 
-	for (FExpression* Child : Children) if (Child) Child->MakeChoices();
+	for (FExpression* Child : Children) if (Child) Child->MakeChoices(RandomStream);
 
-	if (RepeatedChild) RepeatedChild->MakeChoices();
+	if (RepeatedChild) RepeatedChild->MakeChoices(RandomStream);
 }
 
-bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(const FString&)> CostFn, TArray<FString> &OutExpandedVars)
+bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(const FString&)> CostFn, TArray<FString> &OutExpandedVars, const FRandomStream* RandomStream)
 {
 	OutExpandedVars.Empty();
 
@@ -392,7 +392,7 @@ bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(c
 	}
 
 	Root->NormalizeLoops();
-	Root->MakeChoices();
+	Root->MakeChoices(RandomStream);
 	Root->ComputeMinCost(CostFn);
 
 	double RemainingSize = Size - Root->MinCost;
@@ -412,7 +412,7 @@ bool FExpression::Expand(double Size, FString &ExpressionStr, TFunction<double(c
 			
 			RemainingSize -= Current->RepeatedChild->MinCost;
 			Current->UnrollOnce();
-			Current->MakeChoices();
+			Current->MakeChoices(RandomStream);
 			Current->EnqueueTopLevelRepeats(Queue);
 		}
 	}

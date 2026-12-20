@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "Containers/Queue.h"
+#include "Math/RandomStream.h"
 
 enum class ERepetitionType : uint8
 {
@@ -54,7 +55,7 @@ struct LCCOMMON_API FExpression
 
 	void ComputeMinCost(TFunction<double(const FString&)> CostFn);
 	void NormalizeLoops();
-	void MakeChoices();
+	void MakeChoices(const FRandomStream* RandomStream = nullptr);
 	void EnqueueTopLevelRepeats(TQueue<FExpression*>& Queue);
 	void UnrollOnce();
 	void Flatten(TArray<FString>& OutSymbols) const;
@@ -65,5 +66,5 @@ struct LCCOMMON_API FExpression
 	static FExpression* Parse(const TArray<FString>& Tokens);
 	static FExpression* Parse(const FString& Input);
 
-	static bool Expand(double Size, FString &ExpressionStr, TFunction<double(const FString&)> Cost, TArray<FString> &OutExpandedVars);
+	static bool Expand(double Size, FString &ExpressionStr, TFunction<double(const FString&)> Cost, TArray<FString> &OutExpandedVars, const FRandomStream* RandomStream = nullptr);
 };

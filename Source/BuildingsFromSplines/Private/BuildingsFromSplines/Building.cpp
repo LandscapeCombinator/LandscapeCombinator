@@ -1623,6 +1623,7 @@ bool ABuilding::InitializeWallSegments()
 	int NumFloors = ExpandedLevelDescriptionsKeys.Num();
 	int NumShortWalls = 0; // walls shorter than their non-filler segments, reported once at the end
 	double ShortestWall = DBL_MAX;
+	const uint32 WallsSeed = FMath::Rand();
 	WallSegmentsAtFloorAndSplinePoint.SetNum(NumFloors);
 	WallSegmentKeysAtFloorAndSplinePoint.SetNum(NumFloors);
 	FillersSizeAtFloorAndSplinePoint.SetNum(NumFloors);
@@ -1682,6 +1683,8 @@ bool ABuilding::InitializeWallSegments()
 
 			
 			TArray<FString> ExpandedWallSegmentsKeys;
+			const uint32 WallSeed = HashCombine(WallsSeed, SplinePointIndex);
+			const FRandomStream WallRandom(static_cast<int32>(ResolvedBCfg->bCacheLevelsWithinBuilding ? WallSeed : HashCombine(WallSeed, FloorIndex)));
 
 			if (!FExpression::Expand(
 				Length,
@@ -1692,7 +1695,8 @@ bool ABuilding::InitializeWallSegments()
 					else
 						return 300;
 				},
-				ExpandedWallSegmentsKeys
+				ExpandedWallSegmentsKeys,
+				&WallRandom
 			))
 			{
 				return false;
