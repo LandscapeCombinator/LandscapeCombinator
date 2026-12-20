@@ -211,6 +211,64 @@ void ABuilding::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	Super::EndPlay(EndPlayReason);
 }
 
+static bool HasPitchedCeiling(const UBuildingConfiguration* Config)
+{
+	return IsValid(Config)
+		&& Config->bBuildFloorTiles
+		&& Config->bBuildCeilingUnderPitchedRoof
+		&& Config->RoofKind != ERoofKind::None
+		&& Config->RoofKind != ERoofKind::Flat;
+}
+
+bool ABuilding::TryInsetClosedPolygon(const TArray<FVector2D>& InPolygon, double Offset, TArray<FVector2D>& OutPolygon)
+{
+	const int N = InPolygon.Num();
+	if (N < 3 || Offset <= 0.0) return false;
+
+	const double MaxMiterSq = FMath::Square(Offset * 4.0);
+	OutPolygon.SetNum(N);
+
+	for (int i = 0; i < N; i++)
+	{
+		bool bValid = true;
+		const FVector2D Shifted = GetShiftedPoint(InPolygon, i, Offset, true, &bValid);
+		if (!bValid || FVector2D::DistSquared(Shifted, InPolygon[i]) > MaxMiterSq) return false;
+		OutPolygon[i] = Shifted;
+	}
+
+	for (int i = 0; i < N; i++)
+	{
+		const FVector2D OrigEdge = InPolygon[(i + 1) % N] - InPolygon[i];
+		const FVector2D NewEdge = OutPolygon[(i + 1) % N] - OutPolygon[i];
+		if (OrigEdge.SizeSquared() > 1.0 && (FVector2D::DotProduct(NewEdge, OrigEdge) <= 0.0 || NewEdge.SizeSquared() < 1.0))
+		{
+			return false;
+		}
+	}
+
+	const TPolygon2<double> OrigPoly(InPolygon);
+	const TPolygon2<double> ShiftedPoly(OutPolygon);
+	if (ShiftedPoly.IsClockwise() || FMath::Abs(ShiftedPoly.SignedArea()) <= 100.0 || !OrigPoly.Contains(ShiftedPoly)) return false;
+
+	for (int i = 0; i < N; i++)
+	{
+		const FVector2D& A1 = OutPolygon[i];
+		const FVector2D& A2 = OutPolygon[(i + 1) % N];
+		if ((A2 - A1).SizeSquared() <= 1e-4) continue;
+		const TSegment2<double> SegA(A1, A2);
+		for (int j = i + 2; j < N; j++)
+		{
+			if (i == 0 && j == N - 1) continue;
+			const FVector2D& B1 = OutPolygon[j];
+			const FVector2D& B2 = OutPolygon[(j + 1) % N];
+			if ((B2 - B1).SizeSquared() <= 1e-4) continue;
+			if (SegA.Intersects(TSegment2<double>(B1, B2))) return false;
+		}
+	}
+
+	return true;
+}
+
 void ABuilding::ComputeBaseVertices()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ComputeBaseVertices");
@@ -276,6 +334,20 @@ void ABuilding::ComputeBaseVertices()
 
 		BaseVertices2D = ClockwiseBaseVertices2D;
 	}
+
+	if (
+		SplineComponent->IsClosedLoop() &&
+		ResolvedBCfg->bKeepWallsInsideSpline &&
+		ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithFloorsAndEmptyInside &&
+		ResolvedBCfg->ExternalWallThickness > 0
+	)
+	{
+		TArray<FVector2D> InsetVertices2D;
+		if (TryInsetClosedPolygon(BaseVertices2D, ResolvedBCfg->ExternalWallThickness, InsetVertices2D))
+		{
+			BaseVertices2D = MoveTemp(InsetVertices2D);
+		}
+	}
 	
 	/* Initialize the new spline corresponding to these base vertices */
 	
@@ -308,22 +380,22 @@ void ABuilding::ComputeBaseVertices()
 void ABuilding::AddExternalThickness(double Thickness)
 {
 	if (ExternalWallPolygons.Contains(Thickness)) return;
-	int NumFrames = BaseClockwiseFrames.Num();
+	const int NumVertices = BaseVertices2D.Num();
 	ExternalWallPolygons.Add(Thickness, TArray<FVector2D>());
-	ExternalWallPolygons[Thickness].Reserve(NumFrames);
-	for (int i = 0; i < NumFrames; i++)
-		ExternalWallPolygons[Thickness].Add(GetShiftedPoint(BaseClockwiseFrames, i, - Thickness, true));
+	ExternalWallPolygons[Thickness].Reserve(NumVertices);
+	for (int i = 0; i < NumVertices; i++)
+		ExternalWallPolygons[Thickness].Add(GetShiftedPoint(BaseVertices2D, i, -Thickness, true));
 }
 
 void ABuilding::AddInternalThickness(double Thickness)
 {
 	if (InternalWallPolygons.Contains(Thickness)) return;
-	int NumFrames = BaseClockwiseFrames.Num();
+	const int NumVertices = BaseVertices2D.Num();
 	InternalWallPolygons.Add(Thickness, TArray<FVector2D>());
-	InternalWallPolygons[Thickness].Reserve(NumFrames);
+	InternalWallPolygons[Thickness].Reserve(NumVertices);
 	IndexToInternalIndex.Add(Thickness, TArray<int>());
-	DeflateFrames(
-		BaseClockwiseFrames,
+	DeflatePolygon(
+		BaseVertices2D,
 		InternalWallPolygons[Thickness],
 		IndexToInternalIndex[Thickness],
 		Thickness
@@ -334,7 +406,7 @@ void ABuilding::ComputeOffsetPolygons()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ComputeOffsetPolygons");
 
-	if (BaseClockwiseFrames.Num() == 0) return;
+	if (BaseVertices2D.IsEmpty()) return;
 	
 	ExternalWallPolygons.Empty();
 	InternalWallPolygons.Empty();
@@ -343,23 +415,33 @@ void ABuilding::ComputeOffsetPolygons()
 	AddExternalThickness(ResolvedBCfg->ExternalWallThickness);
 	AddInternalThickness(ResolvedBCfg->InternalWallThickness);
 
+	LastFloorExternalWallThickness = 0;
+	bool bHasLastFloorSegments = false;
 	for (int i = 0; i < ExpandedLevelDescriptionsKeys.Num(); i++)
 	{
 		auto &LevelDescriptionKey = ExpandedLevelDescriptionsKeys[i];
 		if (!ResolvedBCfg->HasLevel(LevelDescriptionKey)) continue;
+		const bool bLastFloor = (i == ExpandedLevelDescriptionsKeys.Num() - 1);
 		for (auto &[_, Ptr]: ResolvedBCfg->GetLevel(LevelDescriptionKey)->WallSegmentsMap)
 		{
 			UWallSegment* WallSegment = AssetLink::Resolve(Ptr.Get());
-			if (IsValid(WallSegment) && WallSegment->bOverrideWallThickness)
+			if (!IsValid(WallSegment)) continue;
+			if (bLastFloor)
 			{
-				if (i == ExpandedLevelDescriptionsKeys.Num() - 1)
-				{
-					LastFloorExternalWallThickness = FMath::Max(LastFloorExternalWallThickness, WallSegment->ExternalWallThickness);
-				}
+				bHasLastFloorSegments = true;
+				const double SegmentExtThick = WallSegment->bOverrideWallThickness ? WallSegment->ExternalWallThickness : ResolvedBCfg->ExternalWallThickness;
+				LastFloorExternalWallThickness = FMath::Max(LastFloorExternalWallThickness, SegmentExtThick);
+			}
+			if (WallSegment->bOverrideWallThickness)
+			{
 				AddExternalThickness(WallSegment->ExternalWallThickness);
 				AddInternalThickness(WallSegment->InternalWallThickness);
 			}
 		}
+	}
+	if (!bHasLastFloorSegments)
+	{
+		LastFloorExternalWallThickness = ResolvedBCfg->ExternalWallThickness;
 	}
 }
 
@@ -373,47 +455,53 @@ FVector To3D(FVector2D Vector)
 	return FVector(Vector[0], Vector[1], 0);
 }
 
-FVector2D ABuilding::GetShiftedPoint(TArray<FTransform> Frames, int Index, double Offset, bool bIsLoop)
+FVector2D ABuilding::GetShiftedPoint(const TArray<FVector2D>& Polygon, int Index, double Offset, bool bIsLoop, bool* bOutValid)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GetShiftedPoint");
 
-	int NumFrames = Frames.Num();
-	check(0 <= Index);
-	check(Index < NumFrames);
+	if (bOutValid) *bOutValid = true;
+	const int NumPoints = Polygon.Num();
+	check(0 <= Index && Index < NumPoints);
 
-	int PrevIndex = (Index + NumFrames - 1) % NumFrames;
-	int NextIndex = (Index + 1) % NumFrames;
-	FVector2D PrevPoint = To2D(Frames[PrevIndex].GetLocation());
-	FVector2D Point = To2D(Frames[Index].GetLocation());
-	FVector2D NextPoint = To2D(Frames[NextIndex].GetLocation());
-
-	if (NumFrames == 1)
+	const FVector2D& Point = Polygon[Index];
+	if (NumPoints == 1 || Offset == 0.0)
 	{
 		return Point;
 	}
 
-	if (Offset == 0)
+	int PrevIndex = (Index + NumPoints - 1) % NumPoints;
+	int NextIndex = (Index + 1) % NumPoints;
+	if (bIsLoop)
 	{
-		return Point;
+		for (int Steps = 0; Steps < NumPoints - 1 && (Point - Polygon[PrevIndex]).SizeSquared() <= 1e-4; Steps++)
+		{
+			PrevIndex = (PrevIndex + NumPoints - 1) % NumPoints;
+		}
+		for (int Steps = 0; Steps < NumPoints - 1 && (Polygon[NextIndex] - Point).SizeSquared() <= 1e-4; Steps++)
+		{
+			NextIndex = (NextIndex + 1) % NumPoints;
+		}
 	}
 
-	FVector2D WallDirection2 = (NextPoint - Point).GetSafeNormal();
-	FVector2D InsideDirection2 = WallDirection2.GetRotated(90);
-	FVector2D WallDirection1 = (Point - PrevPoint).GetSafeNormal();
-	FVector2D InsideDirection1 = WallDirection1.GetRotated(90);
-
-
-	FVector2D PointShift1 = Point + Offset * InsideDirection1;
-	FVector2D PointShift2 = Point + Offset * InsideDirection2;
+	const FVector2D WallDirection1 = (Point - Polygon[PrevIndex]).GetSafeNormal();
+	const FVector2D WallDirection2 = (Polygon[NextIndex] - Point).GetSafeNormal();
+	const FVector2D PointShift1 = Point + Offset * WallDirection1.GetRotated(90.0);
+	const FVector2D PointShift2 = Point + Offset * WallDirection2.GetRotated(90.0);
 
 	if (Index == 0 && !bIsLoop)
 	{
 		return PointShift2;
 	}
-
-	if (Index == NumFrames - 1 && !bIsLoop)
+	if (Index == NumPoints - 1 && !bIsLoop)
 	{
 		return PointShift1;
+	}
+
+	if (WallDirection1.IsNearlyZero() || WallDirection2.IsNearlyZero() ||
+		(FMath::IsNearlyEqual(FVector2D::CrossProduct(WallDirection1, WallDirection2), 0.0, 1e-4) && FVector2D::DotProduct(WallDirection1, WallDirection2) <= 0.0))
+	{
+		if (bOutValid) *bOutValid = false;
+		return Point;
 	}
 
 	return GetIntersection(PointShift1, WallDirection1, PointShift2, WallDirection2);
@@ -433,7 +521,7 @@ FVector2D ABuilding::GetIntersection(FVector2D Point1, FVector2D Direction1, FVe
 
 	FVector2D Intersection;
 
-	if (FMath::IsNearlyEqual(Det, 0, MILLIMETER))
+	if (FMath::IsNearlyEqual(Det, 0.0, 1e-4))
 	{
 		Intersection = Point2;
 	}
@@ -447,31 +535,25 @@ FVector2D ABuilding::GetIntersection(FVector2D Point1, FVector2D Direction1, FVe
 	return Intersection;
 }
 
-void ABuilding::DeflateFrames(TArray<FTransform> Frames, TArray<FVector2D>& OutOffsetPolygon, TArray<int>& OutIndexToOffsetIndex, double Offset)
+void ABuilding::DeflatePolygon(const TArray<FVector2D>& Polygon, TArray<FVector2D>& OutOffsetPolygon, TArray<int>& OutIndexToOffsetIndex, double Offset)
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE_STR("DeflateFrames");
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("DeflatePolygon");
 
-	int NumFrames = Frames.Num();
-	int NumVertices = BaseVertices2D.Num();
-
+	const int NumVertices = Polygon.Num();
 	OutOffsetPolygon.Empty();
 	OutIndexToOffsetIndex.Empty();
-	OutIndexToOffsetIndex.SetNum(NumFrames);
+	OutIndexToOffsetIndex.SetNum(NumVertices);
 
-	for (int i = 0; i < NumFrames; i++)
+	for (int i = 0; i < NumVertices; i++)
 	{
-		FVector2D Point = GetShiftedPoint(Frames, i, Offset, true);
+		const FVector2D Point = GetShiftedPoint(Polygon, i, Offset, true);
 
 		bool bIsTooClose = false;
-		
-		// When deflating a polygon, some points might be too close to an edge, we don't add those
-		// TODO: Remove expensive check and implement a proper polygon deflate algorithm
-		// TPolygon2::PolyOffset doesn't help as it has the same artefacts
 		if (Offset > 0)
 		{
 			for (int j = 0; j < NumVertices; j++)
 			{
-				double Distance = TSegment2<double>::FastDistanceSquared(BaseVertices2D[j], BaseVertices2D[(j + 1) % NumVertices], Point);
+				const double Distance = TSegment2<double>::FastDistanceSquared(Polygon[j], Polygon[(j + 1) % NumVertices], Point);
 				if (Distance < Offset * Offset - MILLIMETER)
 				{
 					bIsTooClose = true;
@@ -479,23 +561,14 @@ void ABuilding::DeflateFrames(TArray<FTransform> Frames, TArray<FVector2D>& OutO
 				}
 			}
 		}
-		
+
 		if (!bIsTooClose)
 		{
 			OutOffsetPolygon.Add(Point);
 		}
 
-		if (OutOffsetPolygon.IsEmpty())
-		{
-			OutIndexToOffsetIndex[i] = 0;
-		}
-		else
-		{
-			OutIndexToOffsetIndex[i] = OutOffsetPolygon.Num() - 1;
-		}
+		OutIndexToOffsetIndex[i] = OutOffsetPolygon.IsEmpty() ? 0 : OutOffsetPolygon.Num() - 1;
 	}
-
-	return;
 }
 
 static void ProjectWallUVs(UDynamicMesh* Mesh, const FVector2D& WallDirection, const FGeometryScriptMeshSelection& Selection = FGeometryScriptMeshSelection())
@@ -649,11 +722,13 @@ bool ABuilding::AppendFloors(UDynamicMesh* TargetMesh)
 	/* Add several copies of the FloorMesh at every floor */
 
 	double CurrentHeight = MinHeightLocal + EffectiveExtraWallBottom;
+	double LastFloorThickness = 0.0;
 	for (auto &LevelDescriptionKey: ExpandedLevelDescriptionsKeys)
 	{
 		if (!ResolvedBCfg->RequireLevel(LevelDescriptionKey)) return false;
 
 		ULevelDescription* LevelDescription = ResolvedBCfg->GetLevel(LevelDescriptionKey);
+		LastFloorThickness = LevelDescription->FloorThickness;
 
 		if (ResolvedBCfg->bBuildFloorTiles)
 		{
@@ -709,14 +784,18 @@ bool ABuilding::AppendFloors(UDynamicMesh* TargetMesh)
 	/* Add the last floor with roof material for flat roof kind */
 	if (ResolvedBCfg->RoofKind == ERoofKind::Flat)
 	{
-		UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(FloorMesh, 0, ResolvedBCfg->ResolveMaterial(ResolvedBCfg->RoofMaterialExpr));
-		bool bIsValidPolygroupID;
-		UGeometryScriptLibrary_MeshMaterialFunctions::SetPolygroupMaterialID(
-			FloorMesh, FGeometryScriptGroupLayer(), CeilingID,
-			ResolvedBCfg->ResolveMaterial(ResolvedBCfg->UnderRoofMaterialExpr),
-			bIsValidPolygroupID, false, nullptr
-		);
-		if (!bIsValidPolygroupID) return false;
+		const int32 RoofMatID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->RoofMaterialExpr);
+		const int32 UnderRoofMatID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->UnderRoofMaterialExpr);
+		for (int PolygroupID : PolygroupIDs)
+		{
+			bool bIsValidPolygroupID;
+			UGeometryScriptLibrary_MeshMaterialFunctions::SetPolygroupMaterialID(
+				FloorMesh, FGeometryScriptGroupLayer(), PolygroupID,
+				PolygroupID == CeilingID ? UnderRoofMatID : RoofMatID,
+				bIsValidPolygroupID, false, nullptr
+			);
+			if (!bIsValidPolygroupID) return false;
+		}
 	
 		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(
 			TargetMesh, FloorMesh,
@@ -724,6 +803,28 @@ bool ABuilding::AppendFloors(UDynamicMesh* TargetMesh)
 				FRotator::ZeroRotator,
 				FVector(0, 0, CurrentHeight),
 				FVector(1, 1, 20)
+			),
+			true
+		);
+	}
+	else if (HasPitchedCeiling(ResolvedBCfg) && LastFloorThickness > 0.0)
+	{
+		const int CeilingMaterialID = ResolvedBCfg->ResolveMaterial(ResolvedBCfg->UnderRoofMaterialExpr);
+		bool bIsValidPolygroupID = false;
+		for (int PolygroupID : PolygroupIDs)
+		{
+			UGeometryScriptLibrary_MeshMaterialFunctions::SetPolygroupMaterialID(
+				FloorMesh, FGeometryScriptGroupLayer(), PolygroupID,
+				CeilingMaterialID, bIsValidPolygroupID, false, nullptr
+			);
+		}
+
+		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(
+			TargetMesh, FloorMesh,
+			FTransform(
+				FRotator::ZeroRotator,
+				FVector(0, 0, CurrentHeight - LastFloorThickness),
+				FVector(1, 1, LastFloorThickness)
 			),
 			true
 		);
@@ -1005,6 +1106,9 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh, bool bInternalWal
 	{
 		OffsetIfInternal = LevelDescription->FloorThickness;
 	}
+	const double TopOffsetIfInternal = (bInternalWall && FloorIndex == ExpandedLevelDescriptionsKeys.Num() - 1 && HasPitchedCeiling(ResolvedBCfg) && LevelDescription->FloorThickness > 0.0)
+		? LevelDescription->FloorThickness
+		: 0.0;
 
 	// original number of spline points (without subdivisions)
 	const int NumSplinePoints = SplineComponent->GetNumberOfSplinePoints();
@@ -1042,11 +1146,15 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh, bool bInternalWal
 			{
 			case EWallSegmentKind::Wall:
 			{
-				AppendAlongSpline(
-					TargetMesh, bInternalWall, CurrentDistance, FinalSegmentLength,
-					LevelDescription->LevelHeight - OffsetIfInternal, ZOffset + OffsetIfInternal, Thickness,
-					ResolvedBCfg->ResolveMaterial(bInternalWall ? WallSegment->InteriorWallMaterialExpr : WallSegment->ExteriorWallMaterialExpr)
-				);
+				const double WallHeight = LevelDescription->LevelHeight - OffsetIfInternal - TopOffsetIfInternal;
+				if (WallHeight > 0)
+				{
+					AppendAlongSpline(
+						TargetMesh, bInternalWall, CurrentDistance, FinalSegmentLength,
+						WallHeight, ZOffset + OffsetIfInternal, Thickness,
+						ResolvedBCfg->ResolveMaterial(bInternalWall ? WallSegment->InteriorWallMaterialExpr : WallSegment->ExteriorWallMaterialExpr)
+					);
+				}
 				CurrentDistance += FinalSegmentLength;
 				break;
 			}
@@ -1064,7 +1172,7 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh, bool bInternalWal
 				}
 
 				// above the hole
-				const double RemainingHeight = LevelDescription->LevelHeight - OffsetIfInternal - BelowHoleHeight - WallSegment->HoleHeight;
+				const double RemainingHeight = LevelDescription->LevelHeight - OffsetIfInternal - TopOffsetIfInternal - BelowHoleHeight - WallSegment->HoleHeight;
 				if (RemainingHeight > 0)
 				{
 					AppendAlongSpline(
@@ -1142,23 +1250,31 @@ bool ABuilding::AppendWallsWithHoles(UDynamicMesh* TargetMesh)
 
 	auto AddMesh = [this, TargetMesh, &LevelMeshes](int FloorIndex, ULevelDescription *LevelDescription, double CurrentHeight) -> bool
 	{
-		if (!ResolvedBCfg->bCacheLevelsWithinBuilding || !LevelMeshes.Contains(LevelDescription))
+		const bool bTopPitchedTrim = FloorIndex == ExpandedLevelDescriptionsKeys.Num() - 1 && HasPitchedCeiling(ResolvedBCfg) && LevelDescription->FloorThickness > 0.0;
+		const bool bCanCache = ResolvedBCfg->bCacheLevelsWithinBuilding && !bTopPitchedTrim;
+		UDynamicMesh* SourceMesh = bCanCache ? LevelMeshes.FindRef(LevelDescription) : nullptr;
+		UDynamicMesh* TempMesh = nullptr;
+		if (!SourceMesh)
 		{
-			if (LevelMeshes.Contains(LevelDescription)) ReleaseScratchMesh(LevelMeshes[LevelDescription]);
+			SourceMesh = AcquireScratchMesh();
+			if (bCanCache) LevelMeshes.Add(LevelDescription, SourceMesh);
+			else TempMesh = SourceMesh;
 
-			UDynamicMesh* DynamicMesh = AcquireScratchMesh();
-			LevelMeshes.Add(LevelDescription, DynamicMesh);
-
-			if (!AppendWallsWithHoles(DynamicMesh, true, 0, FloorIndex, LevelDescription)) return false;
-			if (!AppendWallsWithHoles(DynamicMesh, false, 0, FloorIndex, LevelDescription)) return false;
+			if (!AppendWallsWithHoles(SourceMesh, true, 0, FloorIndex, LevelDescription) ||
+				!AppendWallsWithHoles(SourceMesh, false, 0, FloorIndex, LevelDescription))
+			{
+				if (TempMesh) ReleaseScratchMesh(TempMesh);
+				return false;
+			}
 		}
 
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendWallsWithHoles3/AppendMesh");
 		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(
-			TargetMesh, LevelMeshes[LevelDescription],
+			TargetMesh, SourceMesh,
 			FTransform(FVector(0, 0, CurrentHeight)),
 			true
 		);
+		if (TempMesh) ReleaseScratchMesh(TempMesh);
 
 		return true;
 	};
@@ -1218,7 +1334,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 		TArray<FVector2D> OuterRoofVertices;
 		for (int i = 0; i < BaseVertices2D.Num(); i++)
 		{
-			OuterRoofVertices.Add(GetShiftedPoint(BaseClockwiseFrames, i, - ResolvedBCfg->OuterRoofDistance, true));
+			OuterRoofVertices.Add(GetShiftedPoint(BaseVertices2D, i, -ResolvedBCfg->OuterRoofDistance, true));
 		}
 
 		TArray<FVector2D> OriginalRoofVertices = OuterRoofVertices;
@@ -1226,7 +1342,12 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 
 		FStraightSkeleton StraightSkeleton;
 
-		auto GetGableBase = [&](const FSkeletonEdgeResult& EdgeResult, FVector2D& OutOrigin, double& OutLength) -> bool
+		const TArray<FVector2D>* GableWallVertices =
+			LastFloorExternalWallThickness > 0 ? ExternalWallPolygons.Find(LastFloorExternalWallThickness) : nullptr;
+		const TArray<FVector2D>& GableBoundaryVertices =
+			(GableWallVertices && GableWallVertices->Num() == BaseVertices2D.Num()) ? *GableWallVertices : BaseVertices2D;
+
+		auto GetGableBase = [&](const FSkeletonEdgeResult& EdgeResult, FVector2D& OutOuterOrigin, double& OutLength) -> bool
 		{
 			const int N = BaseVertices2D.Num();
 			const FVector MidPoint = FVector((EdgeResult.Begin + EdgeResult.End) / 2, 0.0);
@@ -1242,8 +1363,8 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 				}
 			}
 
-			const FVector2D& WallA = BaseVertices2D[K];
-			const FVector2D& WallB = BaseVertices2D[(K + 1) % N];
+			const FVector2D& WallA = GableBoundaryVertices[K];
+			const FVector2D& WallB = GableBoundaryVertices[(K + 1) % N];
 			const FVector2D WallDir = (WallB - WallA).GetSafeNormal();
 
 			auto ToWall = [&](const FVector2D& RoofPoint) -> FVector2D
@@ -1253,31 +1374,75 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 				return WallA + WallDir * FVector2D::DotProduct(RoofPoint - WallA, WallDir);
 			};
 
-			OutOrigin = ToWall(EdgeResult.Begin);
-			OutLength = FVector2D::Distance(OutOrigin, ToWall(EdgeResult.End));
+			OutOuterOrigin = ToWall(EdgeResult.Begin);
+			OutLength = FVector2D::Distance(OutOuterOrigin, ToWall(EdgeResult.End));
 			return OutLength > 1;
 		};
 
 		if (UStraightSkeletonFunctionLibrary::ComputeStraightSkeleton(OuterRoofVertices, StraightSkeleton))
 		{
-			// this map contains the vertices that need to be moved to transform a hip roof into a gable roof
-			// (we move the vertices that are part of triangular faces)
 			TMap<FVector2D, FVector2D> GableTransform;
+			TSet<int32> GableEdgeIndices;
 			if (ResolvedBCfg->RoofKind == ERoofKind::Gable)
 			{
-				for (auto &EdgeResult: StraightSkeleton.Edges)
+				TMap<FVector2D, int32> TriangleApexCounts;
+				for (const FSkeletonEdgeResult& EdgeResult : StraightSkeleton.Edges)
 				{
-					if (EdgeResult.Polygon.Num() == 3)
+					if (EdgeResult.Polygon.Num() != 3) continue;
+					for (const FVector2D& P : EdgeResult.Polygon)
 					{
-						for (auto &P: EdgeResult.Polygon)
+						if (P != EdgeResult.Begin && P != EdgeResult.End)
 						{
-							if (P != EdgeResult.Begin && P != EdgeResult.End)
-							{
-								FVector2D MidPoint = (EdgeResult.Begin + EdgeResult.End) / 2;
-								GableTransform.Add(P, MidPoint);
-							}
+							TriangleApexCounts.FindOrAdd(P)++;
 						}
 					}
+				}
+
+				for (int32 EdgeIndex = 0; EdgeIndex < StraightSkeleton.Edges.Num(); EdgeIndex++)
+				{
+					const FSkeletonEdgeResult& EdgeResult = StraightSkeleton.Edges[EdgeIndex];
+					if (EdgeResult.Polygon.Num() != 3) continue;
+
+					FVector2D EdgeDir = EdgeResult.End - EdgeResult.Begin;
+					if (!EdgeDir.Normalize()) continue;
+
+					FVector2D Apex = FVector2D::ZeroVector;
+					bool bFoundApex = false;
+					for (const FVector2D& P : EdgeResult.Polygon)
+					{
+						if (P != EdgeResult.Begin && P != EdgeResult.End)
+						{
+							Apex = P;
+							bFoundApex = true;
+							break;
+						}
+					}
+					if (!bFoundApex || TriangleApexCounts.FindRef(Apex) != 1) continue;
+
+					FVector2D PrevDir = FVector2D::ZeroVector;
+					FVector2D NextDir = FVector2D::ZeroVector;
+					bool bHasPrev = false;
+					bool bHasNext = false;
+					for (int32 OtherIndex = 0; OtherIndex < StraightSkeleton.Edges.Num(); OtherIndex++)
+					{
+						if (OtherIndex == EdgeIndex) continue;
+						const FSkeletonEdgeResult& Other = StraightSkeleton.Edges[OtherIndex];
+						if (!bHasPrev && Other.End.Equals(EdgeResult.Begin, 0.1))
+						{
+							PrevDir = (Other.End - Other.Begin).GetSafeNormal();
+							bHasPrev = !PrevDir.IsNearlyZero();
+						}
+						if (!bHasNext && Other.Begin.Equals(EdgeResult.End, 0.1))
+						{
+							NextDir = (Other.End - Other.Begin).GetSafeNormal();
+							bHasNext = !NextDir.IsNearlyZero();
+						}
+					}
+					if (!bHasPrev || !bHasNext) continue;
+					if (FMath::Abs(FVector2D::DotProduct(EdgeDir, PrevDir)) >= 0.25 || FMath::Abs(FVector2D::DotProduct(EdgeDir, NextDir)) >= 0.25) continue;
+
+					GableEdgeIndices.Add(EdgeIndex);
+					GableTransform.Add(Apex, (EdgeResult.Begin + EdgeResult.End) * 0.5);
 				}
 			}
 
@@ -1302,30 +1467,37 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 				FRotator EdgeAngleYaw = FRotator(0, FMath::RadiansToDegrees(EdgeAngle), 0);
 				FTransform BoxTransform = FTransform(EdgeAngleYaw, FVector(), FVector(3*MaxCoordinate, 3*MaxCoordinate, 3*MaxCoordinate));
 
-				// build gable
-				FVector2D GableOrigin;
+				FVector2D GableOuterOrigin;
 				double OriginalEdgeLength = 0;
-				if (ResolvedBCfg->RoofKind == ERoofKind::Gable && EdgeResult.Polygon.Num() == 3 && GetGableBase(EdgeResult, GableOrigin, OriginalEdgeLength))
+				if (GableEdgeIndices.Contains(EdgeIndex) && GetGableBase(EdgeResult, GableOuterOrigin, OriginalEdgeLength))
 				{
 					double TopVertexHeight = 0;
 					for (auto &P: EdgeResult.Polygon)
 						if (P != EdgeResult.Begin && P != EdgeResult.End) TopVertexHeight = (StraightSkeleton.Distances.FindRef(P) - (ResolvedBCfg->OuterRoofDistance - LastFloorExternalWallThickness)) * TanAngle;
 
-					FVector GablePosition =
-						To3D(GableOrigin) +
-						FVector(0, 0, WallTopHeight);
+					if (TopVertexHeight > 0)
+					{
+						const double GableThickness = LastFloorExternalWallThickness > 0 ? LastFloorExternalWallThickness : ResolvedBCfg->RoofThickness;
+						const FVector2D InsideDir = EdgeDir.GetRotated(90.0);
+						const FVector2D GableOrigin = GableOuterOrigin + InsideDir * GableThickness;
+						const FVector2D RidgeMidPoint = (EdgeResult.Begin + EdgeResult.End) / 2;
+						const double PeakX = FMath::Clamp(FVector2D::DotProduct(RidgeMidPoint - GableOuterOrigin, EdgeDir), 0.0, OriginalEdgeLength);
 
-					UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
-						RoofFace,
-						FGeometryScriptPrimitiveOptions(),
-						// move the roof down a bit so that it touches the top of the wall
-						FTransform(EdgeAngleYaw + FRotator(0,0,-90), GablePosition),
-						{ FVector2D(0, 0), FVector2D(OriginalEdgeLength, 0), FVector2D(OriginalEdgeLength / 2, TopVertexHeight) },
-						ResolvedBCfg->RoofThickness
-					);
-					UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(RoofFace, 0, GableMaterialID);
-					ProjectWallUVs(RoofFace, EdgeDir);
-					UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, RoofFace, FTransform(), true);
+						FVector GablePosition =
+							To3D(GableOrigin) +
+							FVector(0, 0, WallTopHeight);
+
+						UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
+							RoofFace,
+							FGeometryScriptPrimitiveOptions(),
+							FTransform(EdgeAngleYaw + FRotator(0, 0, -90), GablePosition),
+							{ FVector2D(0, 0), FVector2D(OriginalEdgeLength, 0), FVector2D(PeakX, TopVertexHeight) },
+							GableThickness
+						);
+						UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(RoofFace, 0, GableMaterialID);
+						ProjectWallUVs(RoofFace, EdgeDir);
+						UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, RoofFace, FTransform(), true);
+					}
 					ReleaseScratchMesh(RoofFace);
 				}
 				// build roof faces
@@ -1349,9 +1521,7 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 						FVector2D V2 = FVector2D(V.X, V.Y);
 						V.Z += StraightSkeleton.Distances.FindRef(V2) * TanAngle;
 						
-						// We move the roof vertices that are at the top of a triangle to form a gable
-						// We only do it for non-triangles, because for triangles we build the gable separately
-						if (EdgeResult.Polygon.Num() != 3 && GableTransform.Contains(V2))
+						if (!GableEdgeIndices.Contains(EdgeIndex) && GableTransform.Contains(V2))
 						{
 							FVector2D MidPoint = GableTransform[V2];
 							V.X = MidPoint.X;
@@ -1376,15 +1546,12 @@ void ABuilding::AppendRoof(UDynamicMesh* TargetMesh)
 	}
 
 	// we continue here if we failed for gable or hip roof, or if we're using inner spline or point options
-	TArray<FTransform> Frames;
-	Frames.Append(BaseClockwiseFrames);
-
 	TArray<FVector2D> RoofPolygon;
 	TArray<int> IndexToRoofIndex;
 
 	if (ResolvedBCfg->RoofKind == ERoofKind::InnerSpline)
 	{
-		DeflateFrames(Frames, RoofPolygon, IndexToRoofIndex, ResolvedBCfg->InnerRoofDistance);
+		DeflatePolygon(BaseVertices2D, RoofPolygon, IndexToRoofIndex, ResolvedBCfg->InnerRoofDistance);
 	}
 	else
 	{

@@ -381,12 +381,24 @@ public:
 	)
 	double InternalWallThickness = 1;
 
+	UPROPERTY(
+		EditAnywhere, BlueprintReadWrite, Category = "Building|Structure",
+		meta = (EditCondition = "BuildingGeometry == EBuildingGeometry::BuildingWithFloorsAndEmptyInside", EditConditionHides, DisplayPriority = "2")
+	)
+	bool bKeepWallsInsideSpline = false;
+
 	/* Build floor tiles. */
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "Building|Structure",
 		meta = (EditCondition = "BuildingGeometry == EBuildingGeometry::BuildingWithFloorsAndEmptyInside", EditConditionHides, DisplayPriority = "4")
 	)
 	bool bBuildFloorTiles = true;
+
+	UPROPERTY(
+		EditAnywhere, BlueprintReadWrite, Category = "Building|Structure",
+		meta = (EditCondition = "BuildingGeometry == EBuildingGeometry::BuildingWithFloorsAndEmptyInside && bBuildFloorTiles", EditConditionHides, DisplayPriority = "5")
+	)
+	bool bBuildCeilingUnderPitchedRoof = false;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs")
 	bool bAutoStairs = false;

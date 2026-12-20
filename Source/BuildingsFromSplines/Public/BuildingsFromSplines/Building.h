@@ -239,17 +239,18 @@ protected:
 	TMap<double, TArray<FVector2D>> ExternalWallPolygons;
 	TMap<double, TArray<int>> IndexToInternalIndex;
 	void ComputeBaseVertices();
+	bool TryInsetClosedPolygon(const TArray<FVector2D>& InPolygon, double Offset, TArray<FVector2D>& OutPolygon);
 	void AddInternalThickness(double Thickness);
 	void AddExternalThickness(double Thickness);
 
 	TMap<UStaticMesh*, UInstancedStaticMeshComponent*> MeshToISM;
 	FVector2D GetIntersection(FVector2D Point1, FVector2D Direction1, FVector2D Point2, FVector2D Direction2);
-	void DeflateFrames(TArray<FTransform> Frames, TArray<FVector2D>& OutOffsetPolygon, TArray<int>& OutIndexToOffsetIndex, double Offset);
+	void DeflatePolygon(const TArray<FVector2D>& Polygon, TArray<FVector2D>& OutOffsetPolygon, TArray<int>& OutIndexToOffsetIndex, double Offset);
 
 	TArray<int> SplineIndexToBaseSplineIndex;
 	void ComputeOffsetPolygons();
 	TArray<FVector2D> MakePolygon(bool bInternalWall, double BeginDistance, double Length, double Thickness);
-	FVector2D GetShiftedPoint(TArray<FTransform> Frames, int Index, double Shift, bool bIsLoop);
+	FVector2D GetShiftedPoint(const TArray<FVector2D>& Polygon, int Index, double Shift, bool bIsLoop, bool* bOutValid = nullptr);
 
 	bool AppendWallsWithHoles(UDynamicMesh* TargetMesh, bool bInternalWall, double ZOffset, int FloorIndex, ULevelDescription* LevelDescription);
 	bool AppendWallsWithHoles(UDynamicMesh* TargetMesh);
