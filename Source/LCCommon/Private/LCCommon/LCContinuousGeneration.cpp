@@ -10,16 +10,36 @@
 
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"
 
+namespace
+{
+	constexpr uint32 ContinuousStaggerBuckets = 20;
+	constexpr double ContinuousStaggerStepSeconds = 0.05;
+
+	uint32 GContinuousStartIndex = 0;
+}
+
 void ULCContinuousGeneration::StartContinuousGeneration()
 {
 	AActor *Owner = GetOwner();
 	if (IsValid(Owner) && IsValid(GetWorld()))
 	{
 		bRunning = true;
+		Concurrency::SetCancelRequested(false);
 		UE_LOG(LogLCCommon, Log, TEXT("Starting Continuous Generation (pause of %f seconds between generations)"), PauseBetweenGenerationsSeconds);
 
-		if (StartupDelay <= 0) GenerateAndRearm();
-		else GetWorld()->GetTimerManager().SetTimer(StartupDelayTimer, FTimerDelegate::CreateUObject(this, &ULCContinuousGeneration::GenerateAndRearm), StartupDelay, false);
+		const double StaggerOffset = GetWorld()->IsGameWorld()
+			? static_cast<double>(GContinuousStartIndex++ % ContinuousStaggerBuckets) * ContinuousStaggerStepSeconds
+			: 0.0;
+		const double TotalDelay = FMath::Max(StartupDelay, 0.0) + StaggerOffset;
+		if (TotalDelay <= 0.0)
+		{
+			ClearSchedules();
+			GenerateAndRearm();
+		}
+		else
+		{
+			Schedule(TotalDelay);
+		}
 	}
 	else
 	{
@@ -29,42 +49,92 @@ void ULCContinuousGeneration::StartContinuousGeneration()
 	}
 }
 
+void ULCContinuousGeneration::SetRunWhenPaused(bool bInRunWhenPaused)
+{
+	if (bRunWhenPaused == bInRunWhenPaused) return;
+	bRunWhenPaused = bInRunWhenPaused;
+	if (bRunning && IsValid(GetWorld()))
+	{
+		double Delay = PauseBetweenGenerationsSeconds;
+		if (GetWorld()->GetTimerManager().IsTimerActive(ContinuousGenerationTimer))
+		{
+			Delay = GetWorld()->GetTimerManager().GetTimerRemaining(ContinuousGenerationTimer);
+		}
+		if (ClearSchedules())
+		{
+			Schedule(FMath::Max(Delay, 0.001));
+		}
+	}
+}
+
 void ULCContinuousGeneration::GenerateAndRearm()
 {
 	ILCGenerator *Generator = Cast<ILCGenerator>(GetOwner());
-	if (!bRunning || !Generator) return;
+	UWorld *World = GetWorld();
+	if (!bRunning || !Generator || !IsValid(World) || World->bIsTearingDown) return;
 
-	if (!Generator->NeedsGeneration())
+	if (Concurrency::IsCancelRequested())
 	{
-		Rearm();
+		StopContinuousGeneration();
 		return;
 	}
 
-	UE_LOG(LogLCCommon, Log, TEXT("Continuous Generation Calling Generate"));
-	TWeakObjectPtr<ULCContinuousGeneration> WeakThis(this);
-	Generator->GenerateFromGameThread(FName(), false, [WeakThis](bool bSuccess) {
-		const bool bCancelled = Concurrency::IsCancelRequested();
-		Concurrency::RunOnGameThread([WeakThis, bSuccess, bCancelled]() {
-			if (!WeakThis.IsValid() || !WeakThis->bRunning || !IsValid(WeakThis->GetWorld())) return;
-
-			if (bCancelled || (!bSuccess && !WeakThis->bContinueOnError))
-			{
-				WeakThis->StopContinuousGeneration();
-				return;
-			}
-
-			WeakThis->Rearm();
-		});
-	});
+	Generator->GenerateInBackground();
+	Rearm();
 }
 
 void ULCContinuousGeneration::Rearm()
 {
-	GetWorld()->GetTimerManager().SetTimer(
-		ContinuousGenerationTimer,
-		FTimerDelegate::CreateUObject(this, &ULCContinuousGeneration::GenerateAndRearm),
-		FMath::Max(PauseBetweenGenerationsSeconds, 0.001), false
-	);
+	Schedule(FMath::Max(PauseBetweenGenerationsSeconds, 0.001));
+}
+
+void ULCContinuousGeneration::Schedule(double DelaySeconds)
+{
+	ClearSchedules();
+	UWorld *World = GetWorld();
+	if (!bRunning || !IsValid(World) || World->bIsTearingDown) return;
+
+	if (bRunWhenPaused)
+	{
+		TickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateWeakLambda(this, [this](float)
+			{
+				TickerHandle.Reset();
+				GenerateAndRearm();
+				return false;
+			}),
+			static_cast<float>(FMath::Max(DelaySeconds, 0.001))
+		);
+	}
+	else
+	{
+		GetWorld()->GetTimerManager().SetTimer(
+			ContinuousGenerationTimer,
+			FTimerDelegate::CreateUObject(this, &ULCContinuousGeneration::GenerateAndRearm),
+			FMath::Max(DelaySeconds, 0.001), false
+		);
+	}
+}
+
+bool ULCContinuousGeneration::ClearSchedules()
+{
+	bool bHadPending = false;
+	if (TickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(TickerHandle);
+		TickerHandle.Reset();
+		bHadPending = true;
+	}
+	if (IsValid(GetWorld()))
+	{
+		FTimerManager& TimerManager = GetWorld()->GetTimerManager();
+		if (TimerManager.IsTimerActive(ContinuousGenerationTimer))
+		{
+			TimerManager.ClearTimer(ContinuousGenerationTimer);
+			bHadPending = true;
+		}
+	}
+	return bHadPending;
 }
 
 void ULCContinuousGeneration::StopContinuousGeneration()
@@ -73,11 +143,7 @@ void ULCContinuousGeneration::StopContinuousGeneration()
 	Concurrency::RunOnGameThread([WeakThis]() {
 		if (!WeakThis.IsValid()) return;
 		WeakThis->bRunning = false;
-		if (IsValid(WeakThis->GetWorld()))
-		{
-			WeakThis->GetWorld()->GetTimerManager().ClearTimer(WeakThis->ContinuousGenerationTimer);
-			WeakThis->GetWorld()->GetTimerManager().ClearTimer(WeakThis->StartupDelayTimer);
-		}
+		WeakThis->ClearSchedules();
 	});
 }
 
@@ -89,8 +155,20 @@ void ULCContinuousGeneration::BeginPlay()
 
 void ULCContinuousGeneration::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	if (bStartContinuousGenerationOnBeginPlay) StopContinuousGeneration();
+	bRunning = false;
+	ClearSchedules();
 	Super::EndPlay(EndPlayReason);
+}
+
+void ULCContinuousGeneration::BeginDestroy()
+{
+	bRunning = false;
+	if (TickerHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(TickerHandle);
+		TickerHandle.Reset();
+	}
+	Super::BeginDestroy();
 }
 
 #undef LOCTEXT_NAMESPACE

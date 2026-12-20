@@ -6,6 +6,8 @@ void ULCPositionBasedGeneration::ClearGeneratedTilesCache()
 {
 	GeneratedTiles.Empty();
 	PendingTiles.Empty();
+	NumWaitingTiles = 0;
+	WaitingFor.Reset();
 }
 
 TSet<UObject*> ULCPositionBasedGeneration::GetGeneratedObjects() const

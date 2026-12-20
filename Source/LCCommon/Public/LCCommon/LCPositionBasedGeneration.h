@@ -70,6 +70,12 @@ public:
 	UPROPERTY(Transient)
 	TSet<FTile> PendingTiles;
 
+	UPROPERTY(Transient)
+	int32 NumWaitingTiles = 0;
+
+	UPROPERTY(Transient)
+	TWeakObjectPtr<AActor> WaitingFor;
+
 	FLCOnTilesGenerated OnTilesGenerated;
 	FLCOnTilesDestroyed OnTilesDestroyed;
 

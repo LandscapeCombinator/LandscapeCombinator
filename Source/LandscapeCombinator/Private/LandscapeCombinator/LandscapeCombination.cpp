@@ -1,3 +1,5 @@
+// Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
+
 #include "LandscapeCombinator/LandscapeCombination.h"
 #include "LandscapeCombinator/LogLandscapeCombinator.h"
 #include "LCCommon/LCBlueprintLibrary.h"
@@ -14,115 +16,134 @@
 
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"
 
+TArray<ILCGenerator*> ALandscapeCombination::GetEnabledGenerators() const
+{
+	TArray<ILCGenerator*> Result;
+	for (const FGeneratorWrapper& GeneratorWrapper : Generators)
+	{
+		if (!GeneratorWrapper.bIsEnabled) continue;
+		if (ILCGenerator* Generator = Cast<ILCGenerator>(GeneratorWrapper.Generator.Get())) Result.Add(Generator);
+	}
+	return Result;
+}
+
+TArray<ILCGenerator*> ALandscapeCombination::ChainGenerators() const
+{
+	TArray<ILCGenerator*> EnabledGenerators;
+	TArray<TWeakObjectPtr<AActor>> Previous = Dependencies;
+	for (const FGeneratorWrapper& GeneratorWrapper : Generators)
+	{
+		ILCGenerator* Generator = Cast<ILCGenerator>(GeneratorWrapper.Generator.Get());
+		if (!Generator) continue;
+		Generator->Dependencies = GeneratorWrapper.bIsEnabled ? Previous : TArray<TWeakObjectPtr<AActor>>();
+		if (!GeneratorWrapper.bIsEnabled) continue;
+		EnabledGenerators.Add(Generator);
+		if (!bRunGeneratorsConcurrently) Previous.Add(GeneratorWrapper.Generator.Get());
+	}
+	return EnabledGenerators;
+}
+
+void ALandscapeCombination::GenerateInBackground()
+{
+	for (ILCGenerator* Generator : ChainGenerators()) Generator->GenerateInBackground();
+}
+
+void ALandscapeCombination::GetUnreadyAreas(TArray<FVector4d>& OutAreas, const TArray<FLCGenerationPosition>* ExtraPositions)
+{
+	for (ILCGenerator* Generator : GetEnabledGenerators()) Generator->GetUnreadyAreas(OutAreas, ExtraPositions);
+}
+
+uint32 ALandscapeCombination::GetGenerationCount() const
+{
+	uint32 Count = 0;
+	for (const FGeneratorWrapper& GeneratorWrapper : Generators)
+	{
+		if (ILCGenerator* Generator = Cast<ILCGenerator>(GeneratorWrapper.Generator.Get())) Count += Generator->GetGenerationCount();
+	}
+	return Count;
+}
+
 bool ALandscapeCombination::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
 	UE_LOG(LogLandscapeCombinator, Log, TEXT("Starting Combination with %d Generators"), Generators.Num());
 
-	Modify();
 	TWeakObjectPtr<ALandscapeCombination> WeakThis(this);
-
-	for (auto &GeneratorWrapper: Generators)
-	{
-		if (GeneratorWrapper.Generator.IsValid() && GeneratorWrapper.Generator->Implements<ULCGenerator>())
+	TArray<TWeakObjectPtr<AActor>> EnabledGenerators;
+	if (!Concurrency::RunOnGameThreadAndWait([&]() {
+		if (!WeakThis.IsValid()) return false;
+		Modify();
+		for (const FGeneratorWrapper& GeneratorWrapper : Generators)
 		{
-			Cast<ILCGenerator>(GeneratorWrapper.Generator.Get())->ResetGeneratorStatus();
+			AActor* Generator = GeneratorWrapper.Generator.Get();
+			if (!IsValid(Generator) || !Generator->Implements<ULCGenerator>())
+			{
+				LCReporter::ShowError(FText::Format(
+					LOCTEXT("NonGeneratorActor", "Invalid or non-generator actor in combination {0}"),
+					FText::FromString(GetActorNameOrLabel())
+				));
+				return false;
+			}
+			Cast<ILCGenerator>(Generator)->ResetGeneratorStatus();
 		}
+		for (ILCGenerator* Generator : ChainGenerators()) EnabledGenerators.Add(Cast<AActor>(Generator));
+		return true;
+	}))
+	{
+		return false;
 	}
 
-	const TArray<FGeneratorWrapper> GeneratorsCopy = Generators;
-	for (const FGeneratorWrapper& GeneratorWrapper : GeneratorsCopy)
+	TArray<double> Durations;
+	Durations.SetNumZeroed(EnabledGenerators.Num());
+
+	auto Run = [&](int32 Index)
 	{
-		TSoftObjectPtr<AActor> Generator = GeneratorWrapper.Generator;
-		if (!Generator.IsValid())
-		{
-			LCReporter::ShowError(LOCTEXT("InvalidActor", "Invalid actor in combination"));
-			return false;
-		}
-
-		const FString GeneratorName = Generator->GetActorNameOrLabel();
-
-		if (!GeneratorWrapper.bIsEnabled) continue;
-
 #if WITH_EDITOR
 		Concurrency::RunOnGameThreadThrottledAndWait([]() {
-			FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
-			PropertyModule.NotifyCustomizationModuleChanged();
+			FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor").NotifyCustomizationModuleChanged();
 			return true;
 		});
 #endif
 
-		if (!WeakThis.IsValid()) return false;
+		AActor* Generator = EnabledGenerators[Index].Get();
+		if (!WeakThis.IsValid() || !IsValid(Generator) || Concurrency::IsCancelRequested()) return false;
 
-		if (!Generator.IsValid() || !Generator->Implements<ULCGenerator>())
-		{
-			LCReporter::ShowError(
-				FText::Format(
-					LOCTEXT("NonGeneratorActor", "Non-generator actor in combination: {0}"),
-					FText::FromString(GeneratorName)
-				)
-			);
-			return false;
-		}
-
-		double StartTime = FPlatformTime::Seconds();
+		const FString GeneratorName = Generator->GetActorNameOrLabel();
 		UE_LOG(LogLandscapeCombinator, Log, TEXT("Starting Generation with %s"), *GeneratorName);
+		const double StartTime = FPlatformTime::Seconds();
 
-		FName Path = SpawnedActorsPathOverride.IsNone() ? FName() : FName(SpawnedActorsPathOverride.ToString() / GeneratorName);
-
-		if (Concurrency::IsCancelRequested()) return false;
-
-		bool bGeneratorSuccess = Cast<ILCGenerator>(Generator.Get())->Generate(Path, false);
-
-		if (!bGeneratorSuccess || !WeakThis.IsValid()) return false;
+		const FName Path = SpawnedActorsPathOverride.IsNone() ? FName() : FName(SpawnedActorsPathOverride.ToString() / GeneratorName);
+		if (!Cast<ILCGenerator>(Generator)->Generate(Path, false) || !WeakThis.IsValid()) return false;
 
 #if WITH_EDITOR
 		if (bSaveAfterEachGenerator)
 		{
 			UE_LOG(LogLandscapeCombinator, Log, TEXT("Saving Level"));
-			if (!Concurrency::RunOnGameThreadAndWait([bIsUserInitiated](){
-				const bool bPromptUserToSave = bIsUserInitiated;
-				const bool bSaveMapPackages = true;
-				const bool bSaveContentPackages = true;
-				const bool bFastSave = false;
-				const bool bNotifyNoPackagesSaved = false;
-				const bool bCanBeDeclined = false;
-				return FEditorFileUtils::SaveDirtyPackages( bPromptUserToSave, bSaveMapPackages, bSaveContentPackages, bFastSave, bNotifyNoPackagesSaved, bCanBeDeclined );
+			if (!Concurrency::RunOnGameThreadAndWait([bIsUserInitiated]() {
+				return FEditorFileUtils::SaveDirtyPackages(bIsUserInitiated, true, true, false, false, false);
 			}))
 			{
-				if (Generator.IsValid() && Generator->Implements<ULCGenerator>())
-				{
-					Cast<ILCGenerator>(Generator.Get())->SetGeneratorStatus(EGeneratorStatus::Error);
-				}
+				if (IsValid(Generator)) Cast<ILCGenerator>(Generator)->SetGeneratorStatus(EGeneratorStatus::Error);
 				return false;
 			}
 		}
 #endif
-		if (!WeakThis.IsValid()) return false;
 
-		double Time = FPlatformTime::Seconds() - StartTime;
+		Durations[Index] = FPlatformTime::Seconds() - StartTime;
+		return true;
+	};
 
-		if (!TimeSpent.Contains(Generator.Get())) TimeSpent.Add(Generator.Get(), Time);
-		else TimeSpent[Generator.Get()] += Time;
-	}
-
-	TArray<TPair<AActor*, double>> Times;
-	for (auto &Time : TimeSpent)
-	{
-		Times.Add(TPair<AActor*, double>(Time.Key, Time.Value));
-	}
-	Times.Sort([](const TPair<AActor*, double> &A, const TPair<AActor*, double> &B) { return A.Value < B.Value; });
+	const bool bSuccess = Concurrency::RunManyAndWait(bRunGeneratorsConcurrently, EnabledGenerators.Num(), Run);
 
 	return Concurrency::RunOnGameThreadAndWait([&] {
 		if (!WeakThis.IsValid()) return false;
-		for (auto &[Actor, Time] : Times)
+		for (int32 i = 0; i < EnabledGenerators.Num(); i++)
 		{
-			if (IsValid(Actor))
-			{
-				const FString GeneratorName = Actor->GetActorNameOrLabel();
-				UE_LOG(LogLandscapeCombinator, Log, TEXT("Total generation time for %s: %f seconds"), *GeneratorName, Time);
-			}
+			AActor* Generator = EnabledGenerators[i].Get();
+			if (!IsValid(Generator)) continue;
+			const double Total = TimeSpent.FindOrAdd(Generator) += Durations[i];
+			UE_LOG(LogLandscapeCombinator, Log, TEXT("Total generation time for %s: %f seconds"), *Generator->GetActorNameOrLabel(), Total);
 		}
-		return true;
+		return bSuccess;
 	});
 }
 

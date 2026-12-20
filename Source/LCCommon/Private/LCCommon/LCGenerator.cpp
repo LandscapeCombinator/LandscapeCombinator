@@ -7,6 +7,7 @@
 #include "Coordinates/LevelCoordinates.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "HAL/ThreadManager.h"
+#include "Algo/Sort.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if WITH_EDITOR
@@ -74,11 +75,8 @@ static double GetGroundAltitudeCm(const ULCPositionBasedGeneration* PBG, const F
 	return 0;
 }
 
-static bool GetWantedTiles(const ULCPositionBasedGeneration* PBG, TSet<FTile>& OutTiles, FText& OutError)
+static void AddTilesForPositions(const ULCPositionBasedGeneration* PBG, const TArray<FLCGenerationPosition>& Positions, TSet<FTile>& OutTiles)
 {
-	TArray<FLCGenerationPosition> Positions;
-	if (!GetPositions(PBG, Positions, OutError)) return false;
-
 	const bool bFromGround = !PBG->GroundTag.IsNone() && (PBG->MinGenerationAltitudeKm > 0 || PBG->MaxGenerationAltitudeKm > 0);
 	for (const FLCGenerationPosition& Position : Positions)
 	{
@@ -87,12 +85,108 @@ static bool GetWantedTiles(const ULCPositionBasedGeneration* PBG, TSet<FTile>& O
 		if (PBG->MinGenerationAltitudeKm > 0 && AltitudeKm < PBG->MinGenerationAltitudeKm) continue;
 		OutTiles.Append(GetTilesAround(FTile::At(PBG->ZoomLevel, Position.Longitude, Position.Latitude, PBG->bGeodeticTiles), PBG->GenerateAllTilesAtDistance, PBG->bGeodeticTiles));
 	}
+}
+
+static bool GetWantedTiles(const ULCPositionBasedGeneration* PBG, TSet<FTile>& OutTiles, TArray<FLCGenerationPosition>& Positions, FText& OutError)
+{
+	if (!GetPositions(PBG, Positions, OutError)) return false;
+	AddTilesForPositions(PBG, Positions, OutTiles);
 	return true;
 }
 
-static TArray<FTile> GetMissingTiles(const ULCPositionBasedGeneration* PBG, const TSet<FTile>& WantedTiles)
+static FVector4d TileArea(const FTile& Tile, bool bGeodeticTiles)
 {
-	return WantedTiles.Array().FilterByPredicate([PBG](const FTile& Tile) { return !PBG->GeneratedTiles.Contains(Tile); });
+	return FTile::Bounds(Tile.Zoom, Tile.X, Tile.X, Tile.Y, Tile.Y, bGeodeticTiles);
+}
+
+static const FVector4d WholeWorld(-180, 180, -90, 90);
+
+static bool Overlaps(const FVector4d& A, const FVector4d& B)
+{
+	return A.X < B.Y && B.X < A.Y && A.Z < B.W && B.Z < A.W;
+}
+
+static bool HasUnreadyDependencies(const TArray<TWeakObjectPtr<AActor>>& Dependencies)
+{
+	TArray<FVector4d> Unready;
+	for (const TWeakObjectPtr<AActor>& Dependency : Dependencies)
+	{
+		if (ILCGenerator* G = Cast<ILCGenerator>(Dependency.Get()))
+		{
+			G->GetUnreadyAreas(Unready, nullptr);
+			if (!Unready.IsEmpty()) return true;
+		}
+	}
+	return false;
+}
+
+static TArray<FTile> GetMissingTiles(
+	ULCPositionBasedGeneration* PBG,
+	const TSet<FTile>& WantedTiles,
+	const TArray<TWeakObjectPtr<AActor>>* Dependencies = nullptr,
+	const TArray<FLCGenerationPosition>* Positions = nullptr)
+{
+	TArray<FTile> Missing;
+	PBG->NumWaitingTiles = 0;
+	PBG->WaitingFor.Reset();
+	TOptional<TArray<TPair<AActor*, TArray<FVector4d>>>> UnreadyByDep;
+	for (const FTile& Tile : WantedTiles)
+	{
+		if (PBG->GeneratedTiles.Contains(Tile)) continue;
+		if (Dependencies && !Dependencies->IsEmpty())
+		{
+			if (!UnreadyByDep.IsSet())
+			{
+				UnreadyByDep.Emplace();
+				for (const TWeakObjectPtr<AActor>& Dependency : *Dependencies)
+				{
+					ILCGenerator* G = Cast<ILCGenerator>(Dependency.Get());
+					if (!G) continue;
+					TArray<FVector4d> Areas;
+					G->GetUnreadyAreas(Areas, Positions);
+					if (!Areas.IsEmpty()) UnreadyByDep->Emplace(Dependency.Get(), MoveTemp(Areas));
+				}
+			}
+			const FVector4d Area = TileArea(Tile, PBG->bGeodeticTiles);
+			AActor* Blocker = nullptr;
+			for (const TPair<AActor*, TArray<FVector4d>>& Entry : *UnreadyByDep)
+			{
+				if (Entry.Value.ContainsByPredicate([&Area](const FVector4d& Unready) { return Overlaps(Area, Unready); }))
+				{
+					Blocker = Entry.Key;
+					break;
+				}
+			}
+			if (Blocker)
+			{
+				PBG->NumWaitingTiles++;
+				if (!PBG->WaitingFor.IsValid()) PBG->WaitingFor = Blocker;
+				continue;
+			}
+		}
+		Missing.Add(Tile);
+	}
+	return Missing;
+}
+
+static void SortByDistance(TArray<FTile>& Tiles, const TArray<FLCGenerationPosition>& Positions, bool bGeodeticTiles)
+{
+	TArray<TPair<double, FTile>> Sorted;
+	for (const FTile& Tile : Tiles)
+	{
+		const FVector4d Area = TileArea(Tile, bGeodeticTiles);
+		const FVector2d Center((Area.X + Area.Y) / 2, (Area.Z + Area.W) / 2);
+		double Distance = DBL_MAX;
+		for (const FLCGenerationPosition& Position : Positions)
+		{
+			const double DX = FMath::Abs(Center.X - Position.Longitude);
+			const double Scale = FMath::Cos(FMath::DegreesToRadians(Position.Latitude));
+			Distance = FMath::Min(Distance, FMath::Square(Scale * FMath::Min(DX, 360 - DX)) + FMath::Square(Center.Y - Position.Latitude));
+		}
+		Sorted.Emplace(Distance, Tile);
+	}
+	Algo::SortBy(Sorted, &TPair<double, FTile>::Key);
+	for (int32 i = 0; i < Tiles.Num(); i++) Tiles[i] = Sorted[i].Value;
 }
 
 static void GetTileBounds(const TArray<FTile>& Tiles, FIntPoint& OutMin, FIntPoint& OutMax)
@@ -216,13 +310,68 @@ ULCPositionBasedGeneration* ILCGenerator::GetPositionBasedGeneration() const
 
 bool ILCGenerator::NeedsGeneration()
 {
-	const ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration();
+	ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration();
+	if (!PBG) return HasStaleOutput() && !HasUnreadyDependencies(Dependencies);
+
 	TSet<FTile> WantedTiles;
+	TArray<FLCGenerationPosition> Positions;
 	FText Error;
-	return !PBG || !GetWantedTiles(PBG, WantedTiles, Error) || !GetMissingTiles(PBG, WantedTiles).IsEmpty();
+	if (!GetWantedTiles(PBG, WantedTiles, Positions, Error)) return true;
+	return !GetMissingTiles(PBG, WantedTiles, &Dependencies, &Positions).IsEmpty();
 }
 
-bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
+uint32 ILCGenerator::GetDependenciesGenerationCount() const
+{
+	uint32 Count = 0;
+	for (const TWeakObjectPtr<AActor>& Dependency : Dependencies)
+	{
+		if (const ILCGenerator* G = Cast<ILCGenerator>(Dependency.Get())) Count += G->GetGenerationCount();
+	}
+	return Count;
+}
+
+bool ILCGenerator::HasStaleOutput() const
+{
+	return CurrentStatus == EGeneratorStatus::Idle || GetDependenciesGenerationCount() != LastDependenciesGenerationCount;
+}
+
+void ILCGenerator::GenerateInBackground()
+{
+	if (CurrentStatus == EGeneratorStatus::Generating) return;
+	if (!NeedsGeneration())
+	{
+		RefreshGeneratedTiles_GameThread(false);
+		return;
+	}
+	CurrentStatus = EGeneratorStatus::Generating;
+	GenerateFromGameThread(FName(), false, nullptr, true);
+}
+
+void ILCGenerator::GetUnreadyAreas(TArray<FVector4d>& OutAreas, const TArray<FLCGenerationPosition>* ExtraPositions)
+{
+	ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration();
+	if (!PBG)
+	{
+		if (CurrentStatus == EGeneratorStatus::Generating || HasStaleOutput()) OutAreas.Add(WholeWorld);
+		return;
+	}
+
+	TSet<FTile> WantedTiles;
+	TArray<FLCGenerationPosition> Positions;
+	FText Error;
+	if (!GetWantedTiles(PBG, WantedTiles, Positions, Error))
+	{
+		OutAreas.Add(WholeWorld);
+		return;
+	}
+	if (ExtraPositions) AddTilesForPositions(PBG, *ExtraPositions, WantedTiles);
+	for (const FTile& Tile : WantedTiles)
+	{
+		if (!PBG->GeneratedTiles.Contains(Tile)) OutAreas.Add(TileArea(Tile, PBG->bGeodeticTiles));
+	}
+}
+
+bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool bNearestOnly)
 {
 	if (IsInGameThread())
 	{
@@ -236,34 +385,45 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 	ResetCancelIfIdle();
 	CurrentStatus = EGeneratorStatus::Generating;
 
+	TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG;
+	TSet<FTile> WantedTiles;
+	TArray<FTile> MissingTiles;
+	TArray<FLCGenerationPosition> Positions;
+	FText Error;
+	bool bFoundTiles = false;
+	bool bGroupFirstTiles = false;
+	bool bWaiting = false;
+	bool bPositionBased = false;
+	uint32 DepGenCount = 0;
+
 	const TWeakObjectPtr<AActor> WeakSelf = Self;
-	auto Finish = [this, WeakSelf](bool bSuccess)
+	auto Finish = [this, WeakSelf, &bPositionBased, &DepGenCount](bool bSuccess)
 	{
 		if (!WeakSelf.IsValid()) return false;
-		CurrentStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
+		const EGeneratorStatus NextStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
+		if (!bPositionBased && NextStatus != EGeneratorStatus::Idle) LastDependenciesGenerationCount = DepGenCount;
+		if (bSuccess) GenerationCount++;
+		CurrentStatus = NextStatus;
 		GenerationFinished(bSuccess);
 		return bSuccess;
 	};
 
-	TWeakObjectPtr<ULCPositionBasedGeneration> WeakPBG;
-	TSet<FTile> WantedTiles;
-	TArray<FTile> MissingTiles;
-	FText Error;
-	bool bFoundTiles = false;
-	bool bGroupFirstTiles = false;
-
-	bool bPositionBased = false;
-
 	if (!Concurrency::RunOnGameThreadAndWait([&]() {
 		if (!WeakSelf.IsValid()) return false;
 		ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration();
-		if (!PBG) return true;
+		if (!PBG)
+		{
+			DepGenCount = GetDependenciesGenerationCount();
+			return true;
+		}
 		bPositionBased = true;
 		WeakPBG = PBG;
 		bGroupFirstTiles = PBG->bGroupFirstTiles;
 		bGeodeticTiles = PBG->bGeodeticTiles;
-		bFoundTiles = GetWantedTiles(PBG, WantedTiles, Error);
-		MissingTiles = GetMissingTiles(PBG, WantedTiles);
+		bFoundTiles = GetWantedTiles(PBG, WantedTiles, Positions, Error);
+		MissingTiles = GetMissingTiles(PBG, WantedTiles, bIsUserInitiated ? nullptr : &Dependencies, &Positions);
+		bWaiting = PBG->NumWaitingTiles > 0;
+		SortByDistance(MissingTiles, Positions, PBG->bGeodeticTiles);
 		PBG->PendingTiles = TSet<FTile>(MissingTiles);
 		return true;
 	}))
@@ -282,7 +442,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			return false;
 		}
 
-		if (WantedTiles.IsEmpty())
+		if (WantedTiles.IsEmpty() || (MissingTiles.IsEmpty() && bWaiting))
 		{
 			CurrentStatus = EGeneratorStatus::Idle;
 			return true;
@@ -306,6 +466,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 		}
 
 		const bool bConcurrent = SupportsConcurrentGeneration();
+		const bool bOneBatch = bNearestOnly && !bConcurrent;
 		bool bSuccess = true;
 		TArray<TFunction<bool()>> ConcurrentRuns;
 		for (const TArray<FTile>& Batch : Batches)
@@ -320,6 +481,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated)
 			if (!Run) bSuccess = false;
 			else if (bConcurrent) ConcurrentRuns.Add(MoveTemp(Run));
 			else if (!Run()) bSuccess = false;
+			else if (bOneBatch) break;
 		}
 		if (!Concurrency::RunManyAndWait<TFunction<bool()>>(ConcurrentRuns, [](TFunction<bool()> Run) { return Run(); })) bSuccess = false;
 
@@ -365,7 +527,7 @@ bool ILCGenerator::DeleteGeneratedObjects_GameThread(bool bSkipPrompt)
 
 	if (GeneratedObjects.Num() == 0)
 	{
-		if (CurrentStatus != EGeneratorStatus::Generating) CurrentStatus = EGeneratorStatus::Idle;
+		if (CurrentStatus != EGeneratorStatus::Generating) ResetGeneratorStatus();
 		return true;
 	}
 
@@ -408,7 +570,7 @@ bool ILCGenerator::DeleteGeneratedObjects_GameThread(bool bSkipPrompt)
 
 	DestroyObjects(GeneratedObjects);
 
-	if (CurrentStatus != EGeneratorStatus::Generating) CurrentStatus = EGeneratorStatus::Idle;
+	if (CurrentStatus != EGeneratorStatus::Generating) ResetGeneratorStatus();
 	return true;
 }
 

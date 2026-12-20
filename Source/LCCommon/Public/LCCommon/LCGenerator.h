@@ -8,6 +8,7 @@
 #include "Delegates/Delegate.h"
 #include "Kismet/BlueprintAsyncActionBase.h"
 #include "Async/Async.h"
+#include <atomic>
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
@@ -21,6 +22,8 @@
 #include "LCPositionBasedGeneration.h"
 
 #include "LCGenerator.generated.h"
+
+struct FLCGenerationPosition;
 
 UENUM(BlueprintType, meta = (ScriptName = "LCGeneratorStatus"))
 enum class EGeneratorStatus : uint8
@@ -65,15 +68,23 @@ public:
 	/* Called under position-based generation when every wanted tile is already generated, to apply them to new targets */
 	virtual bool RefreshGeneratedTiles_GameThread(bool bIsUserInitiated) { return true; }
 
-	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated);
+	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool bNearestOnly = false);
 
 	bool NeedsGeneration();
 
-	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr)
+	virtual void GenerateInBackground();
+
+	virtual void GetUnreadyAreas(TArray<FVector4d>& OutAreas, const TArray<FLCGenerationPosition>* ExtraPositions = nullptr);
+
+	virtual uint32 GetGenerationCount() const { return GenerationCount; }
+
+	TArray<TWeakObjectPtr<AActor>> Dependencies;
+
+	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr, bool bNearestOnly = false)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("StartGenerationThread");
 		TWeakObjectPtr<AActor> WeakThis(Cast<AActor>(this));
-		Async(EAsyncExecution::Thread, [WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete]() {
+		Async(EAsyncExecution::Thread, [WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete, bNearestOnly]() {
 			FScopedAllocatorCaches AllocatorCaches;
 			ILCGenerator* Generator = Cast<ILCGenerator>(WeakThis.Get());
 			if (!Generator)
@@ -81,7 +92,7 @@ public:
 				if (OnComplete) OnComplete(false);
 				return;
 			}
-			bool bSuccess = Generator->Generate(SpawnedActorsPath, bIsUserInitiated);
+			bool bSuccess = Generator->Generate(SpawnedActorsPath, bIsUserInitiated, bNearestOnly);
 			if (OnComplete) OnComplete(bSuccess);
 		});
 	}
@@ -108,10 +119,14 @@ public:
 
 	EGeneratorStatus GetGeneratorStatus() const { return CurrentStatus; }
 	void SetGeneratorStatus(EGeneratorStatus NewStatus) { CurrentStatus = NewStatus; }
-	void ResetGeneratorStatus() { CurrentStatus = EGeneratorStatus::Idle; }
+	void ResetGeneratorStatus() { CurrentStatus = EGeneratorStatus::Idle; LastDependenciesGenerationCount = 0; }
 
 protected:
-	EGeneratorStatus CurrentStatus = EGeneratorStatus::Idle;
+	std::atomic<EGeneratorStatus> CurrentStatus = EGeneratorStatus::Idle;
+	std::atomic<uint32> GenerationCount = 0;
+	std::atomic<uint32> LastDependenciesGenerationCount = 0;
+	uint32 GetDependenciesGenerationCount() const;
+	bool HasStaleOutput() const;
 	EGeneratorStatus FailedStatus() const { return Concurrency::IsCancelRequested() ? EGeneratorStatus::Idle : EGeneratorStatus::Error; }
 	void ResetCancelIfIdle() const { if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false); }
 	TWeakObjectPtr<AActor> Self;

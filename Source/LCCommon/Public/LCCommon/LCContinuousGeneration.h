@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Components/ActorComponent.h"
+#include "Containers/Ticker.h"
 #include "LCContinuousGeneration.generated.h"
 
 UCLASS(BlueprintType, meta=(BlueprintSpawnableComponent))
@@ -22,7 +23,7 @@ public:
 	double StartupDelay = 2;
 
 	UPROPERTY(AdvancedDisplay, EditAnywhere, Category = "ContinuousGeneration", meta=(DisplayPriority=103))
-	bool bContinueOnError = true;
+	bool bRunWhenPaused = false;
 
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "ContinuousGeneration")
 	void StartContinuousGeneration();
@@ -30,14 +31,19 @@ public:
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "ContinuousGeneration")
 	void StopContinuousGeneration();
 
+	void SetRunWhenPaused(bool bInRunWhenPaused);
+
 protected:
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+	virtual void BeginDestroy() override;
 
 	void GenerateAndRearm();
 	void Rearm();
+	void Schedule(double DelaySeconds);
+	bool ClearSchedules();
 
 	bool bRunning = false;
 	FTimerHandle ContinuousGenerationTimer;
-	FTimerHandle StartupDelayTimer;
+	FTSTicker::FDelegateHandle TickerHandle;
 };

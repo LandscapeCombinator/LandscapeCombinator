@@ -104,7 +104,7 @@ namespace
 		}
 	}
 
-	bool GetTiles(AActor* Actor, int32& NumGenerated, int32& NumPending)
+	bool GetTiles(AActor* Actor, int32& NumGenerated, int32& NumPending, int32* OutNumWaiting = nullptr, AActor** OutWaitingFor = nullptr)
 	{
 		if (!IsValid(Actor)) return false;
 
@@ -113,6 +113,8 @@ namespace
 
 		NumGenerated = PBG->GeneratedTiles.Num();
 		NumPending = GetStatus(Actor) == EGeneratorStatus::Generating ? PBG->PendingTiles.Num() : 0;
+		if (OutNumWaiting) *OutNumWaiting = PBG->NumWaitingTiles;
+		if (OutWaitingFor) *OutWaitingFor = PBG->WaitingFor.Get();
 		return true;
 	}
 
@@ -750,9 +752,15 @@ TSharedRef<SWidget> SGeneratorsStatus::MakeRow(AActor* Actor, ALandscapeCombinat
 					})
 					.Text_Lambda([Weak]() -> FText
 					{
-						int32 NumGenerated = 0, NumPending = 0;
-						if (!GetTiles(Weak.Get(), NumGenerated, NumPending)) return FText::GetEmpty();
-						return FText::FromString(FString::Printf(TEXT("%d/%d"), NumGenerated, NumGenerated + NumPending));
+						int32 NumGenerated = 0, NumPending = 0, NumWaiting = 0;
+						AActor* WaitingFor = nullptr;
+						if (!GetTiles(Weak.Get(), NumGenerated, NumPending, &NumWaiting, &WaitingFor)) return FText::GetEmpty();
+						FString Text = FString::Printf(TEXT("%d/%d"), NumGenerated, NumGenerated + NumPending);
+						if (NumWaiting > 0 && IsValid(WaitingFor))
+						{
+							Text += FString::Printf(TEXT(", %d waiting for %s"), NumWaiting, *WaitingFor->GetActorNameOrLabel());
+						}
+						return FText::FromString(Text);
 					})
 				]
 				+ SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)

@@ -47,8 +47,14 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LandscapeCombination", meta = (DisplayPriority = "5"))
 	TArray<FGeneratorWrapper> Generators;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "LandscapeCombination", meta = (DisplayPriority = "6"))
+	bool bRunGeneratorsConcurrently = false;
 	
 	virtual bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
+	virtual void GenerateInBackground() override;
+	virtual void GetUnreadyAreas(TArray<FVector4d>& OutAreas, const TArray<FLCGenerationPosition>* ExtraPositions = nullptr) override;
+	virtual uint32 GetGenerationCount() const override;
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override;
 
 #if WITH_EDITOR
@@ -78,4 +84,8 @@ public:
 
 protected:
 	TMap<AActor*, double> TimeSpent;
+
+private:
+	TArray<ILCGenerator*> GetEnabledGenerators() const;
+	TArray<ILCGenerator*> ChainGenerators() const;
 };
