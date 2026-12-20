@@ -23,6 +23,7 @@
 #include "Misc/MessageDialog.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInterface.h"
+#include "UObject/GarbageCollection.h"
 
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"
 
@@ -338,7 +339,7 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			if (WeakThis->bReuseExistingMesh)
 			{
 				ALandscapeMesh* LandscapeMesh = ExistingMesh.Get();
-				if (!bThreadSuccess || !WeakLandscapeMesh.IsValid(false, true)) return false;
+				if (!IsValid(LandscapeMesh)) return false;
 				WeakLandscapeMesh = LandscapeMesh;
 				LandscapeMesh->MeshComponent->SetCollisionProfileName(WeakThis->CollisionProfile.Name.IsNone() ? FName(TEXT("BlockAll")) : WeakThis->CollisionProfile.Name);
 				LandscapeMesh->MeshComponent->SetCollisionEnabled(WeakThis->CollisionEnabled);
@@ -378,7 +379,7 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			return true;
 		});
 
-		if (!IsValid(LandscapeMesh))
+		if (!bThreadSuccess || !WeakLandscapeMesh.IsValid(false, true))
 		{
 			LCReporter::ShowError(
 				LOCTEXT(
