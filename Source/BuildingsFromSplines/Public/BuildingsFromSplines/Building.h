@@ -196,6 +196,8 @@ public:
 	UPROPERTY(AdvancedDisplay, VisibleAnywhere, Category = "Building")
 	TObjectPtr<USplineComponent> BaseClockwiseSplineComponent;
 
+	TWeakObjectPtr<USplineComponent> SourceSpline;
+
 protected:
 	double LastFloorExternalWallThickness = 0;
 	double LevelsHeightsSum = 0;

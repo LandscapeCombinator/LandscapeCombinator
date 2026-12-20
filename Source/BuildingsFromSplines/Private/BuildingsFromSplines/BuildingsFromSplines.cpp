@@ -18,7 +18,9 @@
 bool FWeightedBuildingConfiguration::MatchesTag(const UOSMUserData* OSMUserData) const
 {
 	const FString* Value = UOSMUserData::FindField(OSMUserData, *Tag);
-	return Value && TagValues.Contains(*Value);
+	if (!Value || Value->IsEmpty()) return false;
+	if (TagValues.Contains(*Value)) return true;
+	return TagValues.Contains(TEXT("*")) && *Value != TEXT("no");
 }
 
 bool FWeightedBuildingConfiguration::MatchesArea(double Area) const
@@ -28,6 +30,7 @@ bool FWeightedBuildingConfiguration::MatchesArea(double Area) const
 
 TObjectPtr<UBuildingConfiguration> FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(const TArray<FWeightedBuildingConfiguration>& BuildingConfigurations, const UOSMUserData* OSMUserData, double Area)
 {
+	bool bMatched = true;
 	TArray<FWeightedBuildingConfiguration> Candidates = BuildingConfigurations.FilterByPredicate(
 		[OSMUserData, Area](const FWeightedBuildingConfiguration& Configuration) { return Configuration.MatchesTag(OSMUserData) && Configuration.MatchesArea(Area); }
 	);
@@ -39,7 +42,45 @@ TObjectPtr<UBuildingConfiguration> FWeightedBuildingConfiguration::GetRandomBuil
 		);
 	}
 
-	if (Candidates.IsEmpty()) Candidates = BuildingConfigurations;
+	if (Candidates.IsEmpty())
+	{
+		bMatched = false;
+		Candidates = BuildingConfigurations.FilterByPredicate(
+			[Area](const FWeightedBuildingConfiguration& Configuration) { return Configuration.MatchesArea(Area); }
+		);
+		if (Candidates.IsEmpty()) Candidates = BuildingConfigurations;
+
+		TArray<FWeightedBuildingConfiguration> Generic = Candidates.FilterByPredicate(
+			[](const FWeightedBuildingConfiguration& Configuration) { return Configuration.TagValues.IsEmpty() || Configuration.TagValues.Contains(TEXT("*")); }
+		);
+		if (!Generic.IsEmpty())
+		{
+			Candidates = MoveTemp(Generic);
+		}
+		else if (!Candidates.IsEmpty())
+		{
+			int32 LowestPriority = Candidates[0].Priority;
+			for (const FWeightedBuildingConfiguration& Candidate : Candidates)
+			{
+				LowestPriority = FMath::Min(LowestPriority, Candidate.Priority);
+			}
+			Candidates = Candidates.FilterByPredicate(
+				[LowestPriority](const FWeightedBuildingConfiguration& Candidate) { return Candidate.Priority == LowestPriority; }
+			);
+		}
+	}
+
+	if (bMatched && !Candidates.IsEmpty())
+	{
+		int32 BestPriority = Candidates[0].Priority;
+		for (const FWeightedBuildingConfiguration& Candidate : Candidates)
+		{
+			BestPriority = FMath::Max(BestPriority, Candidate.Priority);
+		}
+		Candidates = Candidates.FilterByPredicate(
+			[BestPriority](const FWeightedBuildingConfiguration& Candidate) { return Candidate.Priority == BestPriority; }
+		);
+	}
 
 	int Index = ULCBlueprintLibrary::GetRandomIndex<FWeightedBuildingConfiguration>(Candidates);
 	if (0 <= Index && Index < Candidates.Num()) return Candidates[Index].BuildingConfiguration;
@@ -135,6 +176,7 @@ bool ABuildingsFromSplines::SpawnActorForSpline(USplineComponent* SplineComponen
 
 	UOSMUserData* SplineOSMUserData = UOSMUserData::Get(SplineComponent);
 	Building->BCfg = FWeightedBuildingConfiguration::GetRandomBuildingConfiguration(BuildingConfigurations, SplineOSMUserData, AreaInSquareMeters);
+	Building->SourceSpline = SplineComponent;
 	CopySplinePoints(SplineComponent, Building->SplineComponent);
 
 	OutActor = Building;
@@ -153,7 +195,32 @@ bool ABuildingsFromSplines::BuildActor(AActor* Actor)
 
 bool ABuildingsFromSplines::FinishActor(AActor* Actor, FName SpawnedActorsPathOverride)
 {
-	return CastChecked<ABuilding>(Actor)->FinishBuilding(SpawnedActorsPathOverride);
+	ABuilding* Building = CastChecked<ABuilding>(Actor);
+	if (!Building->FinishBuilding(SpawnedActorsPathOverride)) return false;
+
+	USplineComponent* SourceSpline = Building->SourceSpline.Get();
+	if (IsValid(SourceSpline) && IsValid(Building->SplineComponent))
+	{
+		const int32 OldNum = SourceSpline->GetNumberOfSplinePoints();
+		const int32 NewNum = Building->SplineComponent->GetNumberOfSplinePoints();
+		if (OldNum > 0 && NewNum > 0)
+		{
+			bool bChanged = (OldNum != NewNum);
+			for (int32 i = 0; !bChanged && i < OldNum; i++)
+			{
+				const FVector OldPoint = SourceSpline->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World);
+				const FVector NewPoint = Building->SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World);
+				bChanged = FVector::DistSquared(OldPoint, NewPoint) > 1.0;
+			}
+			if (bChanged)
+			{
+				const bool bWasClosed = SourceSpline->IsClosedLoop();
+				CopySplinePoints(Building->SplineComponent, SourceSpline);
+				SourceSpline->SetClosedLoop(bWasClosed, true);
+			}
+		}
+	}
+	return true;
 }
 
 void ABuildingsFromSplines::AbortActor(AActor* Actor)

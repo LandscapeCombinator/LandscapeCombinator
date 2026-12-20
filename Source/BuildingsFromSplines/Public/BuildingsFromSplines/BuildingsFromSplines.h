@@ -23,6 +23,9 @@ struct BUILDINGSFROMSPLINES_API FWeightedBuildingConfiguration
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WeightedConfig")
 	double Weight = 1;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WeightedConfig")
+	int32 Priority = 0;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WeightedConfig",
 		meta = (ToolTip = "If not empty, only use this configuration for buildings whose Tag has one of these values. Configurations without values are used for the other buildings. If no configuration fits a building, any of them can be used.")
 	)
