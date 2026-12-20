@@ -57,6 +57,12 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (PCG_Overridable))
 	double MaxAltitudeCm = 1000000.0;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (PCG_Overridable, ClampMin = "0", ClampMax = "90"))
+	double MaxSlopeDeg = 90.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Settings", meta = (PCG_Overridable, ClampMin = "0"))
+	double SlopeEmbedRadiusCm = 0.0;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Exclusion", meta = (PCG_Overridable, ClampMin = "0"))
 	double ExclusionRadiusCm = 0.0;
 

@@ -307,6 +307,9 @@ struct FOGRSurfaceSamplerState
 	FBox CellBox = FBox(ForceInit);
 	double MinAltitudeCm = 0.0;
 	double MaxAltitudeCm = 0.0;
+	bool bFilterSlope = false;
+	double MinSlopeCos = -1.0;
+	double SlopeEmbedRadiusCm = 0.0;
 	double Jitter = 0.0;
 	uint64 SeedSalt = 0;
 	double TimeSliceSeconds = 0.004;
@@ -606,6 +609,10 @@ namespace
 		S.TimeSliceSeconds = FMath::Max(Settings->TimeSliceMs, 0.5) * 0.001;
 		S.MinAltitudeCm = Settings->MinAltitudeCm;
 		S.MaxAltitudeCm = FMath::Max(Settings->MaxAltitudeCm, S.MinAltitudeCm + 1.0);
+		const double ClampedMaxSlope = FMath::Clamp(Settings->MaxSlopeDeg, 0.0, 90.0);
+		S.bFilterSlope = ClampedMaxSlope < 90.0 - 1e-4;
+		S.MinSlopeCos = S.bFilterSlope ? FMath::Cos(FMath::DegreesToRadians(ClampedMaxSlope)) : -1.0;
+		S.SlopeEmbedRadiusCm = FMath::Max(Settings->SlopeEmbedRadiusCm, 0.0);
 
 		UPCGPointData* OutData = NewObject<UPCGPointData>();
 		S.OutData = OutData;
@@ -772,6 +779,8 @@ namespace
 
 	bool TraceCandidates(FOGRSurfaceSamplerState& S, double Deadline)
 	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("OGRSurfaceSampler::TraceCandidates");
+
 		UWorld* World = S.World.Get();
 		const UGlobalCoordinates* G = S.Coordinates.Get();
 		if (!World || !G || !S.OutData)
@@ -782,15 +791,36 @@ namespace
 
 		TArray<FPCGPoint>& Points = S.OutData->GetMutablePoints();
 
+		const bool bNeedsHitNormal = S.bFilterSlope || S.SlopeEmbedRadiusCm > 0.0;
 		while (S.NextCandidate < S.Candidates.Num())
 		{
 			const FOGRSurfaceSamplerState::FCandidate& Candidate = S.Candidates[S.NextCandidate++];
 
 			const FVector Start = G->ToWorld(Candidate.LonDeg, Candidate.LatDeg, 0.0);
 			FVector Hit;
-			if (LandscapeUtils::GetSurfaceLocation(World, S.SurfaceFilter, G, Start, Hit) && IsInsideHalfOpen(S.CellBox, Hit))
+			FHitResult HitResult;
+			if (LandscapeUtils::GetSurfaceLocation(World, S.SurfaceFilter, G, Start, Hit, false, bNeedsHitNormal ? &HitResult : nullptr) && IsInsideHalfOpen(S.CellBox, Hit))
 			{
-				FPCGPoint& Point = Points.Emplace_GetRef(FTransform(G->Alignment(Hit), Hit), 1.0f, Candidate.Seed);
+				FVector Placement = Hit;
+				if (bNeedsHitNormal)
+				{
+					const FVector LocalUp = UGlobalCoordinates::Up(G, Hit);
+					const double CosSlope = FVector::DotProduct(HitResult.ImpactNormal, LocalUp);
+					if (S.bFilterSlope && CosSlope < S.MinSlopeCos)
+					{
+						if (FPlatformTime::Seconds() > Deadline) return S.NextCandidate >= S.Candidates.Num();
+						continue;
+					}
+					if (S.SlopeEmbedRadiusCm > 0.0)
+					{
+						const double SafeCos = FMath::Clamp(CosSlope, 0.15, 1.0);
+						const double TanSlope = FMath::Sqrt(FMath::Max(0.0, 1.0 - SafeCos * SafeCos)) / SafeCos;
+						const double EmbedCm = FMath::Min(S.SlopeEmbedRadiusCm * TanSlope, S.SlopeEmbedRadiusCm * 2.0);
+						Placement -= LocalUp * EmbedCm;
+					}
+				}
+
+				FPCGPoint& Point = Points.Emplace_GetRef(FTransform(G->Alignment(Hit), Placement), 1.0f, Candidate.Seed);
 				Point.BoundsMin = FVector(-50.0);
 				Point.BoundsMax = FVector(50.0);
 				Point.Steepness = 1.0f;
