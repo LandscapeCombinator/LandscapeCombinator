@@ -75,12 +75,12 @@ public:
 
 	static TMap<FString, FString> FieldsFromFeature(OGRFeature* Feature);
 	/* bToWGS84: transforms the geometries from the CRS of their layer to WGS84. Bounds4326 (South, West, North, East), if not null, crops the layers to this WGS84 box. */
-	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr);
+	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr, bool bExteriorRingsOnly = false);
 	static void AddPointList(OGRLineString* LineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointList(OGRPoint* Point, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointLists(OGRMultiLineString* MultiLineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
-	static void AddPointLists(OGRPolygon* Polygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
-	static void AddPointLists(OGRMultiPolygon* MultiPolygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
+	static void AddPointLists(OGRPolygon* Polygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields, bool bExteriorRingsOnly = false);
+	static void AddPointLists(OGRMultiPolygon* MultiPolygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields, bool bExteriorRingsOnly = false);
 	
 	static void XYZTileToEPSG3857(double X, double Y, int Zoom, double &OutLong, double &OutLat);
 	static void EPSG3857ToXYZTile(double Long, double Lat, int Zoom, int &OutX, int &OutY);

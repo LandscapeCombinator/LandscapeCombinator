@@ -69,7 +69,8 @@ public class GDALInterface : ModuleRules
 
 				// Landscape Combinator Dependencies
 				"FileDownloader",
-				"ConcurrencyHelpers"
+				"ConcurrencyHelpers",
+				"OSMUserData"
 			}
 		);
 	}

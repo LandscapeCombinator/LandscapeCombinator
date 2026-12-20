@@ -6,6 +6,7 @@
 #include "FileDownloader/Download.h"
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "ConcurrencyHelpers/LCReporter.h"
+#include "OSMUserData/OSMUserData.h"
 
 #include "Async/Async.h"
 #include "Async/TaskGraphInterfaces.h"
@@ -1073,20 +1074,11 @@ TMap<FString, FString> GDALInterface::FieldsFromFeature(OGRFeature* Feature)
 	return Result;
 }
 
-void GDALInterface::AddPointLists(OGRMultiPolygon* MultiPolygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields)
+void GDALInterface::AddPointLists(OGRMultiPolygon* MultiPolygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields, bool bExteriorRingsOnly)
 {
 	for (OGRPolygon* &Polygon : MultiPolygon)
 	{
-		for (OGRLinearRing* &LinearRing : Polygon)
-		{
-			FPointList NewList;
-			NewList.Fields = Fields;
-			for (OGRPoint &Point : LinearRing)
-			{
-				NewList.Points.Add(Point);
-			}
-			PointLists.Add(NewList);
-		}
+		AddPointLists(Polygon, PointLists, Fields, bExteriorRingsOnly);
 	}
 }
 
@@ -1108,17 +1100,25 @@ void GDALInterface::EPSG3857ToXYZTile(double Long, double Lat, int Zoom, int& Ou
 	OutY = (HalfPerimeter - Lat) * N / Perimeter;
 }
 
-void GDALInterface::AddPointLists(OGRPolygon* Polygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields)
+void GDALInterface::AddPointLists(OGRPolygon* Polygon, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields, bool bExteriorRingsOnly)
 {
-	for (OGRLinearRing* &LinearRing : Polygon)
+	TMap<FString, FString> RingFields = Fields;
+	if (!bExteriorRingsOnly && Polygon->getNumInteriorRings() > 0)
 	{
-		FPointList NewList;
-		NewList.Fields = Fields;
-		for (OGRPoint &Point : LinearRing)
-		{
-			NewList.Points.Add(Point);
-		}
-		PointLists.Add(NewList);
+		RingFields.Add(UOSMUserData::PolygonField, FGuid::NewGuid().ToString());
+	}
+
+	if (OGRLinearRing* ExteriorRing = Polygon->getExteriorRing())
+	{
+		RingFields.Add(UOSMUserData::RingField, UOSMUserData::RingOuter);
+		AddPointList(ExteriorRing, PointLists, RingFields);
+	}
+	if (bExteriorRingsOnly) return;
+
+	RingFields.Add(UOSMUserData::RingField, UOSMUserData::RingInner);
+	for (int i = 0; i < Polygon->getNumInteriorRings(); i++)
+	{
+		AddPointList(Polygon->getInteriorRing(i), PointLists, RingFields);
 	}
 }
 
@@ -1231,7 +1231,7 @@ namespace
 	}
 }
 
-TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326)
+TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326, bool bExteriorRingsOnly)
 {
 	TArray<FPointList> PointLists;
 	int NumFeatures = 0;
@@ -1245,11 +1245,11 @@ TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FStri
 
 		if (GeometryType == wkbMultiPolygon)
 		{
-			AddPointLists(Geometry->toMultiPolygon(), PointLists, Fields);
+			AddPointLists(Geometry->toMultiPolygon(), PointLists, Fields, bExteriorRingsOnly);
 		}
 		else if (GeometryType == wkbPolygon)
 		{
-			AddPointLists(Geometry->toPolygon(), PointLists, Fields);
+			AddPointLists(Geometry->toPolygon(), PointLists, Fields, bExteriorRingsOnly);
 		}
 		else if (GeometryType == wkbLineString)
 		{

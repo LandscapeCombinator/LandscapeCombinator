@@ -160,6 +160,12 @@ public:
 	)
 	bool bAddSinglePoints = false;
 
+	/* Import only the outer ring of each polygon. Otherwise inner rings (holes) are also imported, tagged with their ring and polygon. */
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (DisplayPriority = "1304")
+	)
+	bool bExteriorRingsOnly = true;
+
 	/* The angle in ° under which two vectors are considered colinear, so that we can skip a vertex. */
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (EditCondition = "bSkip2DColinearVertices", EditConditionHides, DisplayPriority = "1302")
@@ -167,6 +173,9 @@ public:
 	double ColinearityAngleThreshold = 1;
 
 	bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
+
+	UFUNCTION(BlueprintNativeEvent, Category = "GDALImporter")
+	void OnSplineCreated(AActor* SplineOwner, USplineComponent* SplineComponent);
 	
 	UPROPERTY(
 		EditAnywhere, DuplicateTransient, Category = "GDALImporter",

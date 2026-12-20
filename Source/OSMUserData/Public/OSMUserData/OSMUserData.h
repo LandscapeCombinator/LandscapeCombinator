@@ -16,6 +16,12 @@ class OSMUSERDATA_API UOSMUserData : public UAssetUserData
 	GENERATED_BODY()
 
 public:
+	static constexpr const TCHAR* RingField = TEXT("lc_ring");
+	static constexpr const TCHAR* RingOuter = TEXT("outer");
+	static constexpr const TCHAR* RingInner = TEXT("inner");
+
+	static constexpr const TCHAR* PolygonField = TEXT("lc_polygon");
+
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "OSMUserData",
 		meta = (EditConditionHides, DisplayPriority = "1")
