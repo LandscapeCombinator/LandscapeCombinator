@@ -116,7 +116,7 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 
 	if (Output == ETexturerOutput::MaterialLayer)
 	{
-		return BindImagesToMaterialLayer(GlobalCoordinates, DownloadedImages, bIsUserInitiated);
+		return BindImagesToMaterialLayer(GlobalCoordinates, DownloadedImages, bIsUserInitiated, OutObjects);
 	}
 
 	TWeakObjectPtr<UWorld> World;
@@ -139,6 +139,8 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 		ALandscapeTexturer* Self = WeakThis.Get();
 		if (!IsValid(Self)) return false;
 		Self->Modify();
+		const ULCPositionBasedGeneration* PBG = Self->GetPositionBasedGeneration();
+		const bool bFadeWithDistance = PBG && PBG->MaxGenerationAltitudeKm > 0;
 		for (const TWeakObjectPtr<ADecalActor>& WeakDecalActor : NewDecals)
 		{
 			ADecalActor* DecalActor = WeakDecalActor.Get();
@@ -149,6 +151,12 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 			ULCBlueprintLibrary::SetFolderPath2(DecalActor, SpawnedActorsPathOverride, Self->SpawnedActorsPath);
 #endif
 			DecalActor->GetDecal()->SetSortOrder(Self->DecalsSortOrder);
+			if (bFadeWithDistance)
+			{
+				UDecalCoordinates* DecalCoordinates = DecalActor->FindComponentByClass<UDecalCoordinates>();
+				const FVector Size = DecalActor->GetDecal()->DecalSize;
+				if (DecalCoordinates) DecalCoordinates->SetFadeDistance(2 * FMath::Max(Size.Y, Size.Z));
+			}
 			OutObjects.Add(TSoftObjectPtr<UObject>(DecalActor));
 		}
 		return true;
@@ -184,7 +192,7 @@ bool ALandscapeTexturer::CreateDecals(TObjectPtr<UGlobalCoordinates> GlobalCoord
 	return NewDecals.Num() > 0;
 }
 
-bool ALandscapeTexturer::BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, const TArray<FString>& Images, bool bIsUserInitiated)
+bool ALandscapeTexturer::BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, const TArray<FString>& Images, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects)
 {
 	if (SatelliteLayerName.IsNone() || !IsValid(GlobalCoordinates))
 	{
@@ -199,15 +207,20 @@ bool ALandscapeTexturer::BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates
 	const TWeakObjectPtr<UGlobalCoordinates> WeakCoordinates(GlobalCoordinates.Get());
 
 	bool bSphere = false;
+	bool bPerTile = false;
 	TArray<TWeakObjectPtr<AActor>> Targets;
 	if (!Concurrency::RunOnGameThreadAndWait([&]() {
 		ALandscapeTexturer* Self = WeakThis.Get();
 		if (!Self || !WeakCoordinates.IsValid()) return false;
 		bSphere = WeakCoordinates->IsSphere();
-		for (AActor* Target : Self->MaterialTargetSelection.GetAllActors(Self->GetWorld(), bIsUserInitiated)) Targets.Add(Target);
-		Self->RemoveMaterialBindings();
+		bPerTile = IsValid(Self->GetPositionBasedGeneration());
 		Self->Modify();
-		Self->LayerTextures.Empty();
+		if (!bPerTile)
+		{
+			for (AActor* Target : Self->MaterialTargetSelection.GetAllActors(Self->GetWorld(), bIsUserInitiated)) Targets.Add(Target);
+			Self->RemoveMaterialBindings();
+			Self->LayerTiles.Empty();
+		}
 		return true;
 	}))
 	{
@@ -236,7 +249,13 @@ bool ALandscapeTexturer::BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates
 				Width, Height, Colors, Self, FString::Printf(TEXT("T_%s_%d"), *Self->GetActorNameOrLabel(), i), true
 			);
 			if (!IsValid(Texture)) return false;
-			Self->LayerTextures.Add(Texture);
+			Self->LayerTiles.Add({ Texture, BoundsMin, BoundsMax });
+
+			if (bPerTile)
+			{
+				OutObjects.Add(Texture);
+				return true;
+			}
 
 			const FString SourceKey = FString::Printf(TEXT("%s_%d"), *ULCMaterialBinding::GetSourceKeyOf(Self), i);
 			const FName LayerName = i == 0 ? Self->SatelliteLayerName : FName(*FString::Printf(TEXT("%s_%d"), *Self->SatelliteLayerName.ToString(), i));
@@ -252,6 +271,16 @@ bool ALandscapeTexturer::BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates
 	}
 
 	return true;
+}
+
+bool ALandscapeTexturer::RefreshGeneratedTiles_GameThread(bool bIsUserInitiated)
+{
+	if (Output != ETexturerOutput::MaterialLayer || SatelliteLayerName.IsNone()) return true;
+	if (const ULCPositionBasedGeneration* PBG = GetPositionBasedGeneration())
+	{
+		ULCMaterialBinding::RemoveTilesExcept(LayerTiles, PBG->GetGeneratedObjects());
+	}
+	return ULCMaterialBinding::BindTilesToTargets(this, LayerTiles, SatelliteLayerName, false, MaterialTargetSelection.GetAllActors(GetWorld(), bIsUserInitiated));
 }
 
 bool ALandscapeTexturer::ApplyToBodySphere(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, const TArray<FString>& DownloadedImages, bool bIsUserInitiated)

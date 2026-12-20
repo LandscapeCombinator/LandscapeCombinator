@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Coordinates/LevelCoordinates.h"
+#include "Coordinates/LCMaterialBinding.h"
 #include "ImageDownloader/ImageDownloader.h"
 #include "LCCommon/LCGenerator.h"
 #include "LCCommon/ActorSelection.h"
@@ -58,14 +59,7 @@ public:
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeTexturer",
 		meta = (EditCondition = "Output == ETexturerOutput::Decal", EditConditionHides, DisplayPriority = "0")
 	)
-	TObjectPtr<UMaterialInterface> DecalMaterial =
-		Cast<UMaterial>(
-			StaticLoadObject(
-				UMaterial::StaticClass(),
-				nullptr,
-				*FString("/Script/Engine.Material'/LandscapeCombinator/Materials/M_GeoDecal.M_GeoDecal'")
-			)
-		);
+	TObjectPtr<UMaterialInterface> DecalMaterial = nullptr;
 
 	UPROPERTY(
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeTexturer",
@@ -108,7 +102,7 @@ public:
 	FName SatelliteLayerName;
 
 	void RemoveMaterialBindings();
-	bool BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, const TArray<FString>& Images, bool bIsUserInitiated);
+	bool BindImagesToMaterialLayer(TObjectPtr<UGlobalCoordinates> GlobalCoordinates, const TArray<FString>& Images, bool bIsUserInitiated, TArray<TSoftObjectPtr<UObject>>& OutObjects);
 
 	virtual TArray<UObject*> GetGeneratedObjects() const override
 	{
@@ -116,6 +110,10 @@ public:
 		for (auto &DecalActor : DecalActors)
 		{
 			if (DecalActor.IsValid()) Result.Add(DecalActor.Get());
+		}
+		for (const FLCBoundTile& Tile : LayerTiles)
+		{
+			if (IsValid(Tile.Texture)) Result.Add(Tile.Texture);
 		}
 		return Result;
 	}
@@ -129,6 +127,8 @@ public:
 
 	virtual FLCGenerationJob PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
 
+	virtual bool RefreshGeneratedTiles_GameThread(bool bIsUserInitiated) override;
+
 	virtual bool SupportsConcurrentGeneration() override
 	{
 		return IsValid(ImageDownloader) && ImageDownloader->IsParallelDownloadEnabled() &&
@@ -137,13 +137,13 @@ public:
 
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override
 	{
-	ResetCancelIfIdle();
+		ResetCancelIfIdle();
 		Modify();
 
 		if (DeleteGeneratedObjects(bSkipPrompt))
 		{
 			DecalActors.Empty();
-			LayerTextures.Empty();
+			LayerTiles.Empty();
 			RemoveMaterialBindings();
 			return true;
 		}
@@ -222,7 +222,7 @@ protected:
 	TArray<TSoftObjectPtr<ADecalActor>> DecalActors;
 
 	UPROPERTY(DuplicateTransient)
-	TArray<TObjectPtr<UTexture2D>> LayerTextures;
+	TArray<FLCBoundTile> LayerTiles;
 };
 
 #undef LOCTEXT_NAMESPACE
