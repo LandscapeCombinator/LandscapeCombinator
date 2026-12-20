@@ -1059,9 +1059,51 @@ bool GDALInterface::Warp(FString SourceFile, FString TargetFile, FString InCRS, 
 	return Warp(SourceFile, TargetFile, Args);
 }
 
+namespace
+{
+	constexpr const TCHAR* OtherTagsField = TEXT("other_tags");
+
+	void SkipSpaces(const FString& Text, int32& Index)
+	{
+		while (Index < Text.Len() && FChar::IsWhitespace(Text[Index])) Index++;
+	}
+
+	bool ReadQuoted(const FString& Text, int32& Index, FString& Out)
+	{
+		SkipSpaces(Text, Index);
+		if (Index >= Text.Len() || Text[Index] != TEXT('"')) return false;
+		Out.Reset();
+		for (Index++; Index < Text.Len(); Index++)
+		{
+			if (Text[Index] == TEXT('"')) { Index++; return true; }
+			if (Text[Index] == TEXT('\\') && Index + 1 < Text.Len()) Index++;
+			Out.AppendChar(Text[Index]);
+		}
+		return false;
+	}
+
+	void AddOtherTags(const FString& OtherTags, TMap<FString, FString>& Fields)
+	{
+		FString Key, Value;
+		int32 Index = 0;
+		while (ReadQuoted(OtherTags, Index, Key))
+		{
+			SkipSpaces(OtherTags, Index);
+			if (!FStringView(OtherTags).Mid(Index, 2).Equals(TEXT("=>"))) return;
+			Index += 2;
+			if (!ReadQuoted(OtherTags, Index, Value)) return;
+			FString* Existing = Fields.Find(Key);
+			if (!Existing || Existing->IsEmpty()) Fields.Add(Key, Value);
+			SkipSpaces(OtherTags, Index);
+			if (Index < OtherTags.Len() && OtherTags[Index] == TEXT(',')) Index++;
+		}
+	}
+}
+
 TMap<FString, FString> GDALInterface::FieldsFromFeature(OGRFeature* Feature)
 {
 	TMap<FString, FString> Result;
+	FString OtherTags;
 
 	int n = Feature->GetFieldCount();
 
@@ -1069,9 +1111,11 @@ TMap<FString, FString> GDALInterface::FieldsFromFeature(OGRFeature* Feature)
 	{
 		FString Key = FString(Feature->GetFieldDefnRef(i)->GetNameRef());
 		FString Value = FString(UTF8_TO_TCHAR(Feature->GetFieldAsString(i)));
-		Result.Add(Key, Value);
+		if (Key == OtherTagsField) OtherTags = MoveTemp(Value);
+		else Result.Add(Key, Value);
 	}
 
+	AddOtherTags(OtherTags, Result);
 	return Result;
 }
 
@@ -2029,18 +2073,36 @@ TArray<FString> GDALInterface::GetFeatureIds(const TMap<FString, FString>& Field
 	return Ids;
 }
 
+namespace
+{
+	bool CommitFeatureIds(TSet<FString>& AlreadyHandledFeatures, TArray<FString>&& Ids, TArray<FString>* OutIds)
+	{
+		const bool bAlreadyHandled = Ids.ContainsByPredicate([&](const FString& Id) { return AlreadyHandledFeatures.Contains(Id); });
+		if (!bAlreadyHandled) AlreadyHandledFeatures.Append(Ids);
+		if (OutIds) *OutIds = MoveTemp(Ids);
+		return !bAlreadyHandled;
+	}
+}
+
 bool GDALInterface::AddFeature(TSet<FString> &AlreadyHandledFeatures, const TMap<FString, FString>& Fields, TArray<FString>* OutIds)
 {
-	TArray<FString> Ids = GetFeatureIds(Fields);
-	const bool bAlreadyHandled = Ids.ContainsByPredicate([&](const FString& Id) { return AlreadyHandledFeatures.Contains(Id); });
-	if (!bAlreadyHandled) AlreadyHandledFeatures.Append(Ids);
-	if (OutIds) *OutIds = MoveTemp(Ids);
-	return !bAlreadyHandled;
+	return CommitFeatureIds(AlreadyHandledFeatures, GetFeatureIds(Fields), OutIds);
 }
 
 bool GDALInterface::AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature *Feature)
 {
-	return Feature && AddFeature(AlreadyHandledFeatures, FieldsFromFeature(Feature));
+	if (!Feature) return false;
+	TArray<FString> Ids;
+	for (const char* Key : { "osm_id", "osm_way_id" })
+	{
+		const int FieldIdx = Feature->GetFieldIndex(Key);
+		if (FieldIdx >= 0 && Feature->IsFieldSetAndNotNull(FieldIdx))
+		{
+			const FString Id(UTF8_TO_TCHAR(Feature->GetFieldAsString(FieldIdx)));
+			if (!Id.IsEmpty()) Ids.Add(FString(UTF8_TO_TCHAR(Key)) + TEXT(":") + Id);
+		}
+	}
+	return CommitFeatureIds(AlreadyHandledFeatures, MoveTemp(Ids), nullptr);
 }
 
 bool GDALInterface::RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched, int Supersampling)
