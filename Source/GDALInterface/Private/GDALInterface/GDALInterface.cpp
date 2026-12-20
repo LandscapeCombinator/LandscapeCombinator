@@ -16,6 +16,7 @@
 #include "Misc/MessageDialog.h"
 #include "Misc/Guid.h"
 #include "Misc/ScopeExit.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Polygon2.h"
 
 #include "HAL/FileManager.h"
@@ -1151,90 +1152,6 @@ void GDALInterface::AddPointLists(OGRMultiLineString* MultiLineString, TArray<FP
 	}
 }
 
-TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326)
-{
-	TArray<FPointList> PointLists;
-	TMap<OGRLayer*, OGRCoordinateTransformation*> LayerTransforms;
-	TSet<OGRLayer*> FailedLayers;
-	if (bToWGS84)
-	{
-		for (int i = 0, n = Dataset->GetLayerCount(); i < n; i++)
-		{
-			OGRLayer* L = Dataset->GetLayer(i);
-			if (!L) continue;
-			OGRCoordinateTransformation* CT = nullptr;
-			if (!PrepareLayerForWGS84(L, Bounds4326, CT))
-			{
-				LCReporter::ShowError(FText::Format(LOCTEXT("GetPointListsNoCT", "Could not create a coordinate transformation from layer {0} to WGS84: {1}"), FText::AsNumber(i), FText::FromString(FString(CPLGetLastErrorMsg()))));
-				FailedLayers.Add(L);
-				continue;
-			}
-			if (CT) LayerTransforms.Add(L, CT);
-		}
-		Dataset->ResetReading();
-	}
-
-	OGRFeature *Feature;
-	OGRLayer *Layer;
-	Feature = Dataset->GetNextFeature(&Layer, nullptr, nullptr, nullptr);
-	int NumFeatures = 0;
-	while (Feature)
-	{
-		if (!FailedLayers.Contains(Layer) && AddFeature(AlreadyHandledFeatures, Feature))
-		{
-			NumFeatures += 1;
-
-			TMap<FString, FString> Fields = FieldsFromFeature(Feature);
-
-			OGRGeometry* Geometry = Feature->GetGeometryRef();
-			OGRCoordinateTransformation** LayerCT = LayerTransforms.Find(Layer);
-			if (!Geometry || (LayerCT && Geometry->transform(*LayerCT) != OGRERR_NONE)) {
-				OGRFeature::DestroyFeature(Feature);
-				Feature = Dataset->GetNextFeature(&Layer, nullptr, nullptr, nullptr);
-				continue;
-			}
-
-			OGRwkbGeometryType GeometryType = wkbFlatten(Geometry->getGeometryType());
-
-			if (GeometryType == wkbMultiPolygon)
-			{
-				AddPointLists(Geometry->toMultiPolygon(), PointLists, Fields);
-			}
-			else if (GeometryType == wkbPolygon)
-			{
-				AddPointLists(Geometry->toPolygon(), PointLists, Fields);
-			}
-			else if (GeometryType == wkbLineString)
-			{
-				AddPointList(Geometry->toLineString(), PointLists, Fields);
-			}
-			else if (GeometryType == wkbPoint)
-			{
-				if (bAddSinglePoints)
-				{
-					AddPointList(Geometry->toPoint(), PointLists, Fields);
-				}
-			}
-			else if (GeometryType == wkbMultiLineString)
-			{
-				AddPointLists(Geometry->toMultiLineString(), PointLists, Fields);
-			}
-			else
-			{
-				UE_LOG(LogGDALInterface, Warning, TEXT("Found an unsupported feature %d"), wkbFlatten(Geometry->getGeometryType()));
-			}
-		}
-		OGRFeature::DestroyFeature(Feature);
-		Feature = Dataset->GetNextFeature(&Layer, nullptr, nullptr, nullptr);
-	}
-
-	UE_LOG(LogGDALInterface, Log, TEXT("Explored %d features"), NumFeatures);
-	UE_LOG(LogGDALInterface, Log, TEXT("Found %d lists of points"), PointLists.Num());
-	for (auto& Pair : LayerTransforms) OGRCoordinateTransformation::DestroyCT(Pair.Value);
-
-	return PointLists;
-}
-
 namespace
 {
 	struct FGDALDatasetCloser
@@ -1250,6 +1167,119 @@ namespace
 	using FCoordinateTransformationPtr = TUniquePtr<OGRCoordinateTransformation, FCoordinateTransformationDestroyer>;
 	using FGDALDatasetPtr = TUniquePtr<GDALDataset, FGDALDatasetCloser>;
 
+	OGRPolygon MakeBoxPolygon(double MinX, double MaxX, double MinY, double MaxY)
+	{
+		OGRLinearRing Ring;
+		Ring.addPoint(MinX, MinY);
+		Ring.addPoint(MaxX, MinY);
+		Ring.addPoint(MaxX, MaxY);
+		Ring.addPoint(MinX, MaxY);
+		Ring.addPoint(MinX, MinY);
+		OGRPolygon Box;
+		Box.addRing(&Ring);
+		return Box;
+	}
+
+	template<typename PolygonVisitor>
+	void ForEachPolygon(const OGRGeometry* Geometry, PolygonVisitor&& Visit)
+	{
+		if (!Geometry) return;
+		const OGRwkbGeometryType Type = wkbFlatten(Geometry->getGeometryType());
+		if (Type == wkbPolygon) Visit(Geometry->toPolygon());
+		else if (Type == wkbMultiPolygon || Type == wkbGeometryCollection) for (const OGRGeometry* Sub : *Geometry->toGeometryCollection()) ForEachPolygon(Sub, Visit);
+	}
+
+	void AddPolygons(OGRMultiPolygon* Target, const OGRGeometry* Source)
+	{
+		ForEachPolygon(Source, [Target](const OGRPolygon* Polygon) { Target->addGeometry(Polygon); });
+	}
+
+	template<typename FeatureVisitor>
+	void ForEachFeatureGeometry(GDALDataset* Dataset, bool bToWGS84, const double* Bounds4326, FeatureVisitor&& Visit)
+	{
+		TMap<OGRLayer*, FCoordinateTransformationPtr> LayerTransforms;
+		TSet<OGRLayer*> FailedLayers;
+		if (bToWGS84)
+		{
+			for (int i = 0, n = Dataset->GetLayerCount(); i < n; i++)
+			{
+				OGRLayer* Layer = Dataset->GetLayer(i);
+				if (!Layer) continue;
+				OGRCoordinateTransformation* ToWGS84 = nullptr;
+				if (!GDALInterface::PrepareLayerForWGS84(Layer, Bounds4326, ToWGS84))
+				{
+					LCReporter::ShowError(FText::Format(LOCTEXT("LayerNoCT", "Could not create a coordinate transformation from layer {0} to WGS84: {1}"), FText::AsNumber(i), FText::FromString(FString(CPLGetLastErrorMsg()))));
+					FailedLayers.Add(Layer);
+					continue;
+				}
+				if (ToWGS84) LayerTransforms.Add(Layer, FCoordinateTransformationPtr(ToWGS84));
+			}
+			Dataset->ResetReading();
+		}
+
+		OGRLayer* Layer = nullptr;
+		while (OGRFeature* Feature = Dataset->GetNextFeature(&Layer, nullptr, nullptr, nullptr))
+		{
+			OGRGeometry* Geometry = Feature->GetGeometryRef();
+			const FCoordinateTransformationPtr* ToWGS84 = LayerTransforms.Find(Layer);
+			if (!FailedLayers.Contains(Layer) && Geometry && (!ToWGS84 || Geometry->transform(ToWGS84->Get()) == OGRERR_NONE))
+			{
+				Visit(Feature, Geometry);
+			}
+			OGRFeature::DestroyFeature(Feature);
+		}
+	}
+}
+
+TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326)
+{
+	TArray<FPointList> PointLists;
+	int NumFeatures = 0;
+	ForEachFeatureGeometry(Dataset, bToWGS84, Bounds4326, [&](OGRFeature* Feature, OGRGeometry* Geometry)
+	{
+		if (!AddFeature(AlreadyHandledFeatures, Feature)) return;
+		NumFeatures += 1;
+
+		TMap<FString, FString> Fields = FieldsFromFeature(Feature);
+		OGRwkbGeometryType GeometryType = wkbFlatten(Geometry->getGeometryType());
+
+		if (GeometryType == wkbMultiPolygon)
+		{
+			AddPointLists(Geometry->toMultiPolygon(), PointLists, Fields);
+		}
+		else if (GeometryType == wkbPolygon)
+		{
+			AddPointLists(Geometry->toPolygon(), PointLists, Fields);
+		}
+		else if (GeometryType == wkbLineString)
+		{
+			AddPointList(Geometry->toLineString(), PointLists, Fields);
+		}
+		else if (GeometryType == wkbPoint)
+		{
+			if (bAddSinglePoints)
+			{
+				AddPointList(Geometry->toPoint(), PointLists, Fields);
+			}
+		}
+		else if (GeometryType == wkbMultiLineString)
+		{
+			AddPointLists(Geometry->toMultiLineString(), PointLists, Fields);
+		}
+		else
+		{
+			UE_LOG(LogGDALInterface, Warning, TEXT("Found an unsupported feature %d"), GeometryType);
+		}
+	});
+
+	UE_LOG(LogGDALInterface, Log, TEXT("Explored %d features"), NumFeatures);
+	UE_LOG(LogGDALInterface, Log, TEXT("Found %d lists of points"), PointLists.Num());
+
+	return PointLists;
+}
+
+namespace
+{
 	GDALDataset* PolygonizeError(const FText& Message)
 	{
 		LCReporter::ShowError(FText::Format(
@@ -1470,20 +1500,25 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromFile(const FString &File)
 	return Dataset;
 }
 
-static bool HasOverpassRuntimeError(const FString& File)
+static bool IsOverpassError(const FString& File)
 {
 	TUniquePtr<FArchive> Reader(IFileManager::Get().CreateFileReader(*File));
-	if (!Reader) return false;
+	if (!Reader) return true;
 	const int64 Size = Reader->TotalSize();
+	TArray<ANSICHAR> Head;
+	Head.SetNumZeroed(FMath::Min<int64>(Size, 512) + 1);
+	Reader->Serialize(Head.GetData(), Head.Num() - 1);
+	if (FCStringAnsi::Stristr(Head.GetData(), "<html") || FCStringAnsi::Stristr(Head.GetData(), "<!doctype")) return true;
+
 	const int64 TailSize = FMath::Min<int64>(Size, 4096);
 	TArray<ANSICHAR> Tail;
 	Tail.SetNumZeroed(TailSize + 1);
 	Reader->Seek(Size - TailSize);
 	Reader->Serialize(Tail.GetData(), TailSize);
-	return FCStringAnsi::Strstr(Tail.GetData(), "runtime error") != nullptr;
+	return FCStringAnsi::Stristr(Tail.GetData(), "runtime error") != nullptr;
 }
 
-GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool bIsUserInitiated)
+static bool DownloadOverpassQuery(FString Query, bool bIsUserInitiated, FString& OutFile)
 {
 	UE_LOG(LogGDALInterface, Log, TEXT("Loading dataset from Overpass query: '%s'"), *Query);
 	UE_LOG(LogGDALInterface, Log, TEXT("Decoded URL: '%s'"), *(FGenericPlatformHttp::UrlDecode(Query)));
@@ -1491,16 +1526,16 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool b
 	FString LandscapeCombinatorDir = FPaths::Combine(IntermediateDir, "LandscapeCombinator");
 	FString DownloadDir = FPaths::Combine(LandscapeCombinatorDir, "Download");
 	uint32 Hash = FTextLocalizationResource::HashString(Query);
-	FString XmlFilePath = FPaths::Combine(DownloadDir, FString::Format(TEXT("overpass_query_{0}.xml"), { Hash }));
+	OutFile = FPaths::Combine(DownloadDir, FString::Format(TEXT("overpass_query_{0}.xml"), { Hash }));
 
-	const bool bDownloaded = Download::SynchronousFromURL(Query.Replace(TEXT(" "), TEXT("+")), XmlFilePath);
-	const bool bRuntimeError = bDownloaded && HasOverpassRuntimeError(XmlFilePath);
-	if (!bDownloaded || bRuntimeError)
+	const bool bDownloaded = Download::SynchronousFromURL(Query.Replace(TEXT(" "), TEXT("+")), OutFile);
+	const bool bOverpassError = bDownloaded && IsOverpassError(OutFile);
+	if (!bDownloaded || bOverpassError)
 	{
-		if (bRuntimeError)
+		if (bOverpassError)
 		{
-			UE_LOG(LogGDALInterface, Warning, TEXT("Overpass returned a runtime error (incomplete result), deleting '%s'"), *XmlFilePath);
-			IFileManager::Get().Delete(*XmlFilePath);
+			UE_LOG(LogGDALInterface, Warning, TEXT("Overpass returned an error page or an incomplete result, deleting '%s'"), *OutFile);
+			IFileManager::Get().Delete(*OutFile);
 		}
 		if (bIsUserInitiated)
 		{
@@ -1509,12 +1544,222 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool b
 				FText::FromString(Query)
 			));
 		}
-		return nullptr;
+		return false;
 	}
+	return true;
+}
+
+GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool bIsUserInitiated)
+{
+	FString XmlFilePath;
+	if (!DownloadOverpassQuery(Query, bIsUserInitiated, XmlFilePath)) return nullptr;
 
 	GDALDataset* Dataset = LoadGDALVectorDatasetFromFile(XmlFilePath);
 	if (!Dataset) IFileManager::Get().Delete(*XmlFilePath);
 	return Dataset;
+}
+
+TSharedPtr<OGRMultiPolygon> GDALInterface::LoadPolygonsWGS84(const FString& Source, bool bOverpassQuery, bool bIsUserInitiated)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::LoadPolygonsWGS84");
+	FGDALDatasetPtr Dataset(bOverpassQuery ? LoadGDALVectorDatasetFromQuery(Source, bIsUserInitiated) : LoadGDALVectorDatasetFromFile(Source));
+	if (!Dataset) return nullptr;
+
+	TSharedPtr<OGRMultiPolygon> Polygons(
+		static_cast<OGRMultiPolygon*>(OGRGeometryFactory::createGeometry(wkbMultiPolygon)),
+		[](OGRMultiPolygon* Geometry) { OGRGeometryFactory::destroyGeometry(Geometry); }
+	);
+	const bool bIsOSM = Dataset->GetDriverName() && FCStringAnsi::Stricmp(Dataset->GetDriverName(), "OSM") == 0;
+	if (OGRLayer* MultiPolygonsLayer = bIsOSM ? Dataset->GetLayerByName("multipolygons") : nullptr)
+	{
+		MultiPolygonsLayer->ResetReading();
+		while (OGRFeature* Feature = MultiPolygonsLayer->GetNextFeature())
+		{
+			AddPolygons(Polygons.Get(), Feature->GetGeometryRef());
+			OGRFeature::DestroyFeature(Feature);
+		}
+	}
+	if (Polygons->IsEmpty())
+	{
+		ForEachFeatureGeometry(Dataset.Get(), !bIsOSM, nullptr, [&Polygons](OGRFeature*, OGRGeometry* Geometry)
+		{
+			AddPolygons(Polygons.Get(), Geometry);
+		});
+	}
+
+	if (Polygons->IsEmpty())
+	{
+		UE_LOG(LogGDALInterface, Warning, TEXT("No polygons in '%s'"), *Source);
+		return nullptr;
+	}
+	UE_LOG(LogGDALInterface, Log, TEXT("Loaded %d polygons from '%s'"), Polygons->getNumGeometries(), *Source);
+	return Polygons;
+}
+
+bool GDALInterface::IntersectsBoxWGS84(OGRGeometry* PolygonsWGS84, double West, double East, double South, double North)
+{
+	if (!PolygonsWGS84 || West >= East || South >= North) return false;
+
+	OGREnvelope BoxEnv;
+	BoxEnv.MinX = West; BoxEnv.MaxX = East; BoxEnv.MinY = South; BoxEnv.MaxY = North;
+
+	OGREnvelope Envelope;
+	PolygonsWGS84->getEnvelope(&Envelope);
+	if (!BoxEnv.Intersects(Envelope)) return false;
+
+	OGRMultiPolygon Overlapping;
+	ForEachPolygon(PolygonsWGS84, [&](const OGRPolygon* Sub)
+	{
+		OGREnvelope SubEnv;
+		Sub->getEnvelope(&SubEnv);
+		if (BoxEnv.Intersects(SubEnv)) Overlapping.addGeometry(Sub);
+	});
+	if (Overlapping.IsEmpty()) return false;
+
+	constexpr int Resolution = 16;
+	TArray<uint8> Mask;
+	if (!RasterizeGeometryMask(&Overlapping, West, East, South, North, Resolution, Resolution, Mask, true)) return true;
+	return Mask.ContainsByPredicate([](uint8 Value) { return Value != 0; });
+}
+
+bool GDALInterface::MaskOutsidePolygons(const FString& SourceFile, const FString& TargetFile, OGRGeometry* PolygonsWGS84, bool& bOutFullyInside)
+{
+	bOutFullyInside = false;
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::MaskOutsidePolygons");
+	FGDALDatasetPtr Source((GDALDataset*) GDALOpen(TCHAR_TO_UTF8(*SourceFile), GA_ReadOnly));
+	if (!Source || !PolygonsWGS84)
+	{
+		UE_LOG(LogGDALInterface, Error, TEXT("Could not open '%s' to mask it"), *SourceFile);
+		return false;
+	}
+
+	double GeoTransform[6];
+	const bool bNorthUp = Source->GetGeoTransform(GeoTransform) == CE_None && GeoTransform[1] > 0 && GeoTransform[2] == 0 && GeoTransform[4] == 0 && GeoTransform[5] < 0;
+	const int Width = Source->GetRasterXSize();
+	const int Height = Source->GetRasterYSize();
+	const int NumBands = Source->GetRasterCount();
+	const bool bIsPaletted = NumBands == 1 && Source->GetRasterBand(1)->GetColorInterpretation() == GCI_PaletteIndex;
+	const bool bHasAlpha = NumBands > 0 && Source->GetRasterBand(NumBands)->GetColorInterpretation() == GCI_AlphaBand;
+	const GDALDataType FirstBandType = NumBands > 0 ? Source->GetRasterBand(1)->GetRasterDataType() : GDT_Unknown;
+	int bHasSrcNoData = 0;
+	const double SrcNoData = NumBands > 0 ? Source->GetRasterBand(1)->GetNoDataValue(&bHasSrcNoData) : 0.0;
+	const FString TargetExt = FPaths::GetExtension(TargetFile).ToLower();
+	const bool bTargetSupportsFloat = TargetExt.IsEmpty() || TargetExt == TEXT("tif") || TargetExt == TEXT("tiff");
+	const bool bMaskAsNoData = NumBands == 1 && !bIsPaletted && FirstBandType != GDT_Byte && (bHasSrcNoData || bTargetSupportsFloat);
+	const bool bHasSRS = Source->GetSpatialRef() != nullptr;
+	OGRSpatialReference SRS;
+	if (bHasSRS) SRS = *Source->GetSpatialRef();
+	Source.Reset();
+
+	if (!bNorthUp || !bHasSRS || NumBands == 0)
+	{
+		UE_LOG(LogGDALInterface, Error, TEXT("Cannot mask '%s': it needs a north-up georeference and a CRS"), *SourceFile);
+		return false;
+	}
+
+	const double MinX = GeoTransform[0], MaxX = GeoTransform[0] + GeoTransform[1] * Width;
+	const double MaxY = GeoTransform[3], MinY = GeoTransform[3] + GeoTransform[5] * Height;
+
+	OGRSpatialReference WGS84;
+	WGS84.importFromEPSG(4326);
+	WGS84.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+	SRS.SetAxisMappingStrategy(OAMS_TRADITIONAL_GIS_ORDER);
+	FCoordinateTransformationPtr ToWGS84(OGRCreateCoordinateTransformation(&SRS, &WGS84));
+	FCoordinateTransformationPtr FromWGS84(OGRCreateCoordinateTransformation(&WGS84, &SRS));
+	if (!FromWGS84)
+	{
+		UE_LOG(LogGDALInterface, Error, TEXT("Could not create coordinate transformation to mask '%s'"), *SourceFile);
+		return false;
+	}
+
+	OGRPolygon RasterBox = MakeBoxPolygon(MinX, MaxX, MinY, MaxY);
+	RasterBox.segmentize(FMath::Min(MaxX - MinX, MaxY - MinY) * 0.25);
+	OGREnvelope BoxEnv;
+	const bool bHasBox = ToWGS84 && RasterBox.transform(ToWGS84.Get()) == OGRERR_NONE;
+	if (bHasBox) RasterBox.getEnvelope(&BoxEnv);
+	OGRMultiPolygon LocalPolygons;
+	ForEachPolygon(PolygonsWGS84, [&](const OGRPolygon* Sub)
+	{
+		if (!bHasBox) { LocalPolygons.addGeometry(Sub); return; }
+		OGREnvelope Env;
+		Sub->getEnvelope(&Env);
+		if (BoxEnv.Intersects(Env)) LocalPolygons.addGeometry(Sub);
+	});
+
+	const int64 PixelCount = (int64) Width * Height;
+	TArray<uint8> Mask;
+	if (LocalPolygons.IsEmpty())
+	{
+		Mask.Init(0, PixelCount);
+	}
+	else if (LocalPolygons.transform(FromWGS84.Get()) != OGRERR_NONE || !RasterizeGeometryMask(&LocalPolygons, MinX, MaxX, MinY, MaxY, Width, Height, Mask, false))
+	{
+		UE_LOG(LogGDALInterface, Error, TEXT("Could not rasterize the mask of '%s'"), *SourceFile);
+		return false;
+	}
+
+	bOutFullyInside = !Mask.Contains(0);
+	if (bOutFullyInside) return true;
+
+	TArray<FString> Args;
+	if (bMaskAsNoData)
+	{
+		if (!bHasSrcNoData && !GDALDataTypeIsFloating(FirstBandType))
+		{
+			Args.Append({ TEXT("-ot"), TEXT("Float32") });
+		}
+	}
+	else
+	{
+		if (bIsPaletted)
+		{
+			Args.Append({ TEXT("-expand"), TEXT("rgba") });
+		}
+		else if (!bHasAlpha)
+		{
+			for (int Band = 1; Band <= NumBands; Band++) Args.Append({ TEXT("-b"), FString::FromInt(Band) });
+			Args.Append({ TEXT("-b"), TEXT("mask"), FString::Printf(TEXT("-colorinterp_%d"), NumBands + 1), TEXT("alpha") });
+		}
+	}
+	if (!Translate(SourceFile, TargetFile, Args)) return false;
+
+	FGDALDatasetPtr Target((GDALDataset*) GDALOpen(TCHAR_TO_UTF8(*TargetFile), GA_Update));
+	if (!Target)
+	{
+		UE_LOG(LogGDALInterface, Error, TEXT("Could not open '%s' to write its mask"), *TargetFile);
+		return false;
+	}
+
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GDALInterface::MaskOutsidePolygons::WriteAlpha");
+	auto ApplyMask = [&](GDALRasterBand* Band, auto MaskedValue, GDALDataType IOType)
+	{
+		using T = decltype(MaskedValue);
+		TArray<T> Buffer;
+		Buffer.SetNumUninitialized(PixelCount);
+		if (Band->RasterIO(GF_Read, 0, 0, Width, Height, Buffer.GetData(), Width, Height, IOType, 0, 0) != CE_None) return false;
+		for (int64 i = 0; i < PixelCount; ++i)
+		{
+			if (!Mask[i]) Buffer[i] = MaskedValue;
+		}
+		return Band->RasterIO(GF_Write, 0, 0, Width, Height, Buffer.GetData(), Width, Height, IOType, 0, 0) == CE_None;
+	};
+
+	if (bMaskAsNoData)
+	{
+		GDALRasterBand* Band = Target->GetRasterBand(1);
+		const double NoDataVal = bHasSrcNoData ? SrcNoData : static_cast<double>(NAN);
+		Band->SetNoDataValue(NoDataVal);
+		const bool bOk = ApplyMask(Band, NoDataVal, GDT_Float64);
+		if (!bOk) UE_LOG(LogGDALInterface, Error, TEXT("Could not write NoData mask of '%s'"), *TargetFile);
+		return bOk;
+	}
+
+	GDALRasterBand* Alpha = Target->GetRasterBand(Target->GetRasterCount());
+	const bool bOk = Alpha->GetRasterDataType() == GDT_Byte
+		? ApplyMask(Alpha, uint8(0), GDT_Byte)
+		: ApplyMask(Alpha, 0.0, GDT_Float64);
+	if (!bOk) UE_LOG(LogGDALInterface, Error, TEXT("Could not write the alpha band of '%s'"), *TargetFile);
+	return bOk;
 }
 
 bool GDALInterface::ExportMesh(const FDynamicMesh3 &Mesh, const FString &File)
@@ -1741,18 +1986,9 @@ bool GDALInterface::PrepareLayerForWGS84(OGRLayer* Layer, const double* Bounds43
 	if (!Bounds4326) return true;
 
 	const double South = Bounds4326[0], West = Bounds4326[1], North = Bounds4326[2], East = Bounds4326[3];
-	OGRLinearRing Ring;
-	Ring.addPoint(West, South);
-	Ring.addPoint(East, South);
-	Ring.addPoint(East, North);
-	Ring.addPoint(West, North);
-	Ring.closeRings();
-	OGRPolygon Box;
-	Box.addRing(&Ring);
-	OGRCoordinateTransformation* FromWGS84 = LayerSRS ? OGRCreateCoordinateTransformation(&WGS84, LayerSRS) : nullptr;
-	const bool bBoxOk = !LayerSRS || (FromWGS84 && Box.transform(FromWGS84) == OGRERR_NONE);
-	OGRCoordinateTransformation::DestroyCT(FromWGS84);
-	if (!bBoxOk)
+	OGRPolygon Box = MakeBoxPolygon(West, East, South, North);
+	FCoordinateTransformationPtr FromWGS84(LayerSRS ? OGRCreateCoordinateTransformation(&WGS84, LayerSRS) : nullptr);
+	if (LayerSRS && (!FromWGS84 || Box.transform(FromWGS84.Get()) != OGRERR_NONE))
 	{
 		UE_LOG(LogGDALInterface, Warning, TEXT("Could not transform the crop box to the CRS of layer %s, importing the layer without cropping"), UTF8_TO_TCHAR(Layer->GetName()));
 		return true;
@@ -1788,16 +2024,18 @@ bool GDALInterface::AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature
 	return true;
 }
 
-bool GDALInterface::RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched)
+bool GDALInterface::RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched, int Supersampling)
 {
-	if (!Geometry || Width <= 0 || Height <= 0 || MaxX <= MinX || MaxY <= MinY) return false;
+	if (!Geometry || Width <= 0 || Height <= 0 || MaxX <= MinX || MaxY <= MinY || Supersampling < 1) return false;
 
+	const int RasterWidth = Width * Supersampling;
+	const int RasterHeight = Height * Supersampling;
 	GDALDriver* Driver = GetGDALDriverManager()->GetDriverByName("MEM");
 	if (!Driver) return false;
-	GDALDataset* Mem = Driver->Create("", Width, Height, 1, GDT_Byte, nullptr);
+	GDALDataset* Mem = Driver->Create("", RasterWidth, RasterHeight, 1, GDT_Byte, nullptr);
 	if (!Mem) return false;
 
-	double GeoTransform[6] = { MinX, (MaxX - MinX) / Width, 0, MaxY, 0, -(MaxY - MinY) / Height };
+	double GeoTransform[6] = { MinX, (MaxX - MinX) / RasterWidth, 0, MaxY, 0, -(MaxY - MinY) / RasterHeight };
 	Mem->SetGeoTransform(GeoTransform);
 
 	int Band = 1;
@@ -1810,7 +2048,10 @@ bool GDALInterface::RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, do
 	if (Err != CE_None) { GDALClose(Mem); return false; }
 
 	OutMask.SetNumUninitialized((int64) Width * Height);
-	bool bReadOk = Mem->GetRasterBand(1)->RasterIO(GF_Read, 0, 0, Width, Height, OutMask.GetData(), Width, Height, GDT_Byte, 0, 0) == CE_None;
+	GDALRasterIOExtraArg ExtraArg;
+	INIT_RASTERIO_EXTRA_ARG(ExtraArg);
+	ExtraArg.eResampleAlg = GRIORA_Average;
+	bool bReadOk = Mem->GetRasterBand(1)->RasterIO(GF_Read, 0, 0, RasterWidth, RasterHeight, OutMask.GetData(), Width, Height, GDT_Byte, 0, 0, &ExtraArg) == CE_None;
 	GDALClose(Mem);
 	if (!bReadOk)
 	{

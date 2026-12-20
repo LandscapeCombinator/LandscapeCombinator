@@ -89,6 +89,10 @@ public:
 	static GDALDataset* LoadGDALVectorDatasetFromFile(const FString &File);
 	static GDALDataset* LoadGDALVectorDatasetFromQuery(FString Query, bool bIsUserInitiated);
 
+	static TSharedPtr<OGRMultiPolygon> LoadPolygonsWGS84(const FString& Source, bool bOverpassQuery = false, bool bIsUserInitiated = true);
+	static bool IntersectsBoxWGS84(OGRGeometry* PolygonsWGS84, double West, double East, double South, double North);
+	static bool MaskOutsidePolygons(const FString& SourceFile, const FString& TargetFile, OGRGeometry* PolygonsWGS84, bool& bOutFullyInside);
+
 	static bool ExportMesh(const FDynamicMesh3 &Mesh, const FString &File);
 	static bool ExportPolygons(const TArray<TArray<FVector>> &PointLists, const FString &File);
 	static bool WriteHeightmapDataToTIF(const FString& File, int32 SizeX, int32 SizeY, uint16* HeightmapData);
@@ -100,7 +104,7 @@ public:
 	static bool PrepareLayerForWGS84(OGRLayer* Layer, const double* Bounds4326, OGRCoordinateTransformation*& OutToWGS84);
 
 	static bool RasterizeGeometry(OGRGeometry* Geometry, int Resolution, TArray<FColor>& OutColors, int& OutWidth, int& OutHeight, FColor BurnColor);
-	static bool RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched);
+	static bool RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched, int Supersampling = 1);
 };
 
 #undef LOCTEXT_NAMESPACE
