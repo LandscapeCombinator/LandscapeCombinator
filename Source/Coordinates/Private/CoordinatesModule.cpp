@@ -8,7 +8,6 @@
 #if WITH_EDITOR && !UE_VERSION_OLDER_THAN(5, 6, 0)
 #include "Coordinates/LevelCoordinates.h"
 #include "ToolMenus.h"
-#include "EngineUtils.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FCoordinatesModule"
@@ -17,9 +16,12 @@
 static ALevelCoordinates* FindLevelCoordinates()
 {
 	UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
-	if (!World) return nullptr;
-	for (TActorIterator<ALevelCoordinates> It(World); It; ++It) return *It;
-	return nullptr;
+	ALevelCoordinates* Result = nullptr;
+	ALevelCoordinates::ForEachInWorld(World, [&](ALevelCoordinates* Body)
+	{
+		if (!Result) Result = Body;
+	});
+	return Result;
 }
 #endif
 

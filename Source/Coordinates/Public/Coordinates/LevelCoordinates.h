@@ -74,6 +74,7 @@ public:
 
 	bool IsNearestSphereBody(const FVector& Location) const;
 
+	static void ForEachInWorld(const UWorld* World, TFunctionRef<void(ALevelCoordinates*)> Visitor);
 	static ALevelCoordinates* FindNearestSphereBody(const UWorld* World, const FVector& Location, bool bViewportNavigationOnly = false);
 	static FVector UpAt(const UWorld* World, const FVector& Location);
 	virtual void BeginDestroy() override;

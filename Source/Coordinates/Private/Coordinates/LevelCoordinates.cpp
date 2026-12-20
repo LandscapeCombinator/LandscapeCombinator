@@ -35,8 +35,10 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h" 
+#include "Engine/Level.h"
 #include "Engine/World.h"
-#include "Kismet/GameplayStatics.h" 
+#include "UObject/UObjectHash.h"
+#include "UObject/GarbageCollection.h"
 #include "Stats/Stats.h"
 #include "Internationalization/TextLocalizationResource.h"
 #include "Misc/Paths.h"
@@ -105,55 +107,94 @@ TObjectPtr<UGlobalCoordinates> ALevelCoordinates::GetGlobalCoordinates(TWeakObje
 	return GetGlobalCoordinatesImpl(World, nullptr, bShowDialog);
 }
 
+void ALevelCoordinates::ForEachInWorld(const UWorld* World, TFunctionRef<void(ALevelCoordinates*)> Visitor)
+{
+	if (!World) return;
+	FGCScopeGuard GCGuard;
+	if (!IsValid(World)) return;
+
+	TArray<ALevelCoordinates*, TInlineAllocator<4>> Bodies;
+	ForEachObjectOfClass(ALevelCoordinates::StaticClass(), [&](UObject* Obj)
+	{
+		ALevelCoordinates* Body = static_cast<ALevelCoordinates*>(Obj);
+		if (!IsValid(Body) || Body->IsTemplate() || Body->IsActorBeingDestroyed()) return;
+		const ULevel* Level = Body->GetLevel();
+		if (Level && Level->OwningWorld == World
+			&& (!World->IsInitialized() || (Level->bIsVisible && !Level->bIsBeingRemoved) || Level->bIsAssociatingLevel || Level->bIsDisassociatingLevel))
+		{
+			Bodies.Add(Body);
+		}
+	}, true, RF_ClassDefaultObject, EInternalObjectFlags::Garbage);
+
+	for (ALevelCoordinates* Body : Bodies) Visitor(Body);
+}
+
 TObjectPtr<UGlobalCoordinates> ALevelCoordinates::GetGlobalCoordinatesFor(const AActor* Context, bool bShowDialog)
 {
-	if (!IsValid(Context)) return nullptr;
-	return GetGlobalCoordinatesImpl(Context->GetWorld(), Context, bShowDialog);
+	TWeakObjectPtr<UWorld> World;
+	TWeakObjectPtr<const AActor> WeakContext;
+	{
+		FGCScopeGuard GCGuard;
+		if (!IsValid(Context)) return nullptr;
+		World = Context->GetWorld();
+		WeakContext = Context;
+	}
+	return GetGlobalCoordinatesImpl(World, WeakContext, bShowDialog);
 }
 
 TObjectPtr<UGlobalCoordinates> ALevelCoordinates::GetGlobalCoordinatesImpl(TWeakObjectPtr<UWorld> World, TWeakObjectPtr<const AActor> Context, bool bShowDialog)
 {
-	TWeakObjectPtr<ALevelCoordinates> Bound;
-	TArray<TWeakObjectPtr<AActor>> LevelCoordinatesCandidates0;
-
-	if (!Concurrency::RunOnGameThreadAndWait([World, Context, &Bound, &LevelCoordinatesCandidates0]()
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("LevelCoordinates::GetGlobalCoordinates");
+	TArray<TWeakObjectPtr<UGlobalCoordinates>, TInlineAllocator<4>> Visible;
+	int32 Total = 0;
+	bool bHasContext = false;
 	{
-		if (!World.IsValid()) return false;
+		FGCScopeGuard GCGuard;
+		UWorld* WorldPtr = World.Get();
+		if (!IsValid(WorldPtr)) return nullptr;
 
-		// An explicitly bound body wins, even if hidden.
-		if (Context.IsValid()) Bound = ALevelCoordinates::GetBoundBody(Context.Get());
-
-		TArray<AActor*> All;
-		UGameplayStatics::GetAllActorsOfClass(World.Get(), ALevelCoordinates::StaticClass(), All);
-
-		for (AActor* Actor : All)
+		if (IsInGameThread() && Context.IsValid())
 		{
-			if (IsValid(Actor) && !Actor->IsHidden())
-				LevelCoordinatesCandidates0.Add(Actor);
+			if (ALevelCoordinates* Body = GetBoundBody(Context.Get()); Body && IsValid(Body->GlobalCoordinates)) return Body->GlobalCoordinates;
 		}
-		return true;
-	}))
-	{
-		return nullptr;
+		bHasContext = !IsInGameThread() && Context.IsValid();
+
+		ForEachInWorld(WorldPtr, [&](ALevelCoordinates* Body)
+		{
+			Total++;
+			if (!Body->IsHidden() && IsValid(Body->GlobalCoordinates)) Visible.Add(Body->GlobalCoordinates);
+		});
+		if (Total == 1 && Visible.Num() == 1) return Visible[0].Get();
 	}
 
-	if (Bound.IsValid()) return Bound->GlobalCoordinates;
+	if (bHasContext)
+	{
+		TWeakObjectPtr<UGlobalCoordinates> Bound;
+		if (!Concurrency::RunOnGameThreadAndWait([Context, &Bound]()
+		{
+			if (ALevelCoordinates* Body = Context.IsValid() ? GetBoundBody(Context.Get()) : nullptr) Bound = Body->GlobalCoordinates;
+			return true;
+		}))
+		{
+			return nullptr;
+		}
+		FGCScopeGuard GCGuard;
+		if (UGlobalCoordinates* Resolved = Bound.Get()) return Resolved;
+	}
 
-	TArray<TWeakObjectPtr<AActor>> LevelCoordinatesCandidates = LevelCoordinatesCandidates0
-		.FilterByPredicate([](const TWeakObjectPtr<AActor>& Actor) { return Actor.IsValid(); });
-
-	if (LevelCoordinatesCandidates.Num() == 0)
+	if (Visible.Num() == 0)
 	{
 		if (bShowDialog) LCReporter::ShowError(LOCTEXT("NoLevelCoordinates", "Could not find a visible Level Coordinates actor in the level. Please add one, or unhide the existing one."));
 		return nullptr;
 	}
-	if (LevelCoordinatesCandidates.Num() > 1)
+	if (Visible.Num() > 1)
 	{
 		if (bShowDialog) LCReporter::ShowError(LOCTEXT("MoreThanOneLevelCoordinates", "Found more than one visible Level Coordinates actor in the level. Please add an LC Body Binding component to the actor you are using, or keep only one visible."));
 		return nullptr;
 	}
 
-	return Cast<ALevelCoordinates>(LevelCoordinatesCandidates[0].Get())->GlobalCoordinates;
+	FGCScopeGuard GCGuard;
+	return Visible[0].Get();
 }
 
 
@@ -464,17 +505,16 @@ ALevelCoordinates* ALevelCoordinates::FindNearestSphereBody(const UWorld* World,
 	if (!World) return nullptr;
 	ALevelCoordinates* Nearest = nullptr;
 	double BestDist = DBL_MAX;
-	for (TActorIterator<ALevelCoordinates> It(World); It; ++It)
+	ForEachInWorld(World, [&](ALevelCoordinates* Candidate)
 	{
-		ALevelCoordinates* Candidate = *It;
-		if (!IsValid(Candidate) || Candidate->IsHidden() || (bViewportNavigationOnly && !Candidate->bSphereViewportNavigation) || !UGlobalCoordinates::IsSphere(Candidate->GlobalCoordinates)) continue;
+		if (Candidate->IsHidden() || (bViewportNavigationOnly && !Candidate->bSphereViewportNavigation) || !UGlobalCoordinates::IsSphere(Candidate->GlobalCoordinates)) return;
 		const double Dist = FMath::Abs((Location - Candidate->GlobalCoordinates->SphereCenter()).Size() - Candidate->GlobalCoordinates->BodyRadiusCm);
 		if (Dist < BestDist)
 		{
 			BestDist = Dist;
 			Nearest = Candidate;
 		}
-	}
+	});
 	return Nearest;
 }
 

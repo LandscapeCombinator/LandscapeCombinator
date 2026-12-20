@@ -5,7 +5,6 @@
 #include "Coordinates/GlobalCoordinates.h"
 #include "Coordinates/LevelCoordinates.h"
 
-#include "EngineUtils.h"
 #include "Chaos/SimCallbackObject.h"
 #include "Physics/Experimental/PhysScene_Chaos.h"
 #include "PBDRigidsSolver.h"
@@ -103,13 +102,13 @@ void ULCSphereGravitySubsystem::Tick(float DeltaTime)
 void ULCSphereGravitySubsystem::PushInput(UWorld& World, bool bForce)
 {
 	CurrentSpheres.Reset();
-	for (TActorIterator<ALevelCoordinates> It(&World); It; ++It)
+	ALevelCoordinates::ForEachInWorld(&World, [this](ALevelCoordinates* Body)
 	{
-		if (IsValid(*It) && !It->IsHidden() && UGlobalCoordinates::IsSphere(It->GlobalCoordinates))
+		if (!Body->IsHidden() && UGlobalCoordinates::IsSphere(Body->GlobalCoordinates))
 		{
-			CurrentSpheres.Emplace(It->GlobalCoordinates->SphereCenter(), It->GlobalCoordinates->BodyRadiusCm);
+			CurrentSpheres.Emplace(Body->GlobalCoordinates->SphereCenter(), Body->GlobalCoordinates->BodyRadiusCm);
 		}
-	}
+	});
 	const double GravityZ = World.GetGravityZ();
 	if (!bForce && CurrentSpheres == LastSpheres && GravityZ == LastGravityZ) return;
 	LastSpheres = CurrentSpheres;
