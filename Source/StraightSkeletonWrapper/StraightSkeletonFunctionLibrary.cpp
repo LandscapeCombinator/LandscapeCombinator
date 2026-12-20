@@ -1,3 +1,5 @@
+// Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
+
 #include "StraightSkeletonFunctionLibrary.h"
 // #include "../ThirdParty/StraightSkeleton/StraightSkeleton/Vector2d.h"
 #include "../ThirdParty/StraightSkeleton/StraightSkeleton/SkeletonBuilder.h"

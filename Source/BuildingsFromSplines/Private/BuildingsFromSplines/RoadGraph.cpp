@@ -1,3 +1,5 @@
+// Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
+
 #include "BuildingsFromSplines/RoadGraph.h"
 #include "BuildingsFromSplines/LogBuildingsFromSplines.h"
 

@@ -1,3 +1,5 @@
+// Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
+
 #if WITH_EDITOR
 
 #include "LandscapeCombinator/GeneratorWrapper.h"
