@@ -799,16 +799,24 @@ USplineMeshComponent* ARoadsFromSplines::SpawnSplineMeshComponent(const FEdgeSpl
 	{
 		MeshComponent->BodySetup = NewObject<UBodySetup>(MeshComponent);
 	}
+
+	const float Tiling = DefaultMeshLength > KINDA_SMALL_NUMBER
+		? (Points.TilingLength != 0.0 ? Points.TilingLength : FVector::Dist(Points.StartLocal, Points.EndLocal)) / DefaultMeshLength
+		: 0.0f;
+
+	if (DefaultMeshLength > KINDA_SMALL_NUMBER && bUseCustomPrimitiveData)
+	{
+		if (UVTilingPrimitiveDataIndex >= 0) MeshComponent->SetDefaultCustomPrimitiveDataFloat(UVTilingPrimitiveDataIndex, Tiling);
+		if (TilingOffsetPrimitiveDataIndex >= 0) MeshComponent->SetDefaultCustomPrimitiveDataFloat(TilingOffsetPrimitiveDataIndex, Points.TilingOffset);
+	}
+
 	MeshComponent->MarkRenderStateDirty();
 	MeshComponent->CreationMethod = EComponentCreationMethod::Instance;
 	MeshComponent->RegisterComponent();
 	AddInstanceComponent(MeshComponent);
 	
-	if (DefaultMeshLength > KINDA_SMALL_NUMBER)
+	if (DefaultMeshLength > KINDA_SMALL_NUMBER && !bUseCustomPrimitiveData)
 	{
-		const float EdgeLength = Points.TilingLength != 0.0 ? Points.TilingLength : FVector::Dist(Points.StartLocal, Points.EndLocal);
-		const float Tiling = EdgeLength / DefaultMeshLength;
-
 		if (UMaterialInstanceDynamic* DynMaterial = MeshComponent->CreateAndSetMaterialInstanceDynamic(0))
 		{
 			auto SetEverywhere = [&](FName ParamName, float Value)

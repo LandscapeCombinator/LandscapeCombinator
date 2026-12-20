@@ -92,28 +92,43 @@ public:
 	)
 	double ZOffset = 0;
 
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
+		meta = (DisplayPriority = "6")
+	)
+	bool bUseCustomPrimitiveData = true;
+
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
+		meta = (EditCondition = "bUseCustomPrimitiveData", EditConditionHides, ClampMin = "-1", ClampMax = "35", DisplayPriority = "7")
+	)
+	int32 UVTilingPrimitiveDataIndex = 2;
+
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
+		meta = (EditCondition = "bUseCustomPrimitiveData", EditConditionHides, ClampMin = "-1", ClampMax = "35", DisplayPriority = "8")
+	)
+	int32 TilingOffsetPrimitiveDataIndex = 4;
+
 	/* Name of a scalar material parameter that multiplies UV tiling along the road,
 		so dashes/markings stay evenly spaced even when a segment stretches or compresses.
 		Leave "None" to disable. */
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
-		meta = (DisplayPriority = "6")
+		meta = (EditCondition = "!bUseCustomPrimitiveData", EditConditionHides, DisplayPriority = "9")
 	)
 	FName UVTilingParameterName = "TilingY";
 
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
-		meta = (DisplayPriority = "7")
+		meta = (EditCondition = "!bUseCustomPrimitiveData", EditConditionHides, DisplayPriority = "10")
 	)
 	FName TilingOffsetParameterName = "TilingOffsetY";
 
 	/* Get the default tiling */
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
-		meta = (DisplayPriority = "8")
+		meta = (DisplayPriority = "11")
 	)
 	double DefaultRoadMeshLength = 800.0;
 
 	/* Get the default tiling */
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Meshes",
-		meta = (DisplayPriority = "9")
+		meta = (DisplayPriority = "12")
 	)
 	double DefaultIntersectionMeshLength = 800.0;
 
