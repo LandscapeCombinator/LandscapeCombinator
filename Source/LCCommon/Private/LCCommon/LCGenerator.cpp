@@ -62,14 +62,49 @@ static TArray<FTile> GetTilesAround(const FTile& Center, int Distance, bool bGeo
 static double GetGroundAltitudeCm(const ULCPositionBasedGeneration* PBG, const FLCGenerationPosition& Position)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("GetGroundAltitudeCm");
-	const double RayHalfLengthCm = 10000000.0;
+	UWorld* World = PBG->GetWorld();
+	if (!IsValid(World)) return 0;
 	UGlobalCoordinates* GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(PBG->GetOwner(), false);
 	if (!UGlobalCoordinates::IsSphere(GlobalCoordinates)) return 0;
-	const FVector Surface = GlobalCoordinates->ToWorld(Position.Longitude, Position.Latitude);
+
+	struct FFrameEntry
+	{
+		TWeakObjectPtr<UWorld> World;
+		TWeakObjectPtr<UGlobalCoordinates> Coordinates;
+		FName GroundTag;
+		double Longitude;
+		double Latitude;
+		double AltitudeCm;
+	};
+	static uint64 CachedFrame = MAX_uint64;
+	static uint64 CachedVersion = MAX_uint64;
+	static TArray<FFrameEntry> FrameCache;
+	if (IsInGameThread())
+	{
+		const uint64 GenVersion = ILCGenerator::GlobalGenerationVersion.load(std::memory_order_relaxed);
+		if (CachedFrame != GFrameCounter || CachedVersion != GenVersion)
+		{
+			CachedFrame = GFrameCounter;
+			CachedVersion = GenVersion;
+			FrameCache.Reset();
+		}
+		for (const FFrameEntry& Entry : FrameCache)
+		{
+			if (Entry.World.Get() == World && Entry.Coordinates.Get() == GlobalCoordinates && Entry.GroundTag == PBG->GroundTag && Entry.Longitude == Position.Longitude && Entry.Latitude == Position.Latitude)
+			{
+				return Entry.AltitudeCm;
+			}
+		}
+	}
+
+	const double RayHalfLengthCm = 10000000.0;
+	const FVector Surface = GlobalCoordinates->ToWorld(Position.Longitude, Position.Latitude, 0);
 	const FVector Ray = GlobalCoordinates->Up(Surface) * RayHalfLengthCm;
 
 	FHitResult Ground;
-	return ULCBlueprintLibrary::TraceActorWithTag(PBG->GetWorld(), Surface + Ray, Surface - Ray, PBG->GroundTag, Ground) ? RayHalfLengthCm - Ground.Distance : 0;
+	const double ResultCm = ULCBlueprintLibrary::TraceActorWithTag(World, Surface + Ray, Surface - Ray, PBG->GroundTag, Ground) ? RayHalfLengthCm - Ground.Distance : 0;
+	if (IsInGameThread()) FrameCache.Add({ World, GlobalCoordinates, PBG->GroundTag, Position.Longitude, Position.Latitude, ResultCm });
+	return ResultCm;
 }
 
 static void AddTilesForPositions(const ULCPositionBasedGeneration* PBG, const TArray<FLCGenerationPosition>& Positions, TSet<FTile>& OutTiles)
