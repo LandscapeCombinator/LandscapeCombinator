@@ -36,6 +36,9 @@ public class Coordinates : ModuleRules
 				// Unreal Dependencies
 				"Projects",
 				"InputCore",
+				"Chaos",
+				"DeveloperSettings",
+				"PhysicsCore",
 
 				// Landscape Combinator Dependencies
 				"FileDownloader",
