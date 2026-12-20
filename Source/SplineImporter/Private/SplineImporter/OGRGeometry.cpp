@@ -172,7 +172,14 @@ bool AOGRGeometry::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIniti
 	if (bCrop && NumGeometries == 0) UE_LOG(LogSplineImporter, Warning, TEXT("No geometry found inside the extent of the Bounding Actor"));
 	if (!WeakThis.IsValid()) return false;
 	SetGeometry(WorkingHolder.release());
-	Tags.AddUnique(AreaTag);
+	if (!AreaTag.IsNone())
+	{
+		Concurrency::RunOnGameThreadAndWait([WeakThis, Tag = AreaTag]()
+		{
+			if (AOGRGeometry* Self = WeakThis.Get()) ULCBlueprintLibrary::AddActorTag(Self, Tag);
+			return true;
+		});
+	}
 	const bool bTileMask = IsValid(GetPositionBasedGeneration()) && !MaskLayerName.IsNone();
 	if (bTileMask && !ExportTileMask(bIsUserInitiated)) return false;
 	if (!bTileMask && !MaskAssetPath.IsEmpty() && !ExportMask(bIsUserInitiated)) return false;

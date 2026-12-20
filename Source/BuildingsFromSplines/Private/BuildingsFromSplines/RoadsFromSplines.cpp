@@ -82,7 +82,7 @@ ARoadsFromSplines::ARoadsFromSplines()
 	EmptySceneComponent->SetMobility(EComponentMobility::Static);
 	RootComponent = EmptySceneComponent;
 
-	Tags.AddUnique("can-push-buildings");
+	ULCBlueprintLibrary::AddActorTag(this, "can-push-buildings");
 }
 
 void ARoadsFromSplines::CreateStraightJunctionMeshes(int32 JunctionNode)

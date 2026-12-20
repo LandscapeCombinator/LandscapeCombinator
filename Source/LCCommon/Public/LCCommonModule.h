@@ -5,4 +5,8 @@
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
 
-class FLCCommonModule : public IModuleInterface {};
+class FLCCommonModule : public IModuleInterface
+{
+public:
+	virtual void ShutdownModule() override;
+};

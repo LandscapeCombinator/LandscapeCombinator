@@ -298,7 +298,7 @@ bool ASplineImporter::GenerateRegularSplines(
 
 	auto TagOwner = [this](AActor *Target)
 	{
-		Target->Tags.Add(SplinesTag);
+		ULCBlueprintLibrary::AddActorTag(Target, SplinesTag);
 	};
 
 	auto DestroyOwner = [this](AActor *Target)

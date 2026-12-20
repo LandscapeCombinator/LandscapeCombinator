@@ -64,6 +64,11 @@ public:
 	UFUNCTION(BlueprintCallable, Category="LandscapeCombinator")
 	static TArray<AActor*> FindActors(UWorld *World, FName Tag);
 
+	UFUNCTION(BlueprintCallable, Category="LandscapeCombinator")
+	static void AddActorTag(AActor* Actor, FName Tag);
+
+	static void ClearWorldTagCache();
+
 	static TSet<TObjectPtr<USplineComponent>> GetSplineComponents(const TSet<UObject*>& Actors);
 
 	static TSet<TObjectPtr<USplineComponent>> FindSplineComponents(UWorld *World, bool bIsUserInitiated, FName Tag, FName ComponentTag);

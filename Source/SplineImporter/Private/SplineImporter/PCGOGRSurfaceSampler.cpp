@@ -6,6 +6,7 @@
 
 #include "Coordinates/LevelCoordinates.h"
 #include "LandscapeUtils/LandscapeUtils.h"
+#include "LCCommon/LCBlueprintLibrary.h"
 
 #include "PCGComponent.h"
 #if !UE_VERSION_OLDER_THAN(5, 7, 0)
@@ -388,17 +389,9 @@ namespace
 		const bool bBorderAll = Area.Radius > 0.0 && !bHasBorderFilter;
 		const FVector PlanetCenter = G.SphereCenter();
 
-		for (TActorIterator<AActor> ActorIt(World); ActorIt; ++ActorIt)
+		auto AddActorSplines = [&](AActor* Actor, bool bMatchesBorder, bool bMatchesFill)
 		{
-			AActor* Actor = *ActorIt;
-			if (!IsValid(Actor)) continue;
-			if (!bBorderAll && Actor->Tags.IsEmpty()) continue;
-
-			const bool bMatchesBorder = Area.Radius > 0.0 && (!bHasBorderFilter
-				|| Settings->SplinesTags.ContainsByPredicate([Actor](const FName& Tag) { return Actor->ActorHasTag(Tag); }));
-			const bool bMatchesFill = bHasFillFilter && Settings->FilledSplinesTags.ContainsByPredicate([Actor](const FName& Tag) { return Actor->ActorHasTag(Tag); });
-			if (!bMatchesBorder && !bMatchesFill) continue;
-
+			if (!IsValid(Actor) || (!bMatchesBorder && !bMatchesFill)) return;
 			Actor->ForEachComponent<USplineComponent>(false, [&](USplineComponent* Spline)
 			{
 				if (!IsValid(Spline) || Spline->GetNumberOfSplinePoints() < 2) return;
@@ -418,6 +411,41 @@ namespace
 
 				S.NearbySplines.Add({ Spline->GetSplineCurves().Position, Spline->GetComponentTransform(), bClosedLoop, bMatchesBorder, bFillInterior });
 			});
+		};
+
+		TSet<AActor*> FillActors;
+		if (bHasFillFilter)
+		{
+			for (const FName& Tag : Settings->FilledSplinesTags)
+			{
+				if (!Tag.IsNone()) FillActors.Append(ULCBlueprintLibrary::FindActors(World, Tag));
+			}
+		}
+
+		if (bBorderAll)
+		{
+			for (TActorIterator<AActor> ActorIt(World); ActorIt; ++ActorIt)
+			{
+				AddActorSplines(*ActorIt, true, FillActors.Contains(*ActorIt));
+			}
+			return;
+		}
+
+		TSet<AActor*> BorderActors;
+		if (Area.Radius > 0.0)
+		{
+			for (const FName& Tag : Settings->SplinesTags)
+			{
+				if (!Tag.IsNone()) BorderActors.Append(ULCBlueprintLibrary::FindActors(World, Tag));
+			}
+		}
+		for (AActor* Actor : BorderActors)
+		{
+			AddActorSplines(Actor, true, FillActors.Contains(Actor));
+		}
+		for (AActor* Actor : FillActors)
+		{
+			if (!BorderActors.Contains(Actor)) AddActorSplines(Actor, false, true);
 		}
 	}
 

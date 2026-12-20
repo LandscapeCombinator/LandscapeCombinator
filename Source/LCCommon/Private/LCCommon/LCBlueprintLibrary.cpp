@@ -6,8 +6,11 @@
 #include "EngineUtils.h"
 #include "Kismet/GameplayStatics.h"
 #include "Components/SplineComponent.h"
+#include "Engine/Level.h"
 #include "Engine/OverlapResult.h"
-#include "DrawDebugHelpers.h" 
+#include "Engine/World.h"
+#include "DrawDebugHelpers.h"
+#include "UObject/ObjectKey.h"
 
 #if WITH_EDITOR
 #include "EditorViewportClient.h"
@@ -119,16 +122,155 @@ bool ULCBlueprintLibrary::GetFirstPlayerPosition(const UWorld *World, FVector &O
 }
 
 
+namespace
+{
+	struct FWorldTagCacheEntry
+	{
+		TWeakObjectPtr<UWorld> World;
+		FDelegateHandle ActorSpawnedHandle;
+		TMap<FName, TSet<TWeakObjectPtr<AActor>>> TaggedActors;
+	};
+
+	TMap<FObjectKey, FWorldTagCacheEntry> WorldTagCache;
+	FDelegateHandle WorldTearDownHandle;
+	FDelegateHandle WorldCleanupHandle;
+	FDelegateHandle LevelAddedHandle;
+
+	bool IsCachedActorActiveInWorld(const AActor* Actor, const UWorld* World)
+	{
+		if (!IsValid(Actor) || Actor->IsActorBeingDestroyed() || Actor->GetWorld() != World) return false;
+		const ULevel* Level = Actor->GetLevel();
+		return Level && (!World->IsInitialized() || (Level->bIsVisible && !Level->bIsBeingRemoved) || Level->bIsAssociatingLevel || Level->bIsDisassociatingLevel);
+	}
+
+	void IndexActorInWorldCache(FWorldTagCacheEntry& CacheEntry, AActor* Actor)
+	{
+		if (!IsValid(Actor) || Actor->Tags.IsEmpty()) return;
+		for (const FName& ActorTag : Actor->Tags)
+		{
+			if (TSet<TWeakObjectPtr<AActor>>* Bucket = CacheEntry.TaggedActors.Find(ActorTag)) Bucket->Add(Actor);
+		}
+	}
+
+	void RemoveWorldTagCache(UWorld* World)
+	{
+		if (!World) return;
+		const FObjectKey Key(World);
+		if (FWorldTagCacheEntry* Entry = WorldTagCache.Find(Key))
+		{
+			if (Entry->ActorSpawnedHandle.IsValid()) World->RemoveOnActorSpawnedHandler(Entry->ActorSpawnedHandle);
+			WorldTagCache.Remove(Key);
+		}
+	}
+
+	void OnWorldTagCacheCleanup(UWorld* World, bool, bool)
+	{
+		RemoveWorldTagCache(World);
+	}
+
+	void OnWorldTagCacheLevelAdded(ULevel* Level, UWorld* World)
+	{
+		if (!Level || !World) return;
+		if (FWorldTagCacheEntry* Entry = WorldTagCache.Find(FObjectKey(World)))
+		{
+			for (AActor* Actor : Level->Actors) IndexActorInWorldCache(*Entry, Actor);
+		}
+	}
+
+	FWorldTagCacheEntry& GetOrCreateWorldTagCache(UWorld* World)
+	{
+		if (!WorldTearDownHandle.IsValid())
+		{
+			WorldTearDownHandle = FWorldDelegates::OnWorldBeginTearDown.AddStatic(&RemoveWorldTagCache);
+			WorldCleanupHandle = FWorldDelegates::OnWorldCleanup.AddStatic(&OnWorldTagCacheCleanup);
+			LevelAddedHandle = FWorldDelegates::LevelAddedToWorld.AddStatic(&OnWorldTagCacheLevelAdded);
+		}
+		const FObjectKey Key(World);
+		if (FWorldTagCacheEntry* Existing = WorldTagCache.Find(Key)) return *Existing;
+
+		FWorldTagCacheEntry& Entry = WorldTagCache.Add(Key);
+		Entry.World = World;
+		Entry.ActorSpawnedHandle = World->AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateLambda([Key](AActor* Spawned)
+		{
+			if (FWorldTagCacheEntry* CacheEntry = WorldTagCache.Find(Key)) IndexActorInWorldCache(*CacheEntry, Spawned);
+		}));
+		return Entry;
+	}
+}
+
+void ULCBlueprintLibrary::ClearWorldTagCache()
+{
+	if (WorldTearDownHandle.IsValid()) FWorldDelegates::OnWorldBeginTearDown.Remove(WorldTearDownHandle);
+	if (WorldCleanupHandle.IsValid()) FWorldDelegates::OnWorldCleanup.Remove(WorldCleanupHandle);
+	if (LevelAddedHandle.IsValid()) FWorldDelegates::LevelAddedToWorld.Remove(LevelAddedHandle);
+	WorldTearDownHandle.Reset();
+	WorldCleanupHandle.Reset();
+	LevelAddedHandle.Reset();
+	for (TPair<FObjectKey, FWorldTagCacheEntry>& Pair : WorldTagCache)
+	{
+		if (UWorld* World = Pair.Value.World.Get(); World && Pair.Value.ActorSpawnedHandle.IsValid())
+		{
+			World->RemoveOnActorSpawnedHandler(Pair.Value.ActorSpawnedHandle);
+		}
+	}
+	WorldTagCache.Empty();
+}
+
+void ULCBlueprintLibrary::AddActorTag(AActor* Actor, FName Tag)
+{
+	if (!Actor || Tag.IsNone()) return;
+	if (Actor->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject | RF_NeedInitialization))
+	{
+		Actor->Tags.AddUnique(Tag);
+		return;
+	}
+	check(IsInGameThread());
+	if (!IsValid(Actor)) return;
+	Actor->Tags.AddUnique(Tag);
+
+	UWorld* World = Actor->GetWorld();
+	if (!IsValid(World) || !World->IsGameWorld() || World->bIsTearingDown) return;
+	if (FWorldTagCacheEntry* Entry = WorldTagCache.Find(FObjectKey(World)))
+	{
+		if (TSet<TWeakObjectPtr<AActor>>* Bucket = Entry->TaggedActors.Find(Tag)) Bucket->Add(Actor);
+	}
+}
+
 TArray<AActor*> ULCBlueprintLibrary::FindActors(UWorld *World, FName Tag)
 {
 	check(IsInGameThread());
 
 	TArray<AActor*> Actors;
-	if (!IsValid(World)) return Actors;
+	if (!IsValid(World) || World->bIsTearingDown) return Actors;
+	if (Tag.IsNone())
+	{
+		UGameplayStatics::GetAllActorsOfClass(World, AActor::StaticClass(), Actors);
+		return Actors;
+	}
+	if (!World->IsGameWorld())
+	{
+		UGameplayStatics::GetAllActorsWithTag(World, Tag, Actors);
+		return Actors;
+	}
 
-	if (Tag.IsNone()) UGameplayStatics::GetAllActorsOfClass(World, AActor::StaticClass(), Actors);
-	else UGameplayStatics::GetAllActorsWithTag(World, Tag, Actors);
+	FWorldTagCacheEntry& Entry = GetOrCreateWorldTagCache(World);
+	TSet<TWeakObjectPtr<AActor>>* Bucket = Entry.TaggedActors.Find(Tag);
+	if (!Bucket)
+	{
+		UGameplayStatics::GetAllActorsWithTag(World, Tag, Actors);
+		TSet<TWeakObjectPtr<AActor>>& NewBucket = Entry.TaggedActors.Add(Tag);
+		NewBucket.Reserve(Actors.Num());
+		for (AActor* Actor : Actors) if (IsValid(Actor)) NewBucket.Add(Actor);
+		return Actors;
+	}
 
+	Actors.Reserve(Bucket->Num());
+	for (auto It = Bucket->CreateIterator(); It; ++It)
+	{
+		AActor* Actor = It->Get();
+		if (!IsCachedActorActiveInWorld(Actor, World) || !Actor->ActorHasTag(Tag)) It.RemoveCurrent();
+		else Actors.Add(Actor);
+	}
 	return Actors;
 }
 

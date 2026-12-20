@@ -399,7 +399,7 @@ bool ALandscapeSpawner::SpawnLandscape(FName SpawnedActorsPathOverride, bool bIs
 			ULCBlueprintLibrary::SetFolderPath2(SpawnedLandscape.Get(), SpawnedActorsPathOverride, SpawnedActorsPath);
 			ALevelCoordinates::InheritBody(SpawnedLandscape.Get(), this);
 
-			if (!LandscapeTag.IsNone()) SpawnedLandscape->Tags.Add(LandscapeTag);
+			ULCBlueprintLibrary::AddActorTag(SpawnedLandscape.Get(), LandscapeTag);
 
 			if (IsValid(LandscapeMaterial))
 			{

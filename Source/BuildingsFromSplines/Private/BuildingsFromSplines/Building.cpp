@@ -138,7 +138,7 @@ ABuilding::ABuilding() : AActor()
 	if (OpeningsVisualizerComponent) OpeningsVisualizerComponent->SetupAttachment(RootComponent); // null outside the editor
 	
 	CutoutSelection.ActorTag = "building-cutout";
-	Tags.AddUnique("can-push-buildings");
+	ULCBlueprintLibrary::AddActorTag(this, "can-push-buildings");
 }
 
 bool ABuilding::Cleanup_Implementation(bool bSkipPrompt)
