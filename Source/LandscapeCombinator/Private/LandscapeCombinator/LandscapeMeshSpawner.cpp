@@ -391,10 +391,27 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			return false;
 		}
 
-		if (!ALandscapeMesh::AddHeightmap(WeakLandscapeMesh, LocalPriority, ThisFileCoordinates, GlobalCoordinates, OutputFile, bReuse ? OwnerName : NAME_None, LocalUnknownSeaDepth))
+		bool bHasValidPoints = false;
+		if (!ALandscapeMesh::AddHeightmap(WeakLandscapeMesh, LocalPriority, ThisFileCoordinates, GlobalCoordinates, OutputFile, bReuse ? OwnerName : NAME_None, LocalUnknownSeaDepth, &bHasValidPoints))
 		{
 			UE_LOG(LogLandscapeCombinator, Error, TEXT("Failed to add heightmap '%s'"), *OutputFile);
 			return false;
+		}
+
+		if (!bHasValidPoints)
+		{
+			if (!bReuse)
+			{
+				Concurrency::RunOnGameThreadAndWait([WeakThis, WeakLandscapeMesh]() {
+					if (ALandscapeMesh* EmptyMesh = WeakLandscapeMesh.Get())
+					{
+						if (WeakThis.IsValid()) WeakThis->SpawnedLandscapeMeshes.Remove(EmptyMesh);
+						EmptyMesh->Destroy();
+					}
+					return true;
+				});
+			}
+			continue;
 		}
 
 		if (bReuse)

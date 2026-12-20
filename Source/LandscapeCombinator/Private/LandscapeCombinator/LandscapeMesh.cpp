@@ -111,14 +111,15 @@ void ALandscapeMesh::Clear()
 	}
 }
 
-bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobalCoordinates* GlobalCoordinates, FString File, FName OwnerName, double UnknownSeaDepth)
+bool ALandscapeMesh::AddHeightmap(int InPriority, FVector4d Coordinates, UGlobalCoordinates* GlobalCoordinates, FString File, FName OwnerName, double UnknownSeaDepth, bool* OutHasValidPoints)
 {
-	return AddHeightmap(this, InPriority, Coordinates, GlobalCoordinates, File, OwnerName, UnknownSeaDepth);
+	return AddHeightmap(this, InPriority, Coordinates, GlobalCoordinates, File, OwnerName, UnknownSeaDepth, OutHasValidPoints);
 }
 
-bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis, int InPriority, FVector4d Coordinates, const TWeakObjectPtr<UGlobalCoordinates>& WeakCoordinates, FString File, FName OwnerName, double UnknownSeaDepth)
+bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis, int InPriority, FVector4d Coordinates, const TWeakObjectPtr<UGlobalCoordinates>& WeakCoordinates, FString File, FName OwnerName, double UnknownSeaDepth, bool* OutHasValidPoints)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
+	if (OutHasValidPoints) *OutHasValidPoints = false;
 
 	double LeftCoord = Coordinates[0];
 	double RightCoord = Coordinates[1];
@@ -170,6 +171,7 @@ bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis
 
 	TArray<FVector> NewPoints;
 	FVector4d NewRect(DBL_MAX, -DBL_MAX, DBL_MAX, -DBL_MAX);
+	int32 ValidCount = 0;
 
 	bool bIsSphere = false;
 	{
@@ -185,6 +187,11 @@ bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis
 			{
 				const int32 Idx = i + j * InWidth;
 				const float Sample = Data[Idx];
+				if (!FMath::IsFinite(Sample))
+				{
+					NewPoints[Idx] = FVector(NAN, NAN, NAN);
+					continue;
+				}
 				double X = LeftCoord + (i + 0.5) * (RightCoord - LeftCoord) / InWidth;
 				double Y = TopCoord - (j + 0.5) * (TopCoord - BottomCoord) / InHeight;
 				float Z = Sample * 100;
@@ -200,6 +207,7 @@ bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis
 					Point = FVector(UnrealCoordinates.X, UnrealCoordinates.Y, Z);
 				}
 				NewPoints[Idx] = Point;
+				ValidCount++;
 
 				NewRect[0] = FMath::Min(NewRect[0], Point.X);
 				NewRect[1] = FMath::Max(NewRect[1], Point.X);
@@ -208,6 +216,9 @@ bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis
 			}
 		}
 	}
+
+	if (ValidCount == 0) return true;
+	if (OutHasValidPoints) *OutHasValidPoints = true;
 
 	if (bIsSphere)
 	{
@@ -224,6 +235,20 @@ bool ALandscapeMesh::AddHeightmap(const TWeakObjectPtr<ALandscapeMesh>& WeakThis
 	NewHeightmap.Height = InHeight;
 	NewHeightmap.Rect = NewRect;
 	NewHeightmap.Points = MoveTemp(NewPoints);
+
+	TSharedPtr<FLandscapeHeightmapGrid> GridData = MakeShared<FLandscapeHeightmapGrid>();
+	GridData->Width = InWidth;
+	GridData->Height = InHeight;
+	GridData->SourceCoordinates = Coordinates;
+	if (ValidCount < InWidth * InHeight)
+	{
+		GridData->Valid.Init(true, InWidth * InHeight);
+		for (int32 Index = 0; Index < InWidth * InHeight; ++Index)
+		{
+			if (!FMath::IsFinite(Data[Index])) GridData->Valid[Index] = false;
+		}
+	}
+	NewHeightmap.GridData = GridData;
 
 	return Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, OwnerName, NewHeightmap = MoveTemp(NewHeightmap)]() mutable {
 		ALandscapeMesh* StrongThis = WeakThis.Get();
@@ -350,7 +375,7 @@ bool ALandscapeMesh::CookCollisionFromCurrentMesh(const TWeakObjectPtr<ALandscap
 	return bRecreated || bSuperseded;
 }
 
-bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Point, int Priority, const TWeakObjectPtr<ALandscapeMesh>& SelfWeak, FName SelfName)
+bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Point, int Priority, const UGlobalCoordinates* GlobalCoordinates, const TWeakObjectPtr<ALandscapeMesh>& SelfWeak, FName SelfName)
 {
 	FScopeLock Lock(&RegistryLock);
 
@@ -363,11 +388,40 @@ bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Poin
 		if (Point.X >= Entry.Rect[0] && Point.X <= Entry.Rect[1] &&
 			Point.Y >= Entry.Rect[2] && Point.Y <= Entry.Rect[3])
 		{
-			return true;
+			if (!Entry.GridData || !Entry.GridData->HasInvalid() || Entry.GridData->IsPointValid(Point, GlobalCoordinates)) return true;
 		}
 	}
 
 	return false;
+}
+
+void ALandscapeMesh::EnsureGridData(FLandscapeMeshHeightmap& Heightmap)
+{
+	if (Heightmap.GridData || Heightmap.Width <= 1 || Heightmap.Height <= 1 || Heightmap.Points.Num() != Heightmap.Width * Heightmap.Height) return;
+
+	TSharedPtr<FLandscapeHeightmapGrid> GridData = MakeShared<FLandscapeHeightmapGrid>();
+	GridData->Width = Heightmap.Width;
+	GridData->Height = Heightmap.Height;
+	GridData->SourceCoordinates = Heightmap.SourceCoordinates;
+
+	bool bHasInvalid = false;
+	for (const FVector& P : Heightmap.Points)
+	{
+		if (P.ContainsNaN())
+		{
+			bHasInvalid = true;
+			break;
+		}
+	}
+	if (bHasInvalid)
+	{
+		GridData->Valid.Init(true, Heightmap.Points.Num());
+		for (int32 Index = 0; Index < Heightmap.Points.Num(); ++Index)
+		{
+			if (Heightmap.Points[Index].ContainsNaN()) GridData->Valid[Index] = false;
+		}
+	}
+	Heightmap.GridData = GridData;
 }
 
 TArray<FRegisteredHeightmap> ALandscapeMesh::MakeRegistryEntries(ALandscapeMesh* Mesh, FName MeshName)
@@ -375,13 +429,15 @@ TArray<FRegisteredHeightmap> ALandscapeMesh::MakeRegistryEntries(ALandscapeMesh*
 	TArray<FRegisteredHeightmap> Entries;
 
 	FScopeLock Lock(&Mesh->HeightmapsLock);
-	for (const FLandscapeMeshHeightmap& Heightmap : Mesh->Heightmaps)
+	for (FLandscapeMeshHeightmap& Heightmap : Mesh->Heightmaps)
 	{
+		EnsureGridData(Heightmap);
 		FRegisteredHeightmap Entry;
 		Entry.Priority = Heightmap.Priority;
 		Entry.Rect = Heightmap.Rect;
 		Entry.Mesh = Mesh;
 		Entry.MeshName = MeshName;
+		Entry.GridData = Heightmap.GridData;
 		Entries.Add(Entry);
 	}
 	return Entries;
@@ -553,15 +609,20 @@ TBitArray<> ALandscapeMesh::ComputeCoverage(int32 HeightmapIndex, const TArray<F
 		return R[0] <= SelfRect[1] && R[1] >= SelfRect[0] && R[2] <= SelfRect[3] && R[3] >= SelfRect[2];
 	};
 
-	TArray<FVector4d> CoveringRects;
+	struct FCoveringSource
+	{
+		FVector4d Rect;
+		TSharedPtr<const FLandscapeHeightmapGrid> GridData;
+	};
+	TArray<FCoveringSource> CoveringSources;
 
-	auto ConsiderSource = [&](int32 OtherPriority, bool bWinsTie, const FVector4d& Rect)
+	auto ConsiderSource = [&](int32 OtherPriority, bool bWinsTie, const FVector4d& Rect, const TSharedPtr<const FLandscapeHeightmapGrid>& GridData)
 	{
 		if (OtherPriority < Heightmap.Priority) return;
 		if (OtherPriority == Heightmap.Priority && !bWinsTie) return;
 		if (OverlapsSelf(Rect))
 		{
-			CoveringRects.Add(Rect);
+			CoveringSources.Add({ Rect, GridData });
 		}
 	};
 
@@ -570,7 +631,7 @@ TBitArray<> ALandscapeMesh::ComputeCoverage(int32 HeightmapIndex, const TArray<F
 		for (const FRegisteredHeightmap& Entry : GRegisteredHeightmaps)
 		{
 			if (!Entry.Mesh.IsValid(false, true) || Entry.Mesh.HasSameIndexAndSerialNumber(SelfWeak)) continue;
-			ConsiderSource(Entry.Priority, Entry.MeshName.Compare(SelfName) >= 0, Entry.Rect);
+			ConsiderSource(Entry.Priority, Entry.MeshName.Compare(SelfName) >= 0, Entry.Rect, Entry.GridData);
 		}
 	}
 
@@ -578,18 +639,19 @@ TBitArray<> ALandscapeMesh::ComputeCoverage(int32 HeightmapIndex, const TArray<F
 	{
 		if (OtherIndex == HeightmapIndex) continue;
 		const FLandscapeMeshHeightmap& Other = AllHeightmaps[OtherIndex];
-		ConsiderSource(Other.Priority, OtherIndex >= HeightmapIndex, Other.Rect);
+		ConsiderSource(Other.Priority, OtherIndex >= HeightmapIndex, Other.Rect, Other.GridData);
 	}
 
-	if (CoveringRects.IsEmpty()) return Covered;
+	if (CoveringSources.IsEmpty()) return Covered;
 
 	const int32 Width = Heightmap.Width;
 	const int32 Height = Heightmap.Height;
 	double OriginX = 0.0, StepX = 0.0, OriginY = 0.0, StepY = 0.0;
 	if (ComputeLandscapeGridStep(Heightmap.SourceCoordinates, Width, Height, GlobalCoordinates, OriginX, StepX, OriginY, StepY))
 	{
-		for (const FVector4d& Rect : CoveringRects)
+		for (const FCoveringSource& Source : CoveringSources)
 		{
+			const FVector4d& Rect = Source.Rect;
 			const double FxA = (Rect[0] - OriginX) / StepX - 0.5;
 			const double FxB = (Rect[1] - OriginX) / StepX - 0.5;
 			const double FyA = (Rect[2] - OriginY) / StepY - 0.5;
@@ -599,12 +661,32 @@ TBitArray<> ALandscapeMesh::ComputeCoverage(int32 HeightmapIndex, const TArray<F
 			const int32 jMin = FMath::Max(0, FMath::CeilToInt(FMath::Min(FyA, FyB) - 1e-6));
 			const int32 jMax = FMath::Min(Height - 1, FMath::FloorToInt(FMath::Max(FyA, FyB) + 1e-6));
 			if (iMin > iMax || jMin > jMax) continue;
-			for (int32 j = jMin; j <= jMax; ++j)
+			if (!Source.GridData || !Source.GridData->HasInvalid())
 			{
-				const int32 RowOffset = j * Width;
-				for (int32 i = iMin; i <= iMax; ++i)
+				for (int32 j = jMin; j <= jMax; ++j)
 				{
-					Covered[RowOffset + i] = true;
+					const int32 RowOffset = j * Width;
+					for (int32 i = iMin; i <= iMax; ++i)
+					{
+						Covered[RowOffset + i] = true;
+					}
+				}
+			}
+			else
+			{
+				for (int32 j = jMin; j <= jMax; ++j)
+				{
+					const int32 RowOffset = j * Width;
+					const double Y = OriginY + (j + 0.5) * StepY;
+					for (int32 i = iMin; i <= iMax; ++i)
+					{
+						if (Covered[RowOffset + i]) continue;
+						const double X = OriginX + (i + 0.5) * StepX;
+						if (Source.GridData->IsPointValid(FVector2D(X, Y), GlobalCoordinates))
+						{
+							Covered[RowOffset + i] = true;
+						}
+					}
 				}
 			}
 		}
@@ -613,14 +695,19 @@ TBitArray<> ALandscapeMesh::ComputeCoverage(int32 HeightmapIndex, const TArray<F
 
 	for (int32 Index = 0; Index < Points.Num(); ++Index)
 	{
+		if (Heightmap.GridData && !Heightmap.GridData->IsValidIndex(Index)) continue;
 		const FVector2D Point2D = GetRectPoint(GlobalCoordinates, Points[Index]);
-		for (const FVector4d& Rect : CoveringRects)
+		for (const FCoveringSource& Source : CoveringSources)
 		{
+			const FVector4d& Rect = Source.Rect;
 			if (Point2D.X >= Rect[0] && Point2D.X <= Rect[1] &&
 				Point2D.Y >= Rect[2] && Point2D.Y <= Rect[3])
 			{
-				Covered[Index] = true;
-				break;
+				if (!Source.GridData || !Source.GridData->HasInvalid() || Source.GridData->IsPointValid(Point2D, GlobalCoordinates))
+				{
+					Covered[Index] = true;
+					break;
+				}
 			}
 		}
 	}
@@ -651,6 +738,7 @@ bool ALandscapeMesh::HasCoverageChanged(const TWeakObjectPtr<ALandscapeMesh>& We
 		return true;
 	})) return false;
 
+	for (FLandscapeMeshHeightmap& H : LocalHeightmaps) EnsureGridData(H);
 	FGCScopeGuard GCScope;
 	const UGlobalCoordinates* GlobalCoordinates = WeakCoords.Get();
 	for (int32 Index = 0; Index < LocalHeightmaps.Num(); ++Index)
@@ -677,7 +765,9 @@ void ALandscapeMesh::BuildGridForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGr
 			int32 BottomLeft = i + (j + 1) * Width;
 			int32 BottomRight = (i + 1) + (j + 1) * Width;
 
-			bool bSkipQuad = Grid.Covered[TopLeft] || Grid.Covered[TopRight] || Grid.Covered[BottomLeft] || Grid.Covered[BottomRight];
+			const bool bInvalidCorner = Points[TopLeft].ContainsNaN() || Points[TopRight].ContainsNaN() || Points[BottomLeft].ContainsNaN() || Points[BottomRight].ContainsNaN();
+			const bool bCovered = Grid.Covered[TopLeft] || Grid.Covered[TopRight] || Grid.Covered[BottomLeft] || Grid.Covered[BottomRight];
+			bool bSkipQuad = bInvalidCorner || bCovered;
 			Grid.QuadSkipped[i + j * (Width - 1)] = bSkipQuad;
 
 			if (bSkipQuad) continue;
@@ -915,7 +1005,7 @@ void ALandscapeMesh::FillGapsWithCDT(FDynamicMesh3& Mesh, const FTransform& Worl
 	{
 		const FVector3d Centroid = (Mesh.GetVertex(T.A) + Mesh.GetVertex(T.B) + Mesh.GetVertex(T.C)) / 3.0;
 		const FVector World = WorldToMesh.InverseTransformPosition(Centroid);
-		return !IsPointCoveredByHigherOrEqualPriority(GetRectPoint(GlobalCoordinates, World), MinPriority, SelfWeak, SelfName);
+		return !IsPointCoveredByHigherOrEqualPriority(GetRectPoint(GlobalCoordinates, World), MinPriority, GlobalCoordinates, SelfWeak, SelfName);
 	});
 
 	if (!bCDTSuccess)
@@ -1018,6 +1108,7 @@ bool ALandscapeMesh::RegenerateMesh(const TWeakObjectPtr<ALandscapeMesh>& WeakTh
 	FDynamicMesh3 NewMesh;
 	TArray<TBitArray<>> Coverage;
 
+	for (FLandscapeMeshHeightmap& H : LocalHeightmaps) EnsureGridData(H);
 	{
 		FGCScopeGuard GCScope;
 		const UGlobalCoordinates* GlobalCoordinates = WeakCoords.Get();
