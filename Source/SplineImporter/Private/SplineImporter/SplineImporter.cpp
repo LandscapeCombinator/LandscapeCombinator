@@ -628,7 +628,7 @@ bool ASplineImporter::AddRegularSpline(
 
 	SplineComponent->SetClosedLoop(bIsLoop, false);
 
-	if (Source == EVectorSource::OSM_Buildings)
+	if (bLinearSplines || Source == EVectorSource::OSM_Buildings)
 	{
 		for (FInterpCurvePoint<FVector>& Point : SplineComponent->SplineCurves.Position.Points)
 		{

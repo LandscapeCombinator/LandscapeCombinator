@@ -175,6 +175,11 @@ public:
 	)
 	bool bExteriorRingsOnly = true;
 
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "!bUseLandscapeSplines && Source != EVectorSource::OSM_Buildings", EditConditionHides, DisplayPriority = "1306")
+	)
+	bool bLinearSplines = false;
+
 	/* The angle in ° under which two vectors are considered colinear, so that we can skip a vertex. */
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (EditCondition = "bSkip2DColinearVertices", EditConditionHides, DisplayPriority = "1302")
