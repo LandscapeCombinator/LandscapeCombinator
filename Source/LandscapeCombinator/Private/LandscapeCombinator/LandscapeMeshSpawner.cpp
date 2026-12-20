@@ -80,8 +80,8 @@ bool ALandscapeMeshSpawner::Cleanup_Implementation(bool bSkipPrompt)
 		Concurrency::RunAsync([MeshToRegenerate, Settings]() {
 			ALandscapeMesh* Mesh = MeshToRegenerate.Get();
 			if (!IsValid(Mesh)) return;
-			if (Mesh->RegenerateMesh(Settings.SplitNormalsAngle, Settings.SplitDirection, Settings.ApronWidth, Settings.ApronDepth))
-				ALandscapeMesh::RegisterAndCutLowerPriority(Mesh, Settings.SplitNormalsAngle, Settings.SplitDirection, Settings.ApronWidth, Settings.ApronDepth);
+			if (Mesh->RegenerateMesh(Settings))
+				ALandscapeMesh::RegisterAndCutLowerPriority(Mesh, Settings);
 		});
 	}
 
@@ -95,7 +95,7 @@ AActor *ALandscapeMeshSpawner::Duplicate(FName FromName, FName ToName)
 	if (ALandscapeMeshSpawner *NewLandscapeSpawner =
 		Cast<ALandscapeMeshSpawner>(GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(this)))
 	{
-		NewLandscapeSpawner->SpawnedLandscapeMeshesTag = ULCBlueprintLibrary::ReplaceName(SpawnedLandscapeMeshesTag, FromName, ToName);
+		for (FName& Tag : NewLandscapeSpawner->SpawnedLandscapeMeshesTags) Tag = ULCBlueprintLibrary::ReplaceName(Tag, FromName, ToName);
 		NewLandscapeSpawner->LandscapeMeshLabel = ULCBlueprintLibrary::Replace(LandscapeMeshLabel, FromName.ToString(), ToName.ToString());
 		return NewLandscapeSpawner;
 	}
@@ -288,6 +288,14 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 
 	const FName OwnerName = GetFName();
 	bool bAddedToSharedMesh = false;
+	FLastMeshSettings MeshSettings;
+	MeshSettings.bValid = true;
+	MeshSettings.SplitNormalsAngle = SplitNormalsAngle;
+	MeshSettings.SplitDirection = GridSplitDirection;
+	MeshSettings.ApronLength = ApronLength;
+	MeshSettings.ApronExtraAngle = ApronExtraAngle;
+	MeshSettings.InnerApronCellMultiplier = InnerApronCellMultiplier;
+	MeshSettings.InnerApronExtraAngle = InnerApronExtraAngle;
 
 	for (auto &OutputFile : Files)
 	{
@@ -326,13 +334,13 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 				if (IsValid(WeakThis->LandscapeMaterial))
 				{
 					LandscapeMesh->MeshComponent->SetMaterial(0, WeakThis->LandscapeMaterial);
-					// SetMaterial replaced the binding's material instance, recreate it
-					if (ULCMaterialBinding* Binding = LandscapeMesh->FindComponentByClass<ULCMaterialBinding>()) Binding->RequestRebuild();
+					ULCMaterialBinding::FindOrAdd(LandscapeMesh)->Rebuild();
 				}
-				if (!WeakThis->SpawnedLandscapeMeshesTag.IsNone() && !LandscapeMesh->Tags.Contains(WeakThis->SpawnedLandscapeMeshesTag))
+				for (const FName& Tag : WeakThis->SpawnedLandscapeMeshesTags)
 				{
+					if (Tag.IsNone() || LandscapeMesh->Tags.Contains(Tag)) continue;
 					LandscapeMesh->Modify();
-					LandscapeMesh->Tags.Add(WeakThis->SpawnedLandscapeMeshesTag);
+					LandscapeMesh->Tags.Add(Tag);
 				}
 				return true;
 			}
@@ -350,11 +358,12 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			ULCBlueprintLibrary::SetFolderPath2(LandscapeMesh, SpawnedActorsPathOverride, WeakThis->SpawnedActorsPath);
 #endif
 
-			if (!WeakThis->SpawnedLandscapeMeshesTag.IsNone()) LandscapeMesh->Tags.Add(WeakThis->SpawnedLandscapeMeshesTag);
+			for (const FName& Tag : WeakThis->SpawnedLandscapeMeshesTags) if (!Tag.IsNone()) LandscapeMesh->Tags.AddUnique(Tag);
 			LandscapeMesh->MeshComponent->SetCollisionProfileName(WeakThis->CollisionProfile.Name.IsNone() ? FName(TEXT("BlockAll")) : WeakThis->CollisionProfile.Name);
 			LandscapeMesh->MeshComponent->SetCollisionEnabled(WeakThis->CollisionEnabled);
 			if (!LandscapeMesh->AddHeightmap(WeakThis->HeightmapPriority, ThisFileCoordinates, GlobalCoordinates.Get(), OutputFile)) return false;
 			LandscapeMesh->MeshComponent->SetMaterial(0, WeakThis->LandscapeMaterial);
+			ULCMaterialBinding::FindOrAdd(LandscapeMesh)->Rebuild();
 			return true;
 		});
 
@@ -382,8 +391,9 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 			continue;
 		}
 
-		if (!LandscapeMesh->RegenerateMesh(SplitNormalsAngle, GridSplitDirection, ApronWidth, ApronDepth)) { UE_LOG(LogLandscapeCombinator, Error, TEXT("RegenerateMesh failed after adding '%s'"), *OutputFile); return false; }
-		ALandscapeMesh::RegisterAndCutLowerPriority(LandscapeMesh, SplitNormalsAngle, GridSplitDirection, ApronWidth, ApronDepth);
+		if (!LandscapeMesh->RegenerateMesh(MeshSettings)) { UE_LOG(LogLandscapeCombinator, Error, TEXT("RegenerateMesh failed after adding '%s'"), *OutputFile); return false; }
+		if (IsEngineExitRequested() || !WeakThis.IsValid()) return false;
+		ALandscapeMesh::RegisterAndCutLowerPriority(LandscapeMesh, MeshSettings);
 	}
 
 	if (bAddedToSharedMesh)
@@ -391,12 +401,13 @@ bool ALandscapeMeshSpawner::OnGenerate(FName SpawnedActorsPathOverride, bool bIs
 		ALandscapeMesh* SharedMesh = ExistingMesh.Get();
 		if (!IsValid(SharedMesh)) return false;
 
-		if (!SharedMesh->RegenerateMesh(SplitNormalsAngle, GridSplitDirection, ApronWidth, ApronDepth))
+		if (!SharedMesh->RegenerateMesh(MeshSettings))
 		{
 			UE_LOG(LogLandscapeCombinator, Error, TEXT("RegenerateMesh failed after adding the heightmaps of %s"), *OwnerName.ToString());
 			return false;
 		}
-		ALandscapeMesh::RegisterAndCutLowerPriority(SharedMesh, SplitNormalsAngle, GridSplitDirection, ApronWidth, ApronDepth);
+		if (IsEngineExitRequested() || !WeakThis.IsValid()) return false;
+		ALandscapeMesh::RegisterAndCutLowerPriority(SharedMesh, MeshSettings);
 	}
 
 	return true;

@@ -114,35 +114,47 @@ public:
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
 		meta = (EditCondition = "!bReuseExistingMesh", EditConditionHides, DisplayPriority = "16")
 	)
-	/* in cm */
-	double ApronWidth = 10000.0;
+	/* Length of the apron along the tile edges, in cm, measured along its surface */
+	double ApronLength = 10000.0;
 
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
 		meta = (EditCondition = "!bReuseExistingMesh", EditConditionHides, DisplayPriority = "17")
 	)
-	/* in cm */
-	double ApronDepth = 10000.0;
+	/* in degrees: the apron goes down this much steeper than the terrain slope at the edge, and never rises (a rising edge counts as flat) */
+	double ApronExtraAngle = 30.0;
 
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
-		meta = (DisplayPriority = "18")
+		meta = (EditCondition = "!bReuseExistingMesh", EditConditionHides, ClampMin = "0.0", DisplayPriority = "18")
+	)
+	double InnerApronCellMultiplier = 1.25;
+
+	UPROPERTY(AdvancedDisplay,
+		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
+		meta = (EditCondition = "!bReuseExistingMesh", EditConditionHides, ClampMin = "0.0", ClampMax = "85.0", DisplayPriority = "19")
+	)
+	double InnerApronExtraAngle = 45.0;
+
+	UPROPERTY(AdvancedDisplay,
+		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
+		meta = (DisplayPriority = "20")
 	)
 	/* Query Only keeps traces (spline importer, reprojection) but removes physical collision. */
 	TEnumAsByte<ECollisionEnabled::Type> CollisionEnabled = ECollisionEnabled::QueryAndPhysics;
 
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
-		meta = (DisplayPriority = "19")
+		meta = (DisplayPriority = "21")
 	)
 	FCollisionProfileName CollisionProfile;
 
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeMeshSpawner",
-		meta = (EditCondition = "!bReuseExistingMesh", EditConditionHides, DisplayPriority = "20")
+		meta = (EditCondition = "!bReuseExistingMesh", EditConditionHides, DisplayPriority = "22")
 	)
-	/* Tag to add on the spawned landscape meshes. */
-	FName SpawnedLandscapeMeshesTag;
+	/* Tags to add on the spawned landscape meshes. */
+	TArray<FName> SpawnedLandscapeMeshesTags;
 
 	
 	/***********

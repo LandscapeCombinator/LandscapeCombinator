@@ -197,14 +197,7 @@ public:
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeSpawner|Decals",
 		meta = (EditCondition = "DecalCreation != EDecalCreation::None", EditConditionHides, DisplayPriority = "-9")
 	)
-	TObjectPtr<UMaterialInterface> DecalMaterial =
-		Cast<UMaterial>(
-			StaticLoadObject(
-				UMaterial::StaticClass(),
-				nullptr,
-				*FString("/Script/Engine.Material'/LandscapeCombinator/Materials/M_GeoDecal.M_GeoDecal'")
-			)
-		);
+	TObjectPtr<UMaterialInterface> DecalMaterial = nullptr;
 
 	UPROPERTY(AdvancedDisplay,
 		EditAnywhere, BlueprintReadWrite, Category = "LandscapeSpawner|Decals",
@@ -333,7 +326,7 @@ public:
 
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override
 	{
-	ResetCancelIfIdle();
+		ResetCancelIfIdle();
 		Modify();
 
 		if (DeleteGeneratedObjects(bSkipPrompt))

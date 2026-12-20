@@ -360,7 +360,7 @@ void ALandscapeMesh::RegenerateWithOwnSettings(const TArray<TWeakObjectPtr<ALand
 				continue;
 			}
 
-			Mesh->RegenerateMesh(Settings.SplitNormalsAngle, Settings.SplitDirection, Settings.ApronWidth, Settings.ApronDepth);
+			Mesh->RegenerateMesh(Settings);
 		}
 	};
 
@@ -368,7 +368,7 @@ void ALandscapeMesh::RegenerateWithOwnSettings(const TArray<TWeakObjectPtr<ALand
 	else Work();
 }
 
-void ALandscapeMesh::RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, double SplitNormalsAngle, EGridSplitDirection SplitDirection, double ApronWidth, double ApronDepth)
+void ALandscapeMesh::RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, const FLastMeshSettings& Settings)
 {
 	if (!IsValid(Mesh)) return;
 
@@ -394,12 +394,8 @@ void ALandscapeMesh::RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, double Sp
 		CollectMeshesCroppedBy(OldEntries, Mesh, MeshesToRebuild);
 	}
 
-	FLastMeshSettings Fallback;
+	FLastMeshSettings Fallback = Settings;
 	Fallback.bValid = true;
-	Fallback.SplitNormalsAngle = SplitNormalsAngle;
-	Fallback.SplitDirection = SplitDirection;
-	Fallback.ApronWidth = ApronWidth;
-	Fallback.ApronDepth = ApronDepth;
 
 	RegenerateWithOwnSettings(MeshesToRebuild, Fallback, false);
 }
@@ -517,13 +513,18 @@ void ALandscapeMesh::BuildGridForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGr
 	}
 }
 
-void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGrid& Grid, const FTransform& WorldToMesh, double ApronWidth, double ApronDepth, const UGlobalCoordinates* GlobalCoordinates)
+namespace
+{
+	constexpr double MaxApronAngle = 85.0;
+}
+
+void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshGrid& Grid, const FTransform& WorldToMesh, const FLastMeshSettings& Settings, const UGlobalCoordinates* GlobalCoordinates)
 {
 	const TArray<FVector>& Points = Grid.Heightmap.Points;
 	const int32 Width = Grid.Heightmap.Width;
 	const int32 Height = Grid.Heightmap.Height;
 
-	if (ApronWidth <= 0 || Width <= 1 || Height <= 1) return;
+	if (Settings.ApronLength <= 0 || Width <= 1 || Height <= 1) return;
 
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ALandscapeMesh::RegenerateMesh::BuildApron");
 
@@ -533,16 +534,30 @@ void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshG
 		return Grid.QuadSkipped[qi + qj * (Width - 1)];
 	};
 
+	auto IsInnerCutout = [&](int32 qi, int32 qj) -> bool
+	{
+		return qi >= 0 && qi < Width - 1 && qj >= 0 && qj < Height - 1 && Grid.QuadSkipped[qi + qj * (Width - 1)];
+	};
+
 	struct FBoundaryEdge { int32 VaGrid; int32 VbGrid; };
 	TArray<FBoundaryEdge> BoundaryEdges;
 
-	TArray<FVector> OutwardSum;
-	OutwardSum.Init(FVector::ZeroVector, Points.Num());
-	TArray<int32> OutwardCount;
-	OutwardCount.Init(0, Points.Num());
-
-	auto AddBoundaryEdge = [&](int32 qi, int32 qj, int32 VaGrid, int32 VbGrid)
+	struct FApronVertexAccum
 	{
+		FVector OutwardSum = FVector::ZeroVector;
+		int32 OutwardCount = 0;
+		int32 InnerCount = 0;
+		double SlopeSum = 0.0;
+		double CellSizeSum = 0.0;
+		int32 ApronVertexId = -1;
+	};
+
+	TMap<int32, FApronVertexAccum> Vertices;
+
+	auto AddBoundaryEdge = [&](int32 qi, int32 qj, int32 VaGrid, int32 VbGrid, bool bInner)
+	{
+		if (bInner && Settings.InnerApronCellMultiplier <= 0.0) return;
+
 		const FVector& Va = Points[VaGrid];
 		const FVector& Vb = Points[VbGrid];
 
@@ -550,7 +565,9 @@ void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshG
 		const FVector Up = UGlobalCoordinates::Up(GlobalCoordinates, Mid);
 		FVector EdgeDir = Vb - Va;
 		EdgeDir -= FVector::DotProduct(EdgeDir, Up) * Up;
-		if (!EdgeDir.Normalize()) return;
+		const double EdgeHorizontalLength = EdgeDir.Size();
+		if (EdgeHorizontalLength <= UE_SMALL_NUMBER) return;
+		EdgeDir /= EdgeHorizontalLength;
 
 		FVector Perp = FVector::CrossProduct(Up, EdgeDir);
 
@@ -570,11 +587,25 @@ void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshG
 			FinalVbGrid = VaGrid;
 		}
 
+		const FVector FromCenter = Mid - QuadCenter;
+		const double Rise = FVector::DotProduct(FromCenter, Up);
+		const double Slope = FMath::Atan2(Rise, (FromCenter - Rise * Up).Size());
+
 		BoundaryEdges.Add({ FinalVaGrid, FinalVbGrid });
-		OutwardSum[VaGrid] += Outward;
-		OutwardSum[VbGrid] += Outward;
-		OutwardCount[VaGrid]++;
-		OutwardCount[VbGrid]++;
+		auto Accumulate = [&](int32 GridIdx)
+		{
+			FApronVertexAccum& Accum = Vertices.FindOrAdd(GridIdx);
+			Accum.OutwardSum += Outward;
+			Accum.SlopeSum += Slope;
+			Accum.OutwardCount++;
+			if (bInner)
+			{
+				Accum.CellSizeSum += EdgeHorizontalLength;
+				Accum.InnerCount++;
+			}
+		};
+		Accumulate(VaGrid);
+		Accumulate(VbGrid);
 	};
 
 	for (int32 j = 0; j < Height - 1; ++j)
@@ -588,30 +619,44 @@ void ALandscapeMesh::BuildApronForHeightmap(FDynamicMesh3& Mesh, FLandscapeMeshG
 			int32 BottomLeft = i + (j + 1) * Width;
 			int32 BottomRight = (i + 1) + (j + 1) * Width;
 
-			if (IsQuadSkipped(i - 1, j)) AddBoundaryEdge(i, j, TopLeft, BottomLeft);
-			if (IsQuadSkipped(i + 1, j)) AddBoundaryEdge(i, j, TopRight, BottomRight);
-			if (IsQuadSkipped(i, j - 1)) AddBoundaryEdge(i, j, TopLeft, TopRight);
-			if (IsQuadSkipped(i, j + 1)) AddBoundaryEdge(i, j, BottomLeft, BottomRight);
+			if (IsQuadSkipped(i - 1, j)) AddBoundaryEdge(i, j, TopLeft, BottomLeft, IsInnerCutout(i - 1, j));
+			if (IsQuadSkipped(i + 1, j)) AddBoundaryEdge(i, j, TopRight, BottomRight, IsInnerCutout(i + 1, j));
+			if (IsQuadSkipped(i, j - 1)) AddBoundaryEdge(i, j, TopLeft, TopRight, IsInnerCutout(i, j - 1));
+			if (IsQuadSkipped(i, j + 1)) AddBoundaryEdge(i, j, BottomLeft, BottomRight, IsInnerCutout(i, j + 1));
 		}
 	}
 
-	TArray<int32> ApronVertexIds;
-	ApronVertexIds.Init(-1, Points.Num());
-
 	auto GetOrAddApronVertex = [&](int32 GridIndex) -> int32
 	{
-		if (ApronVertexIds[GridIndex] == -1)
+		FApronVertexAccum* Accum = Vertices.Find(GridIndex);
+		if (!Accum) return -1;
+
+		if (Accum->ApronVertexId == -1)
 		{
+			const bool bUseInner = Accum->InnerCount > 0;
 			const FVector Up = UGlobalCoordinates::Up(GlobalCoordinates, Points[GridIndex]);
-			FVector Outward = OutwardSum[GridIndex];
+			FVector Outward = Accum->OutwardSum;
 			if (Outward.IsNearlyZero()) Outward = FVector::XAxisVector;
 			Outward -= FVector::DotProduct(Outward, Up) * Up;
 			const double L2 = Outward.SizeSquared();
-			Outward = (OutwardCount[GridIndex] == 2 && L2 > 0.5) ? Outward * (2.0 / L2) : Outward.GetSafeNormal();
-			FVector ApronPos = Points[GridIndex] + Outward * ApronWidth - Up * ApronDepth;
-			ApronVertexIds[GridIndex] = Mesh.AppendVertex(WorldToMesh.TransformPosition(ApronPos));
+			Outward = (Accum->OutwardCount == 2 && L2 > 0.5) ? Outward * (2.0 / L2) : Outward.GetSafeNormal();
+			const int32 Count = FMath::Max(Accum->OutwardCount, 1);
+			const double Slope = Accum->SlopeSum / Count;
+			const double ExtraAngle = bUseInner ? Settings.InnerApronExtraAngle : Settings.ApronExtraAngle;
+			const double Angle = FMath::Max(FMath::Min(Slope, 0.0) - FMath::DegreesToRadians(ExtraAngle), -FMath::DegreesToRadians(MaxApronAngle));
+			const double CosA = FMath::Cos(Angle);
+			double EffectiveLength = Settings.ApronLength;
+			if (bUseInner)
+			{
+				const double CellSize = Accum->CellSizeSum / Accum->InnerCount;
+				const double MaxHorizontal = Settings.InnerApronCellMultiplier * CellSize;
+				const double InnerMaxLength = (CosA > UE_SMALL_NUMBER) ? (MaxHorizontal / CosA) : MaxHorizontal;
+				EffectiveLength = FMath::Min(Settings.ApronLength, InnerMaxLength);
+			}
+			const FVector ApronPos = Points[GridIndex] + Outward * (EffectiveLength * CosA) + Up * (EffectiveLength * FMath::Sin(Angle));
+			Accum->ApronVertexId = Mesh.AppendVertex(WorldToMesh.TransformPosition(ApronPos));
 		}
-		return ApronVertexIds[GridIndex];
+		return Accum->ApronVertexId;
 	};
 
 	for (const FBoundaryEdge& Edge : BoundaryEdges)
@@ -698,7 +743,18 @@ void ALandscapeMesh::FillGapsWithCDT(FDynamicMesh3& Mesh, const FTransform& Worl
 	}
 }
 
-bool ALandscapeMesh::RegenerateMesh(double SplitNormalsAngle, EGridSplitDirection SplitDirection, double ApronWidth, double ApronDepth)
+bool ALandscapeMesh::RegenerateMesh(double SplitNormalsAngle, EGridSplitDirection SplitDirection, double ApronLength, double ApronExtraAngle)
+{
+	FLastMeshSettings Settings;
+	Settings.bValid = true;
+	Settings.SplitNormalsAngle = SplitNormalsAngle;
+	Settings.SplitDirection = SplitDirection;
+	Settings.ApronLength = ApronLength;
+	Settings.ApronExtraAngle = ApronExtraAngle;
+	return RegenerateMesh(Settings);
+}
+
+bool ALandscapeMesh::RegenerateMesh(const FLastMeshSettings& InSettings)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
@@ -718,17 +774,15 @@ bool ALandscapeMesh::RegenerateMesh(double SplitNormalsAngle, EGridSplitDirectio
 		return false;
 	}
 
+	FLastMeshSettings Settings = InSettings;
+	Settings.bValid = true;
 	{
 		FScopeLock Lock(&HeightmapsLock);
-		LastSettings.bValid = true;
-		LastSettings.SplitNormalsAngle = SplitNormalsAngle;
-		LastSettings.SplitDirection = SplitDirection;
-		LastSettings.ApronWidth = ApronWidth;
-		LastSettings.ApronDepth = ApronDepth;
+		LastSettings = Settings;
 	}
 
 	const bool bMultiHeightmap = LocalHeightmaps.Num() > 1;
-	if (bMultiHeightmap) ApronWidth = 0;
+	if (bMultiHeightmap) Settings.ApronLength = 0;
 
 	FTransform WorldToMesh;
 	UGlobalCoordinates* GlobalCoordinates = nullptr;
@@ -758,8 +812,8 @@ bool ALandscapeMesh::RegenerateMesh(double SplitNormalsAngle, EGridSplitDirectio
 	{
 		FLandscapeMeshGrid Grid(LocalHeightmaps[HeightmapIndex]);
 		ComputeCoverage(Grid, HeightmapIndex, LocalHeightmaps, GlobalCoordinates);
-		BuildGridForHeightmap(NewMesh, Grid, WorldToMesh, SplitDirection);
-		BuildApronForHeightmap(NewMesh, Grid, WorldToMesh, ApronWidth, ApronDepth, GlobalCoordinates);
+		BuildGridForHeightmap(NewMesh, Grid, WorldToMesh, Settings.SplitDirection);
+		BuildApronForHeightmap(NewMesh, Grid, WorldToMesh, Settings, GlobalCoordinates);
 	}
 
 	if (bMultiHeightmap) FillGapsWithCDT(NewMesh, WorldToMesh, LocalHeightmaps, GlobalCoordinates);

@@ -33,10 +33,16 @@ struct FLastMeshSettings
 	EGridSplitDirection SplitDirection = EGridSplitDirection::Checkerboard;
 
 	UPROPERTY()
-	double ApronWidth = 0.0;
+	double ApronLength = 0.0;
 
 	UPROPERTY()
-	double ApronDepth = 0.0;
+	double ApronExtraAngle = 0.0;
+
+	UPROPERTY()
+	double InnerApronCellMultiplier = 1.25;
+
+	UPROPERTY()
+	double InnerApronExtraAngle = 45.0;
 };
 
 USTRUCT()
@@ -105,9 +111,11 @@ public:
 	int32 RemoveHeightmaps(FName OwnerName);
 
 	UFUNCTION(BlueprintCallable, Category = "LandscapeMesh")
-	bool RegenerateMesh(double SplitNormalsAngle, EGridSplitDirection SplitDirection, double ApronWidth = 0.0, double ApronDepth = 0.0);
+	bool RegenerateMesh(double SplitNormalsAngle, EGridSplitDirection SplitDirection, double ApronLength = 0.0, double ApronExtraAngle = 0.0);
 
-	static void RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, double SplitNormalsAngle, EGridSplitDirection SplitDirection, double ApronWidth = 0.0, double ApronDepth = 0.0);
+	bool RegenerateMesh(const FLastMeshSettings& Settings);
+
+	static void RegisterAndCutLowerPriority(ALandscapeMesh* Mesh, const FLastMeshSettings& Settings);
 
 	static void Unregister(ALandscapeMesh* Mesh, bool bRestoreCropped = true);
 
@@ -138,6 +146,6 @@ protected:
 	static bool IsCoveredBySiblingHeightmap(const TArray<FLandscapeMeshHeightmap>& Siblings, int32 SelfIndex, const FVector2D& Point);
 	void ComputeCoverage(FLandscapeMeshGrid& Grid, int32 HeightmapIndex, const TArray<FLandscapeMeshHeightmap>& Siblings, const UGlobalCoordinates* GlobalCoordinates);
 	static void BuildGridForHeightmap(UE::Geometry::FDynamicMesh3& Mesh, FLandscapeMeshGrid& Grid, const FTransform& WorldToMesh, EGridSplitDirection SplitDirection);
-	static void BuildApronForHeightmap(UE::Geometry::FDynamicMesh3& Mesh, FLandscapeMeshGrid& Grid, const FTransform& WorldToMesh, double ApronWidth, double ApronDepth, const UGlobalCoordinates* GlobalCoordinates);
+	static void BuildApronForHeightmap(UE::Geometry::FDynamicMesh3& Mesh, FLandscapeMeshGrid& Grid, const FTransform& WorldToMesh, const FLastMeshSettings& Settings, const UGlobalCoordinates* GlobalCoordinates);
 	void FillGapsWithCDT(UE::Geometry::FDynamicMesh3& Mesh, const FTransform& WorldToMesh, const TArray<FLandscapeMeshHeightmap>& AllHeightmaps, const UGlobalCoordinates* GlobalCoordinates);
 };
