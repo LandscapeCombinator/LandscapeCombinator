@@ -75,6 +75,8 @@ public:
 
 	static TArray<FVector> GetSplinePoints(const USplineComponent* SplineComponent, const FTransform& Frame = FTransform::Identity);
 
+	static const FName NoPushComponentTag;
+
 	static bool FindPushOffset(TWeakObjectPtr<AActor> Actor, UPrimitiveComponent* TestComponent, FName RequiredPusherTag, int MaxSteps, double StepSize, FVector& OutOffset, bool bShowDebug);
 
 #if WITH_EDITOR

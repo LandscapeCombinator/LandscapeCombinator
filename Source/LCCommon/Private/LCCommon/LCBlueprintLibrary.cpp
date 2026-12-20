@@ -122,6 +122,8 @@ bool ULCBlueprintLibrary::GetFirstPlayerPosition(const UWorld *World, FVector &O
 }
 
 
+const FName ULCBlueprintLibrary::NoPushComponentTag(TEXT("LCNoPush"));
+
 namespace
 {
 	struct FWorldTagCacheEntry
@@ -348,44 +350,91 @@ bool ULCBlueprintLibrary::FindPushOffset(TWeakObjectPtr<AActor> Actor, UPrimitiv
 	const FVector Origin = TestComponent->GetComponentLocation();
 	const FQuat Rotation = TestComponent->GetComponentQuat();
 
-	if (TestComponent->GetCollisionEnabled() == ECollisionEnabled::NoCollision)
-		TestComponent->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
-
-	FComponentQueryParams QueryParams(SCENE_QUERY_STAT(FindPushOffset), Actor.Get());
-	QueryParams.bTraceComplex = false;
-
 	const FBoxSphereBounds LocalBounds = TestComponent->CalcBounds(FTransform::Identity);
+	const FVector LocalCenter = Rotation.RotateVector(LocalBounds.Origin);
 	FVector ShapeExtent = LocalBounds.BoxExtent;
-	ShapeExtent.Z *= 10; // make the box very tall to avoid buildings going above roads and missing collision
-	FCollisionShape Shape = FCollisionShape::MakeBox(ShapeExtent);
+	ShapeExtent.Z = FMath::Max(ShapeExtent.Z * 10.0, 2000.0);
+	const FCollisionShape Shape = FCollisionShape::MakeBox(ShapeExtent);
 	auto DrawShape = [&](const FVector& Loc, const FColor& Color)
 	{
 		if (!bShowDebug) return;
-		const FVector BoxCenter = Loc + Rotation.RotateVector(LocalBounds.Origin);
-		DrawDebugBox(World, BoxCenter, LocalBounds.BoxExtent, Rotation, Color, false, 5.f, 0, 10.f);
+		DrawDebugBox(World, Loc + LocalCenter, LocalBounds.BoxExtent, Rotation, Color, false, 5.f, 0, 10.f);
 	};
 
-	auto HasOverlap = [&](const FVector& TestLocation) -> bool
+	const FVector InitialBoxCenter = Origin + LocalCenter;
+	const FVector RotatedWorldExtent = FBox::BuildAABB(FVector::ZeroVector, ShapeExtent).TransformBy(FTransform(Rotation)).GetExtent();
+
+	FComponentQueryParams QueryParams(SCENE_QUERY_STAT(FindPushOffset), Actor.Get());
+	QueryParams.bTraceComplex = false;
+	QueryParams.bSkipNarrowPhase = true;
+
+	struct FPusherCandidate
 	{
+		UPrimitiveComponent* Comp = nullptr;
+		FBox WorldBox = FBox(ForceInit);
+	};
+
+	auto CollectOverlaps = [&](const FCollisionShape& QueryShape, TArray<FPusherCandidate>& OutCandidates)
+	{
+		OutCandidates.Reset();
 		TArray<FOverlapResult> Overlaps;
+		World->OverlapMultiByChannel(Overlaps, InitialBoxCenter, Rotation, ECC_Visibility, QueryShape, QueryParams);
+		TSet<UPrimitiveComponent*> Seen;
+		OutCandidates.Reserve(Overlaps.Num());
+		for (const FOverlapResult& Overlap : Overlaps)
 		{
-			TRACE_CPUPROFILER_EVENT_SCOPE_STR("FindPushOffset::Overlap");
-			World->OverlapMultiByChannel(Overlaps, TestLocation + Rotation.RotateVector(LocalBounds.Origin), Rotation, ECC_Visibility, Shape, QueryParams);
+			UPrimitiveComponent* Comp = Overlap.GetComponent();
+			if (!IsValid(Comp) || Comp->ComponentHasTag(NoPushComponentTag)) continue;
+			if (!RequiredPusherTag.IsNone())
+			{
+				const AActor* Owner = Comp->GetOwner();
+				if (!IsValid(Owner) || !Owner->ActorHasTag(RequiredPusherTag)) continue;
+			}
+			bool bAlreadySeen = false;
+			Seen.Add(Comp, &bAlreadySeen);
+			if (bAlreadySeen) continue;
+			OutCandidates.Add({ Comp, Comp->Bounds.GetBox() });
 		}
+	};
 
-		if (RequiredPusherTag.IsNone())
-			return Overlaps.Num() > 0;
+	bool bInitialOverlap = false;
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("FindPushOffset::InitialOverlap");
+		TArray<FPusherCandidate> InitialCandidates;
+		CollectOverlaps(Shape, InitialCandidates);
+		for (const FPusherCandidate& Cand : InitialCandidates)
+		{
+			if (Cand.Comp->OverlapComponent(InitialBoxCenter, Rotation, Shape))
+			{
+				bInitialOverlap = true;
+				break;
+			}
+		}
+	}
 
-		for (const FOverlapResult& O : Overlaps)
-			if (AActor* OwnerActor = O.GetActor())
-				if (OwnerActor->ActorHasTag(RequiredPusherTag))
-					return true;
+	DrawShape(Origin, bInitialOverlap ? FColor::Red : FColor::Green);
+	if (!bInitialOverlap || MaxSteps <= 0 || StepSize <= 0.0) return false;
+
+	const double MaxReach = static_cast<double>(MaxSteps) * StepSize;
+	const FVector BroadExtent = ShapeExtent + FVector(MaxReach, MaxReach, 0.0);
+	TArray<FPusherCandidate> PusherCandidates;
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("FindPushOffset::Broadphase");
+		CollectOverlaps(FCollisionShape::MakeBox(BroadExtent), PusherCandidates);
+	}
+
+	auto HasCandidateOverlap = [&](const FVector& TestLocation) -> bool
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE_STR("FindPushOffset::CandidateOverlap");
+		const FVector BoxCenter = TestLocation + LocalCenter;
+		const FBox CandidateAABB = FBox::BuildAABB(BoxCenter, RotatedWorldExtent);
+		for (const FPusherCandidate& Cand : PusherCandidates)
+		{
+			if (!CandidateAABB.Intersect(Cand.WorldBox)) continue;
+			if (Cand.Comp->OverlapComponent(BoxCenter, Rotation, Shape)) return true;
+		}
 		return false;
 	};
-
-	const bool bInitialOverlap = HasOverlap(Origin);
-	DrawShape(Origin, bInitialOverlap ? FColor::Red : FColor::Green);
-	if (!bInitialOverlap) return false;
 
 	static const FVector2D Directions[] =
 	{
@@ -402,7 +451,7 @@ bool ULCBlueprintLibrary::FindPushOffset(TWeakObjectPtr<AActor> Actor, UPrimitiv
 		{
 			const FVector Dir = Tilt.RotateVector(FVector(D2.X, D2.Y, 0));
 			const FVector Candidate = Origin + Dir * (StepSize * Step);
-			const bool bCandidateOverlap = HasOverlap(Candidate);
+			const bool bCandidateOverlap = HasCandidateOverlap(Candidate);
 			DrawShape(Candidate, bCandidateOverlap ? FColor::Red : FColor::Green);
 
 			if (!bCandidateOverlap)
