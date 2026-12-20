@@ -1517,12 +1517,18 @@ namespace
 	}
 }
 
-TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326, bool bExteriorRingsOnly, TSet<FString>* OutSkippedFeatures)
+TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326, bool bExteriorRingsOnly, TSet<FString>* OutSkippedFeatures, bool bPolygonsOnly)
 {
 	TArray<FPointList> PointLists;
 	int NumFeatures = 0;
 	ForEachFeatureGeometry(Dataset, bToWGS84, Bounds4326, [&](OGRFeature* Feature, OGRGeometry* Geometry)
 	{
+		OGRwkbGeometryType GeometryType = wkbFlatten(Geometry->getGeometryType());
+		if (bPolygonsOnly && GeometryType != wkbPolygon && GeometryType != wkbMultiPolygon)
+		{
+			return;
+		}
+
 		TMap<FString, FString> Fields = FieldsFromFeature(Feature);
 		TArray<FString> FeatureIds;
 		if (!AddFeature(AlreadyHandledFeatures, Fields, &FeatureIds))
@@ -1531,7 +1537,6 @@ TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FStri
 			return;
 		}
 		NumFeatures += 1;
-		OGRwkbGeometryType GeometryType = wkbFlatten(Geometry->getGeometryType());
 
 		if (GeometryType == wkbMultiPolygon)
 		{

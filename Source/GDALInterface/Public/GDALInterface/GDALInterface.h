@@ -75,7 +75,7 @@ public:
 
 	static TMap<FString, FString> FieldsFromFeature(OGRFeature* Feature);
 	/* bToWGS84: transforms the geometries from the CRS of their layer to WGS84. Bounds4326 (South, West, North, East), if not null, crops the layers to this WGS84 box. */
-	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr, bool bExteriorRingsOnly = false, TSet<FString>* OutSkippedFeatures = nullptr);
+	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr, bool bExteriorRingsOnly = false, TSet<FString>* OutSkippedFeatures = nullptr, bool bPolygonsOnly = false);
 	static void AddPointList(OGRLineString* LineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointList(OGRPoint* Point, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointLists(OGRMultiLineString* MultiLineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);

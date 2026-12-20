@@ -186,7 +186,8 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 	TSet<FString> SeenFeatures = AlreadyHandledFeatures;
 	TSet<FString> SkippedFeatures;
 	TArray<FPointList> PointLists = GDALInterface::GetPointLists(
-		Dataset, SeenFeatures, bAddSinglePoints, bLocalFileToWGS84, bCrop ? CropBounds : nullptr, bExteriorRingsOnly, &SkippedFeatures
+		Dataset, SeenFeatures, bAddSinglePoints, bLocalFileToWGS84, bCrop ? CropBounds : nullptr, bExteriorRingsOnly, &SkippedFeatures,
+		bPolygonsOnly || Source == EVectorSource::OSM_Buildings
 	);
 	GDALClose(Dataset);
 

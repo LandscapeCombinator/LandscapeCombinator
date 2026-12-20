@@ -178,6 +178,11 @@ public:
 	bool bExteriorRingsOnly = true;
 
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
+		meta = (EditCondition = "Source != EVectorSource::OSM_Buildings", EditConditionHides, DisplayPriority = "1305")
+	)
+	bool bPolygonsOnly = false;
+
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "GDALImporter",
 		meta = (EditCondition = "!bUseLandscapeSplines && Source != EVectorSource::OSM_Buildings", EditConditionHides, DisplayPriority = "1306")
 	)
 	bool bLinearSplines = false;
