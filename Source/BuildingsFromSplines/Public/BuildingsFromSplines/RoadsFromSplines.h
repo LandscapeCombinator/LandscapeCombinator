@@ -241,6 +241,16 @@ public:
 	/* Let roads receive decals */
 	bool bRoadsReceiveDecals = false;
 
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Other",
+		meta = (DisplayPriority = "0")
+	)
+	bool bCastShadow = true;
+
+	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Other",
+		meta = (DisplayPriority = "0")
+	)
+	bool bAffectDistanceFieldLighting = true;
+
 	/** Push Out Of Collision */
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadsFromSplines|Other",
@@ -353,7 +363,7 @@ protected:
 
 	/** Landscape Roll */
 
-	bool ComputeLandscapeRoll(const FVector& LocationWorld, const FVector& TangentWorld, float& OutRoll) const;
+	bool ComputeLandscapeRoll(const FVector& LocationWorld, const FVector& TangentWorld, float& OutRoll, const UStaticMesh* Mesh = nullptr) const;
 	void ApplyLandscapeRoll(USplineMeshComponent* MeshComponent, const FEdgeSplinePoints& Points) const;
 
 

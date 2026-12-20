@@ -22,6 +22,7 @@
 
 #include "BuildingsFromSplines/Building.h"
 #include "Components/SplineMeshComponent.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "Logging/StructuredLog.h"
 #include "Engine/World.h"
 #include "Engine/OverlapResult.h"
@@ -368,6 +369,8 @@ void ARoadsFromSplines::FillJunctionInterior(int32 JunctionNode, TArray<FVector>
 		FillComponent->bEnableComplexCollision = true;
 		FillComponent->SetComplexAsSimpleCollisionEnabled(true);
 		FillComponent->SetTangentsType(EDynamicMeshComponentTangentsMode::AutoCalculated);
+		FillComponent->SetCastShadow(bCastShadow);
+		FillComponent->bAffectDistanceFieldLighting = bAffectDistanceFieldLighting;
 		FillComponent->bReceivesDecals = bRoadsReceiveDecals;
 		FillComponent->SetRelativeLocationAndRotation(Pivot, Frame);
 		FillComponent->RegisterComponent();
@@ -786,20 +789,20 @@ USplineMeshComponent* ARoadsFromSplines::SpawnSplineMeshComponent(const FEdgeSpl
 	MeshComponent->SetStartScale(FVector2D(WidthScale, HeightScale), false);
 	MeshComponent->SetEndScale(FVector2D(WidthScale, HeightScale), false);
 	MeshComponent->SetCollisionProfileName(bDisableCollision ? TEXT("NoCollision") : TEXT("BlockAll"));
-	MeshComponent->SetGenerateOverlapEvents(true);
+	MeshComponent->SetGenerateOverlapEvents(false);
+	MeshComponent->SetCastShadow(bCastShadow);
+	MeshComponent->bAffectDistanceFieldLighting = bAffectDistanceFieldLighting;
 	MeshComponent->bReceivesDecals = bRoadsReceiveDecals;
+	MeshComponent->SetbNeverNeedsCookedCollisionData(bDisableCollision);
+	UWorld* MeshWorld = GetWorld();
+	if ((!bDisableCollision || (IsValid(MeshWorld) && !MeshWorld->IsGameWorld())) && IsValid(Mesh->GetBodySetup()))
+	{
+		MeshComponent->BodySetup = NewObject<UBodySetup>(MeshComponent);
+	}
 	MeshComponent->MarkRenderStateDirty();
 	MeshComponent->CreationMethod = EComponentCreationMethod::Instance;
 	MeshComponent->RegisterComponent();
 	AddInstanceComponent(MeshComponent);
-
-	if (UWorld* World = MeshComponent->GetWorld())
-	{
-		TWeakObjectPtr<USplineMeshComponent> WeakMesh(MeshComponent);
-		World->GetTimerManager().SetTimerForNextTick([WeakMesh]() {
-			if (WeakMesh.IsValid()) WeakMesh->UpdateOverlaps();
-		});
-	}
 	
 	if (DefaultMeshLength > KINDA_SMALL_NUMBER)
 	{
@@ -980,35 +983,40 @@ bool ARoadsFromSplines::CreateSplineMeshForEdge(int32 EdgeIndex, float ZStagger)
 	return true;
 }
 
-bool ARoadsFromSplines::ComputeLandscapeRoll(const FVector& LocationWorld, const FVector& TangentWorld, float& OutRoll) const
+bool ARoadsFromSplines::ComputeLandscapeRoll(const FVector& LocationWorld, const FVector& TangentWorld, float& OutRoll, const UStaticMesh* Mesh) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
 
 	UWorld* World = GetWorld();
 	if (!IsValid(World)) return false;
 
-	const bool bSphere = UGlobalCoordinates::IsSphere(GlobalCoordinates.Get());
 	const FVector Up = UGlobalCoordinates::Up(GlobalCoordinates.Get(), LocationWorld);
-	const FVector TraceBase = bSphere ? LocationWorld : FVector(LocationWorld.X, LocationWorld.Y, 0);
-	const double RayHalfLength = bSphere ? 10000000.0 : HALF_WORLD_MAX;
-	const FVector TraceStart = TraceBase + Up * RayHalfLength;
-	const FVector TraceEnd = TraceBase - Up * RayHalfLength;
+	const FVector Forward = (TangentWorld - FVector::DotProduct(TangentWorld, Up) * Up).GetSafeNormal();
+	const FVector Right = FVector::CrossProduct(Up, Forward).GetSafeNormal();
+	if (Right.IsNearlyZero()) return false;
 
-	FHitResult HitResult;
-	bool bHit;
+	double HalfWidth = 350.0;
+	const UStaticMesh* EffectiveMesh = IsValid(Mesh) ? Mesh : RoadMesh.Get();
+	if (IsValid(EffectiveMesh))
+	{
+		const int32 WidthAxis = (RoadMeshAxis == ESplineMeshAxis::X) ? 1 : (RoadMeshAxis == ESplineMeshAxis::Y ? 2 : 0);
+		const double MeshHalfWidth = EffectiveMesh->GetBoundingBox().GetExtent()[WidthAxis] * FMath::Abs(WidthScale);
+		if (MeshHalfWidth > KINDA_SMALL_NUMBER) HalfWidth = FMath::Clamp(MeshHalfWidth, 100.0, 1000.0);
+	}
+
+	FVector HitLeft, HitRight;
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE_STR("ComputeLandscapeRoll::LineTrace");
-		bHit = World->LineTraceSingleByChannel(HitResult, TraceStart, TraceEnd, ECollisionChannel::ECC_Visibility, LandscapeCollisionQueryParams);
+		if (!LandscapeUtils::GetSurfaceLocation(World, LandscapeCollisionQueryParams, GlobalCoordinates.Get(), LocationWorld - Right * HalfWidth, HitLeft, false) ||
+			!LandscapeUtils::GetSurfaceLocation(World, LandscapeCollisionQueryParams, GlobalCoordinates.Get(), LocationWorld + Right * HalfWidth, HitRight, false))
+		{
+			return false;
+		}
 	}
-	if (!bHit) return false;
 
-	if (HitResult.Normal.IsZero()) return false;
-
-	const float MaxRoll = FMath::Acos(FVector::DotProduct(HitResult.Normal, Up));
-	const FVector TiltAxis = FVector::CrossProduct(HitResult.Normal, Up).GetSafeNormal();
-	const float Factor = FVector::DotProduct(TangentWorld.GetSafeNormal(), TiltAxis);
-	OutRoll = AdaptSplineMeshRollAlpha * MaxRoll * Factor;
-	OutRoll = FMath::Clamp(OutRoll, -FMath::DegreesToRadians(AdaptSplineMeshMaxAngle), FMath::DegreesToRadians(AdaptSplineMeshMaxAngle));
+	const double DeltaH = FVector::DotProduct(HitRight - HitLeft, Up);
+	const float MaxAngleRad = FMath::DegreesToRadians(AdaptSplineMeshMaxAngle);
+	OutRoll = FMath::Clamp(static_cast<float>(AdaptSplineMeshRollAlpha * FMath::Atan2(-DeltaH, 2.0 * HalfWidth)), -MaxAngleRad, MaxAngleRad);
 	return true;
 }
 
@@ -1018,6 +1026,7 @@ void ARoadsFromSplines::ApplyLandscapeRoll(USplineMeshComponent* MeshComponent, 
 
 	if (!bAdaptSplineMeshRollToLandscape || !IsValid(MeshComponent)) return;
 
+	const UStaticMesh* Mesh = MeshComponent->GetStaticMesh();
 	const FTransform& ParentTransform = GetActorTransform();
 	const FVector StartWorld = ParentTransform.TransformPosition(Points.StartLocal);
 	const FVector EndWorld   = ParentTransform.TransformPosition(Points.EndLocal);
@@ -1025,11 +1034,11 @@ void ARoadsFromSplines::ApplyLandscapeRoll(USplineMeshComponent* MeshComponent, 
 	const FVector EndTangentWorld   = ParentTransform.TransformVector(Points.EndTangentLocal);
 
 	float StartRoll;
-	if (ComputeLandscapeRoll(StartWorld, StartTangentWorld, StartRoll))
+	if (ComputeLandscapeRoll(StartWorld, StartTangentWorld, StartRoll, Mesh))
 		MeshComponent->SetStartRoll(StartRoll, false);
 
 	float EndRoll;
-	if (ComputeLandscapeRoll(EndWorld, EndTangentWorld, EndRoll))
+	if (ComputeLandscapeRoll(EndWorld, EndTangentWorld, EndRoll, Mesh))
 		MeshComponent->SetEndRoll(EndRoll, false);
 }
 
