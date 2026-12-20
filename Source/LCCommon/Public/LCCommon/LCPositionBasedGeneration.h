@@ -55,7 +55,7 @@ public:
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ToolTip = "Measure the minimum and maximum generation altitudes from the actors with this tag, where there is one below or above the position. None: always from the reference surface. Spherical bodies only. Leave it empty on the generators that create these actors."))
 	FName GroundTag;
 
-	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Maximum number of tiles kept generated, 0 for no limit. Above it, the tiles outside the generation range are destroyed."))
+	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ClampMin = "0", ToolTip = "Maximum number of tiles kept generated, 0 for no limit. Above it, the farthest tiles outside the generation range are destroyed, with what other generators made from them."))
 	int MaxTiles = 0;
 
 	UPROPERTY(EditAnywhere, Category = "PositionBasedGeneration", meta = (ToolTip = "Also generate around the player (or the editor viewport), in addition to the registered generation sources."))
@@ -82,6 +82,6 @@ public:
 	UFUNCTION(CallInEditor, BlueprintCallable, Category = "PositionBasedGeneration")
 	void ClearGeneratedTilesCache();
 
-	TArray<UObject*> EvictTiles(const TSet<FTile>& WantedTiles);
+	TSet<UObject*> EvictTiles(const TArray<FTile>& Tiles);
 	TSet<UObject*> GetGeneratedObjects() const;
 };

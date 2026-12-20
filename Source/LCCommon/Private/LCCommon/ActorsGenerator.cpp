@@ -84,6 +84,26 @@ bool AActorsGenerator::Cleanup_Implementation(bool bSkipPrompt)
 	});
 }
 
+void AActorsGenerator::ReleaseActor(AActor* Actor)
+{
+	SpawnedActors.Remove(Actor);
+}
+
+void AActorsGenerator::DeleteSpawnedActors(const TSet<AActor*>& Actors)
+{
+	SpawnedActors.RemoveAll([&Actors](const TSoftObjectPtr<AActor>& SpawnedActor)
+	{
+		AActor* Actor = SpawnedActor.Get();
+		if (!Actor || !Actors.Contains(Actor)) return false;
+
+		Concurrency::RunOnGameThreadThrottled([WeakActor = TWeakObjectPtr<AActor>(Actor)]()
+		{
+			if (WeakActor.IsValid()) WeakActor->Destroy();
+		});
+		return true;
+	});
+}
+
 bool AActorsGenerator::RunOffGameThreadActorBuild(
 	TWeakObjectPtr<AActor> WeakActor,
 	TFunction<bool()> Prepare,

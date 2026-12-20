@@ -61,6 +61,29 @@ namespace
 	}
 }
 
+FLCGenerationJob ASplineImporter::PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
+{
+	TWeakObjectPtr<ASplineImporter> WeakThis(this);
+	return [WeakThis, Job = ILCGenerator::PrepareGeneration(SpawnedActorsPathOverride, bIsUserInitiated)](TArray<TSoftObjectPtr<UObject>>& OutObjects)
+	{
+		if (!Job(OutObjects) || !WeakThis.IsValid()) return false;
+		OutObjects.Append(WeakThis->ReusedSplineOwners);
+		return true;
+	};
+}
+
+void ASplineImporter::OnObjectsEvicted(const ILCGenerator* Generator, const TSet<UObject*>& Objects)
+{
+	if (Generator != this) return;
+	SplineOwners.RemoveAll([&Objects](const TSoftObjectPtr<AActor>& SplineOwner) { return Objects.Contains(SplineOwner.Get()); });
+	for (auto It = SplineOwnerFeatures.CreateIterator(); It; ++It)
+	{
+		if (!Objects.Contains(It.Key().Get())) continue;
+		for (const FString& Id : It.Value().Ids) AlreadyHandledFeatures.Remove(Id);
+		It.RemoveCurrent();
+	}
+}
+
 bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
 {
 	Modify();
@@ -160,8 +183,28 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 	const bool bLocalFileToWGS84 = Source == EVectorSource::LocalFile && !bSkipCoordinateConversion;
 	double CropBounds[4] = { 0, 0, 0, 0 };
 	const bool bCrop = bLocalFileToWGS84 && GetLocalFileCropBounds(CropBounds);
-	TArray<FPointList> PointLists = GDALInterface::GetPointLists(Dataset, AlreadyHandledFeatures, bAddSinglePoints, bLocalFileToWGS84, bCrop ? CropBounds : nullptr, bExteriorRingsOnly);
+	TSet<FString> SeenFeatures = AlreadyHandledFeatures;
+	TSet<FString> SkippedFeatures;
+	TArray<FPointList> PointLists = GDALInterface::GetPointLists(
+		Dataset, SeenFeatures, bAddSinglePoints, bLocalFileToWGS84, bCrop ? CropBounds : nullptr, bExteriorRingsOnly, &SkippedFeatures
+	);
 	GDALClose(Dataset);
+
+	ReusedSplineOwners.Empty();
+	if (!SkippedFeatures.IsEmpty())
+	{
+		for (const TPair<TSoftObjectPtr<AActor>, FSplineOwnerFeatures>& SplineOwner : SplineOwnerFeatures)
+		{
+			for (const FString& Id : SplineOwner.Value.Ids)
+			{
+				if (SkippedFeatures.Contains(Id))
+				{
+					ReusedSplineOwners.Emplace(SplineOwner.Key);
+					break;
+				}
+			}
+		}
+	}
 
 	if (bIsUserInitiated && PointLists.IsEmpty())
 	{
@@ -345,6 +388,9 @@ bool ASplineImporter::GenerateRegularSplines(
 
 		if (AddRegularSpline(SplineOwner, CollisionQueryParams, OGRTransform, WeakCoordinates.Get(), PointList))
 		{
+			const TArray<FString> FeatureIds = GDALInterface::GetFeatureIds(PointList.Fields);
+			AlreadyHandledFeatures.Append(FeatureIds);
+			SplineOwnerFeatures.FindOrAdd(SplineOwner).Ids.Append(FeatureIds);
 			if (SplineOwnerKind != ESplineOwnerKind::SingleSplineCollection || !bAtLeastOneSuccess) TagOwner(SplineOwner);
 			bAtLeastOneSuccess = true;
 		}
@@ -502,7 +548,6 @@ bool ASplineImporter::AddRegularSpline(
 	}
 
 
-
 	TArray<FVector> SplinePoints;
 	TArray<FVector2D> SplinePoints2D;
 
@@ -643,6 +688,7 @@ bool ASplineImporter::Cleanup_Implementation(bool bSkipPrompt)
 	if (DeleteGeneratedObjects(bSkipPrompt))
 	{
 		SplineOwners.Empty();
+		SplineOwnerFeatures.Empty();
 		AlreadyHandledFeatures.Empty();
 		return true;
 	}
@@ -766,6 +812,10 @@ bool ASplineImporter::GenerateLandscapeSplines(
 	Landscape->RequestSplineLayerUpdate();
 
 	LandscapeSplinesComponent->PostEditChange();
+	if (!Points.IsEmpty())
+	{
+		for (const FPointList& PointList : PointLists) AlreadyHandledFeatures.Append(GDALInterface::GetFeatureIds(PointList.Fields));
+	}
 	return true;
 }
 

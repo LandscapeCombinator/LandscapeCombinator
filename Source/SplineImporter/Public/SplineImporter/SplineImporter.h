@@ -35,6 +35,15 @@ enum class ESplineDirection : uint8
 	CounterClockwise
 };
 
+USTRUCT()
+struct FSplineOwnerFeatures
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	TSet<FString> Ids;
+};
+
 UCLASS()
 class SPLINEIMPORTER_API ASplineImporter : public AGDALImporter
 {
@@ -174,6 +183,10 @@ public:
 
 	bool OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
 
+	virtual FLCGenerationJob PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated) override;
+
+	virtual void OnObjectsEvicted(const ILCGenerator* Generator, const TSet<UObject*>& Objects) override;
+
 	UFUNCTION(BlueprintNativeEvent, Category = "GDALImporter")
 	void OnSplineCreated(AActor* SplineOwner, USplineComponent* SplineComponent);
 	
@@ -198,6 +211,11 @@ public:
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override;
 
 protected:
+	UPROPERTY(DuplicateTransient)
+	TMap<TSoftObjectPtr<AActor>, FSplineOwnerFeatures> SplineOwnerFeatures;
+
+	TArray<TSoftObjectPtr<UObject>> ReusedSplineOwners;
+
 	bool GetUECoordinates(
 		double Longitude, double Latitude,
 		OGRCoordinateTransformation *OGRTransform, UGlobalCoordinates *GlobalCoordinates,

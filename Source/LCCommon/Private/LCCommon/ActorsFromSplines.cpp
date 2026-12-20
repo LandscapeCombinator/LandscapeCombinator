@@ -16,6 +16,23 @@
 void AActorsFromSplines::OnCleanup()
 {
 	ProcessedSplines.Empty();
+	ActorsBySpline.Empty();
+}
+
+void AActorsFromSplines::OnObjectsEvicted(const ILCGenerator* Source, const TSet<UObject*>& Objects)
+{
+	TSet<AActor*> EvictedActors;
+	for (USplineComponent* SplineComponent : ULCBlueprintLibrary::GetSplineComponents(Objects))
+	{
+		ProcessedSplines.Remove(SplineComponent);
+		TArray<TWeakObjectPtr<AActor>> Actors;
+		ActorsBySpline.RemoveAndCopyValue(SplineComponent, Actors);
+		for (const TWeakObjectPtr<AActor>& Actor : Actors)
+		{
+			if (Actor.IsValid()) EvictedActors.Add(Actor.Get());
+		}
+	}
+	if (!EvictedActors.IsEmpty()) DeleteSpawnedActors(EvictedActors);
 }
 
 bool AActorsFromSplines::IsSplineProcessed(const USplineComponent* SplineComponent) const
@@ -53,6 +70,13 @@ TArray<FLCActorSpawner> AActorsFromSplines::GetSpawners(bool bIsUserInitiated)
 		TSharedRef<int32> Remaining = MakeShared<int32>(SplineSpawners.Num());
 		for (FLCActorSpawner& Spawner : SplineSpawners)
 		{
+			Spawner.Spawn = [WeakThis, WeakSpline, Spawn = MoveTemp(Spawner.Spawn)](const UGlobalCoordinates* Coordinates, AActor*& OutActor)
+			{
+				if (!WeakSpline.IsValid()) return true;
+				if (!WeakThis.IsValid() || !Spawn(Coordinates, OutActor)) return false;
+				if (OutActor) WeakThis->ActorsBySpline.FindOrAdd(WeakSpline.Get()).Add(OutActor);
+				return true;
+			};
 			Spawner.OnFinished = [WeakThis, WeakSpline, Remaining, OnFinished = MoveTemp(Spawner.OnFinished)]()
 			{
 				if (OnFinished) OnFinished();

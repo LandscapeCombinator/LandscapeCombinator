@@ -68,15 +68,20 @@ public:
 	/* Called under position-based generation when every wanted tile is already generated, to apply them to new targets */
 	virtual bool RefreshGeneratedTiles_GameThread(bool bIsUserInitiated) { return true; }
 
+	/* Called on every generator before the objects of evicted tiles are destroyed, to delete what was made from them */
+	virtual void OnObjectsEvicted(const ILCGenerator* Source, const TSet<UObject*>& Objects) {}
+
 	bool Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool bNearestOnly = false);
 
-	bool NeedsGeneration();
+	virtual bool NeedsGeneration();
 
 	virtual void GenerateInBackground();
 
 	virtual void GetUnreadyAreas(TArray<FVector4d>& OutAreas, const TArray<FLCGenerationPosition>* ExtraPositions = nullptr);
 
 	virtual uint32 GetGenerationCount() const { return GenerationCount; }
+
+	static void BumpGlobalGenerationVersion() { GlobalGenerationVersion.fetch_add(1, std::memory_order_relaxed); }
 
 	TArray<TWeakObjectPtr<AActor>> Dependencies;
 
@@ -118,12 +123,14 @@ public:
 
 	EGeneratorStatus GetGeneratorStatus() const { return CurrentStatus; }
 	void SetGeneratorStatus(EGeneratorStatus NewStatus) { CurrentStatus = NewStatus; }
-	void ResetGeneratorStatus() { CurrentStatus = EGeneratorStatus::Idle; LastDependenciesGenerationCount = 0; }
+	void ResetGeneratorStatus() { CurrentStatus = EGeneratorStatus::Idle; LastDependenciesGenerationCount = 0; LastRefreshGlobalVersion = 0; }
 
 protected:
+	static std::atomic<uint64> GlobalGenerationVersion;
 	std::atomic<EGeneratorStatus> CurrentStatus = EGeneratorStatus::Idle;
 	std::atomic<uint32> GenerationCount = 0;
 	std::atomic<uint32> LastDependenciesGenerationCount = 0;
+	std::atomic<uint64> LastRefreshGlobalVersion{ 0 };
 	uint32 GetDependenciesGenerationCount() const;
 	bool HasStaleOutput() const;
 	EGeneratorStatus FailedStatus() const { return Concurrency::IsCancelRequested() ? EGeneratorStatus::Idle : EGeneratorStatus::Error; }

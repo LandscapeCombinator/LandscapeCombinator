@@ -1,6 +1,7 @@
 // Copyright 2023-2027 LandscapeCombinator. All Rights Reserved.
 
 #include "LCCommon/LCPositionBasedGeneration.h"
+#include "LCCommon/LCGenerator.h"
 
 void ULCPositionBasedGeneration::ClearGeneratedTilesCache()
 {
@@ -8,6 +9,7 @@ void ULCPositionBasedGeneration::ClearGeneratedTilesCache()
 	PendingTiles.Empty();
 	NumWaitingTiles = 0;
 	WaitingFor.Reset();
+	ILCGenerator::BumpGlobalGenerationVersion();
 }
 
 TSet<UObject*> ULCPositionBasedGeneration::GetGeneratedObjects() const
@@ -20,25 +22,31 @@ TSet<UObject*> ULCPositionBasedGeneration::GetGeneratedObjects() const
 	return Objects;
 }
 
-TArray<UObject*> ULCPositionBasedGeneration::EvictTiles(const TSet<FTile>& WantedTiles)
+TSet<UObject*> ULCPositionBasedGeneration::EvictTiles(const TArray<FTile>& Tiles)
 {
-	if (MaxTiles <= 0 || GeneratedTiles.Num() <= MaxTiles) return {};
-
 	Modify();
-	TSet<TSoftObjectPtr<UObject>> Kept, Evicted;
-	for (auto It = GeneratedTiles.CreateIterator(); It; ++It)
+	TSet<TSoftObjectPtr<UObject>> Evicted;
+	bool bRemovedAny = false;
+	for (const FTile& Tile : Tiles)
 	{
-		const bool bWanted = WantedTiles.Contains(It->Key);
-		(bWanted ? Kept : Evicted).Append(It->Value.Objects);
-		if (!bWanted) It.RemoveCurrent();
+		FTileRecord Record;
+		if (GeneratedTiles.RemoveAndCopyValue(Tile, Record))
+		{
+			bRemovedAny = true;
+			Evicted.Append(Record.Objects);
+		}
+	}
+	for (const TPair<FTile, FTileRecord>& Kept : GeneratedTiles)
+	{
+		for (const TSoftObjectPtr<UObject>& Object : Kept.Value.Objects) Evicted.Remove(Object);
 	}
 
-	TArray<UObject*> Objects;
-	const TArray<TSoftObjectPtr<UObject>> Destroyed = Evicted.Difference(Kept).Array();
-	for (const TSoftObjectPtr<UObject>& Object : Destroyed)
+	TSet<UObject*> Objects;
+	for (const TSoftObjectPtr<UObject>& Object : Evicted)
 	{
 		if (UObject* Resolved = Object.Get()) Objects.Add(Resolved);
 	}
-	if (!Destroyed.IsEmpty()) OnTilesDestroyed.Broadcast(Destroyed);
+	if (!Evicted.IsEmpty()) OnTilesDestroyed.Broadcast(Evicted.Array());
+	if (bRemovedAny) ILCGenerator::BumpGlobalGenerationVersion();
 	return Objects;
 }

@@ -27,6 +27,7 @@
 #include "Engine/OverlapResult.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Materials/MaterialLayersFunctions.h"
+#include "UObject/GarbageCollection.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(RoadsFromSplines)
 
@@ -547,6 +548,36 @@ TArray<UObject*> ARoadsFromSplines::GetGeneratedObjects() const
 	return GeneratedObjects;
 }
 
+void ARoadsFromSplines::OnObjectsEvicted(const ILCGenerator* Source, const TSet<UObject*>& Objects)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR(__FUNCTION__);
+
+	const TSet<TObjectPtr<USplineComponent>> Splines = ULCBlueprintLibrary::GetSplineComponents(Objects);
+	if (Splines.IsEmpty()) return;
+	for (USplineComponent* Spline : Splines) SplineToEdgeIndices.Remove(Spline);
+
+	TArray<int32> EvictedEdges;
+	for (const TPair<int32, FRoadEdgeSplineData>& Edge : EdgeSplineData)
+	{
+		if (Splines.Contains(Edge.Value.OriginalSplineComponent.Get())) EvictedEdges.Add(Edge.Key);
+	}
+	if (EvictedEdges.IsEmpty()) return;
+
+	TSet<int32> TouchedNodes;
+	for (int32 EdgeIndex : EvictedEdges)
+	{
+		if (RoadGraph.Edges.IsValidIndex(EdgeIndex))
+		{
+			TouchedNodes.Add(RoadGraph.Edges[EdgeIndex].StartNodeIndex);
+			TouchedNodes.Add(RoadGraph.Edges[EdgeIndex].EndNodeIndex);
+		}
+		DestroyEdgeMesh(EdgeIndex);
+		EdgeSplineData.Remove(EdgeIndex);
+		RoadGraph.DeleteEdge(EdgeIndex);
+	}
+	RebuildMeshesAtNodes(TouchedNodes.Array());
+}
+
 bool ARoadsFromSplines::Cleanup_Implementation(bool bSkipPrompt)
 {
 	ResetCancelIfIdle();
@@ -613,12 +644,20 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 	TWeakObjectPtr<ARoadsFromSplines> WeakThis(this);
 
 	UWorld* World = GetWorld();
-	TSet<TObjectPtr<USplineComponent>> FoundSplines;
+	TArray<TWeakObjectPtr<USplineComponent>> NewSplines;
+
+	if (bDeleteOldRoadsWhenCreatingRoads)
+	{
+		if (!Execute_Cleanup(this, !bIsUserInitiated)) return false;
+	}
 
 	if (!Concurrency::RunOnGameThreadAndWait([&, WeakThis]() {
 		if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false;
 		WeakThis->Modify();
-		FoundSplines = ULCBlueprintLibrary::FindSplineComponents(World, bIsUserInitiated, SplinesTag, SplineComponentsTag);
+		for (USplineComponent* SplineComponent : ULCBlueprintLibrary::FindSplineComponents(World, bIsUserInitiated, SplinesTag, SplineComponentsTag))
+		{
+			if (!SplineToEdgeIndices.Contains(SplineComponent)) NewSplines.Emplace(SplineComponent);
+		}
 		if (bAdaptSplineMeshRollToLandscape)
 			return LandscapeUtils::CustomCollisionQueryParams(World, LandscapeSelection, LandscapeCollisionQueryParams);
 		else
@@ -630,40 +669,39 @@ bool ARoadsFromSplines::GenerateRoads(bool bIsUserInitiated)
 
 	GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false).Get();
 
-	if (bDeleteOldRoadsWhenCreatingRoads)
-	{
-		if (!Execute_Cleanup(this, !bIsUserInitiated)) return false;
-	}
-
 	RoadGraph.JoinDistance = JoinDistance;
 	RoadGraph.IntersectionClearRadius = IntersectionSize;
 
-	for (USplineComponent* SplineComponent : FoundSplines)
+	for (const TWeakObjectPtr<USplineComponent>& NewSpline : NewSplines)
 	{
-		if (!IsValid(SplineComponent) || Concurrency::IsCancelRequested()) return false;
-		if (SplineToEdgeIndices.Contains(SplineComponent)) continue;
-
+		if (Concurrency::IsCancelRequested()) return false;
 		TArray<FVector> Points;
 		TArray<FVector> Tangents;
-		const bool bClosedLoop = SplineComponent->IsClosedLoop();
-
-		if (bResampleSplines)
+		bool bClosedLoop = false;
+		USplineComponent* SplineComponent = nullptr;
 		{
-			if (!BuildResampledPoints(SplineComponent, SplineMaxSpacing, Points, Tangents))
-				continue;
-		}
-		else
-		{
-			const int32 NumPoints = SplineComponent->GetNumberOfSplinePoints();
-			for (int32 i = 0; i < NumPoints; i++)
+			FGCScopeGuard GCGuard;
+			SplineComponent = NewSpline.Get();
+			if (!IsValid(SplineComponent)) continue;
+			bClosedLoop = SplineComponent->IsClosedLoop();
+			if (bResampleSplines)
 			{
-				Points.Add(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World));
-				Tangents.Add(SplineComponent->GetTangentAtSplinePoint(i, ESplineCoordinateSpace::World));
+				if (!BuildResampledPoints(SplineComponent, SplineMaxSpacing, Points, Tangents)) continue;
+			}
+			else
+			{
+				const int32 NumPoints = SplineComponent->GetNumberOfSplinePoints();
+				for (int32 i = 0; i < NumPoints; i++)
+				{
+					Points.Add(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World));
+					Tangents.Add(SplineComponent->GetTangentAtSplinePoint(i, ESplineCoordinateSpace::World));
+				}
 			}
 		}
 
 		if (!Concurrency::RunOnGameThreadAndWait([&, WeakThis]() {
 			if (!WeakThis.IsValid() || !IsValid(WeakThis->GetWorld())) return false;
+			if (!IsValid(SplineComponent)) return true;
 			TArray<int32> NewEdgeIndices;
 			if (BuildEdgesForSpline(SplineComponent, Points, Tangents, bClosedLoop, NewEdgeIndices))
 				CreateMeshesForNewEdges(NewEdgeIndices);
@@ -1072,11 +1110,7 @@ bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, co
 			EdgeSplineData.Add(EdgeIndex).OriginalSplineComponent = OriginalSpline;
 	}
 
-	for (int32 NodeIndex : TouchedNodeIndices)
-		UpdateBlendedTangentsAtNode(NodeIndex);
-
-	DestroyMeshesAtJunctionNodes(TouchedNodeIndices);
-	CreateMeshesForJunctions(TouchedNodeIndices);
+	RebuildMeshesAtNodes(TouchedNodeIndices);
 	SplineToEdgeIndices.FindOrAdd(OriginalSpline).Append(NewEdgeIndices);
 	OutNewEdgeIndices.Append(NewEdgeIndices);
 
@@ -1130,6 +1164,13 @@ void ARoadsFromSplines::DestroyMeshesAtJunctionNodes(const TArray<int32>& Touche
 		for (int32 EdgeIndex : RoadGraph.Nodes[NodeIndex].EdgeIndices)
 			DestroyEdgeMesh(EdgeIndex);
 	}
+}
+
+void ARoadsFromSplines::RebuildMeshesAtNodes(const TArray<int32>& NodeIndices)
+{
+	for (int32 NodeIndex : NodeIndices) UpdateBlendedTangentsAtNode(NodeIndex);
+	DestroyMeshesAtJunctionNodes(NodeIndices);
+	CreateMeshesForJunctions(NodeIndices);
 }
 
 void ARoadsFromSplines::DebugDrawGraph()

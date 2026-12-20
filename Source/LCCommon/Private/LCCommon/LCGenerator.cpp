@@ -8,6 +8,7 @@
 #include "ConcurrencyHelpers/Concurrency.h"
 #include "HAL/ThreadManager.h"
 #include "Algo/Sort.h"
+#include "Kismet/GameplayStatics.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if WITH_EDITOR
@@ -15,6 +16,8 @@
 #endif
 
 #define LOCTEXT_NAMESPACE "FActorGeneratorModule"
+
+std::atomic<uint64> ILCGenerator::GlobalGenerationVersion{ 1 };
 
 static bool GetPositions(const ULCPositionBasedGeneration* PBG, TArray<FLCGenerationPosition>& OutPositions, FText& OutError)
 {
@@ -65,14 +68,8 @@ static double GetGroundAltitudeCm(const ULCPositionBasedGeneration* PBG, const F
 	const FVector Surface = GlobalCoordinates->ToWorld(Position.Longitude, Position.Latitude);
 	const FVector Ray = GlobalCoordinates->Up(Surface) * RayHalfLengthCm;
 
-	TArray<FHitResult> Hits;
-	PBG->GetWorld()->LineTraceMultiByObjectType(Hits, Surface + Ray, Surface - Ray, FCollisionObjectQueryParams(ECC_WorldStatic));
-	for (const FHitResult& Hit : Hits)
-	{
-		const AActor* Actor = Hit.GetActor();
-		if (Actor && Actor->ActorHasTag(PBG->GroundTag)) return RayHalfLengthCm - Hit.Distance;
-	}
-	return 0;
+	FHitResult Ground;
+	return ULCBlueprintLibrary::TraceActorWithTag(PBG->GetWorld(), Surface + Ray, Surface - Ray, PBG->GroundTag, Ground) ? RayHalfLengthCm - Ground.Distance : 0;
 }
 
 static void AddTilesForPositions(const ULCPositionBasedGeneration* PBG, const TArray<FLCGenerationPosition>& Positions, TSet<FTile>& OutTiles)
@@ -218,9 +215,50 @@ static bool MarkTilesGenerated(TWeakObjectPtr<AActor> WeakSelf, TWeakObjectPtr<U
 			Record.Objects = Objects;
 			WeakPBG->PendingTiles.Remove(Tile);
 		}
-		if (!Objects.IsEmpty()) WeakPBG->OnTilesGenerated.Broadcast(Objects);
+		if (!Objects.IsEmpty())
+		{
+			WeakPBG->OnTilesGenerated.Broadcast(Objects);
+		}
+		ILCGenerator::BumpGlobalGenerationVersion();
 		return true;
 	});
+}
+
+static bool HasEvictableTiles(const ULCPositionBasedGeneration* PBG, const TSet<FTile>& WantedTiles)
+{
+	if (PBG->MaxTiles <= 0 || PBG->GeneratedTiles.Num() <= PBG->MaxTiles) return false;
+	for (const TPair<FTile, FTileRecord>& Record : PBG->GeneratedTiles)
+	{
+		if (!WantedTiles.Contains(Record.Key)) return true;
+	}
+	return false;
+}
+
+static void EvictFarthestTiles(const ILCGenerator* Source, ULCPositionBasedGeneration* PBG, const TSet<FTile>& WantedTiles, const TArray<FLCGenerationPosition>& Positions)
+{
+	const int32 NumExcess = PBG->GeneratedTiles.Num() - PBG->MaxTiles;
+	if (PBG->MaxTiles <= 0 || NumExcess <= 0) return;
+
+	TArray<FTile> Tiles;
+	for (const TPair<FTile, FTileRecord>& Record : PBG->GeneratedTiles)
+	{
+		if (!WantedTiles.Contains(Record.Key)) Tiles.Add(Record.Key);
+	}
+	if (Tiles.IsEmpty()) return;
+
+	SortByDistance(Tiles, Positions, PBG->bGeodeticTiles);
+	Tiles.RemoveAt(0, FMath::Max(0, Tiles.Num() - NumExcess));
+
+	const TSet<UObject*> Objects = PBG->EvictTiles(Tiles);
+	if (Objects.IsEmpty()) return;
+
+	TArray<AActor*> Generators;
+	UGameplayStatics::GetAllActorsWithInterface(PBG, ULCGenerator::StaticClass(), Generators);
+	for (AActor* Actor : Generators)
+	{
+		if (ILCGenerator* Generator = Cast<ILCGenerator>(Actor)) Generator->OnObjectsEvicted(Source, Objects);
+	}
+	ILCGenerator::DestroyObjects(Objects.Array());
 }
 
 FLCGenerationJob ILCGenerator::PrepareGeneration(FName SpawnedActorsPathOverride, bool bIsUserInitiated)
@@ -317,7 +355,7 @@ bool ILCGenerator::NeedsGeneration()
 	TArray<FLCGenerationPosition> Positions;
 	FText Error;
 	if (!GetWantedTiles(PBG, WantedTiles, Positions, Error)) return true;
-	return !GetMissingTiles(PBG, WantedTiles, &Dependencies, &Positions).IsEmpty();
+	return !GetMissingTiles(PBG, WantedTiles, &Dependencies, &Positions).IsEmpty() || HasEvictableTiles(PBG, WantedTiles);
 }
 
 uint32 ILCGenerator::GetDependenciesGenerationCount() const
@@ -340,7 +378,11 @@ void ILCGenerator::GenerateInBackground()
 	if (CurrentStatus == EGeneratorStatus::Generating) return;
 	if (!NeedsGeneration())
 	{
-		RefreshGeneratedTiles_GameThread(false);
+		const uint64 Version = GlobalGenerationVersion.load(std::memory_order_relaxed);
+		if (LastRefreshGlobalVersion != Version)
+		{
+			if (RefreshGeneratedTiles_GameThread(false)) LastRefreshGlobalVersion = Version;
+		}
 		return;
 	}
 	CurrentStatus = EGeneratorStatus::Generating;
@@ -393,6 +435,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool
 	bool bFoundTiles = false;
 	bool bGroupFirstTiles = false;
 	bool bWaiting = false;
+	bool bHasEvictable = false;
 	bool bPositionBased = false;
 	uint32 DepGenCount = 0;
 
@@ -402,7 +445,11 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool
 		if (!WeakSelf.IsValid()) return false;
 		const EGeneratorStatus NextStatus = bSuccess ? EGeneratorStatus::Success : FailedStatus();
 		if (!bPositionBased && NextStatus != EGeneratorStatus::Idle) LastDependenciesGenerationCount = DepGenCount;
-		if (bSuccess) GenerationCount++;
+		if (bSuccess)
+		{
+			if (!bPositionBased || !MissingTiles.IsEmpty()) GenerationCount++;
+			if (!bPositionBased) BumpGlobalGenerationVersion();
+		}
 		CurrentStatus = NextStatus;
 		GenerationFinished(bSuccess);
 		return bSuccess;
@@ -423,6 +470,7 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool
 		bFoundTiles = GetWantedTiles(PBG, WantedTiles, Positions, Error);
 		MissingTiles = GetMissingTiles(PBG, WantedTiles, bIsUserInitiated ? nullptr : &Dependencies, &Positions);
 		bWaiting = PBG->NumWaitingTiles > 0;
+		bHasEvictable = HasEvictableTiles(PBG, WantedTiles);
 		SortByDistance(MissingTiles, Positions, PBG->bGeodeticTiles);
 		PBG->PendingTiles = TSet<FTile>(MissingTiles);
 		return true;
@@ -442,8 +490,20 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool
 			return false;
 		}
 
+		if ((WantedTiles.IsEmpty() || (MissingTiles.IsEmpty() && bWaiting)) && !bHasEvictable)
+		{
+			CurrentStatus = EGeneratorStatus::Idle;
+			return true;
+		}
 		if (WantedTiles.IsEmpty() || (MissingTiles.IsEmpty() && bWaiting))
 		{
+			Concurrency::RunOnGameThreadAndWait([this, WeakSelf, WeakPBG, WantedTiles, Positions, bIsUserInitiated]() {
+				if (!WeakSelf.IsValid() || !WeakPBG.IsValid()) return false;
+				EvictFarthestTiles(this, WeakPBG.Get(), WantedTiles, Positions);
+				const uint64 Version = GlobalGenerationVersion.load(std::memory_order_relaxed);
+				if (RefreshGeneratedTiles_GameThread(bIsUserInitiated)) LastRefreshGlobalVersion = Version;
+				return true;
+			});
 			CurrentStatus = EGeneratorStatus::Idle;
 			return true;
 		}
@@ -485,14 +545,18 @@ bool ILCGenerator::Generate(FName SpawnedActorsPath, bool bIsUserInitiated, bool
 		}
 		if (!Concurrency::RunManyAndWait<TFunction<bool()>>(ConcurrentRuns, [](TFunction<bool()> Run) { return Run(); })) bSuccess = false;
 
-		Concurrency::RunOnGameThreadAndWait([WeakPBG, WantedTiles]() {
-			if (!WeakPBG.IsValid()) return false;
-			DestroyObjects(WeakPBG->EvictTiles(WantedTiles));
+		Concurrency::RunOnGameThreadAndWait([this, WeakSelf = Self, WeakPBG, WantedTiles, Positions]() {
+			if (!WeakSelf.IsValid() || !WeakPBG.IsValid()) return false;
+			EvictFarthestTiles(this, WeakPBG.Get(), WantedTiles, Positions);
 			return true;
 		});
 
 		if (!Concurrency::RunOnGameThreadAndWait([this, WeakSelf, bIsUserInitiated]() {
-			return WeakSelf.IsValid() && RefreshGeneratedTiles_GameThread(bIsUserInitiated);
+			if (!WeakSelf.IsValid()) return false;
+			const uint64 Version = GlobalGenerationVersion.load(std::memory_order_relaxed);
+			if (!RefreshGeneratedTiles_GameThread(bIsUserInitiated)) return false;
+			LastRefreshGlobalVersion = Version;
+			return true;
 		}))
 		{
 			bSuccess = false;
@@ -569,6 +633,8 @@ bool ILCGenerator::DeleteGeneratedObjects_GameThread(bool bSkipPrompt)
 	if (IsValid(PositionBasedGeneration) && !Destroyed.IsEmpty()) PositionBasedGeneration->OnTilesDestroyed.Broadcast(Destroyed);
 
 	DestroyObjects(GeneratedObjects);
+	BumpGlobalGenerationVersion();
+	LastRefreshGlobalVersion = 0;
 
 	if (CurrentStatus != EGeneratorStatus::Generating) ResetGeneratorStatus();
 	return true;

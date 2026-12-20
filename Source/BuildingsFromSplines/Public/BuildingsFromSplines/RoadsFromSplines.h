@@ -278,6 +278,8 @@ public:
 
 	virtual TArray<UObject*> GetGeneratedObjects() const override;
 
+	virtual void OnObjectsEvicted(const ILCGenerator* Source, const TSet<UObject*>& Objects) override;
+
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override;
 
 #if WITH_EDITOR
@@ -343,6 +345,7 @@ protected:
 
 	void DestroyJunctionMeshes(int32 JunctionNode);
 	void DestroyMeshesAtJunctionNodes(const TArray<int32>& TouchedNodeIndices);
+	void RebuildMeshesAtNodes(const TArray<int32>& NodeIndices);
 
 	void SampleFilletInnerEdge(USplineMeshComponent* Mesh, const FVector& JunctionCenter, TArray<FVector>& OutPoints) const;
 	void FillJunctionInterior(int32 JunctionNode, TArray<FVector> BoundaryWorld);

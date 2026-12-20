@@ -75,7 +75,7 @@ public:
 
 	static TMap<FString, FString> FieldsFromFeature(OGRFeature* Feature);
 	/* bToWGS84: transforms the geometries from the CRS of their layer to WGS84. Bounds4326 (South, West, North, East), if not null, crops the layers to this WGS84 box. */
-	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr, bool bExteriorRingsOnly = false);
+	static TArray<FPointList> GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints = false, bool bToWGS84 = false, const double* Bounds4326 = nullptr, bool bExteriorRingsOnly = false, TSet<FString>* OutSkippedFeatures = nullptr);
 	static void AddPointList(OGRLineString* LineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointList(OGRPoint* Point, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
 	static void AddPointLists(OGRMultiLineString* MultiLineString, TArray<FPointList> &PointLists, TMap<FString, FString> &Fields);
@@ -97,7 +97,10 @@ public:
 	static bool ExportPolygons(const TArray<TArray<FVector>> &PointLists, const FString &File);
 	static bool WriteHeightmapDataToTIF(const FString& File, int32 SizeX, int32 SizeY, uint16* HeightmapData);
 
+	static TArray<FString> GetFeatureIds(const TMap<FString, FString>& Fields);
+
 	// returns false if feature was already there, and true otherwise
+	static bool AddFeature(TSet<FString> &AlreadyHandledFeatures, const TMap<FString, FString>& Fields, TArray<FString>* OutIds = nullptr);
 	static bool AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature *Feature);
 
 	static bool IsInFeatureSubset(OGRFeature* Feature, int32 SubsetCount, int32 SubsetIndex);

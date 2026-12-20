@@ -72,6 +72,10 @@ public:
 
 	virtual bool Cleanup_Implementation(bool bSkipPrompt) override;
 
+	/* Stop tracking a generated actor, so that this generator no longer deletes it */
+	UFUNCTION(BlueprintCallable, Category = "Generation")
+	void ReleaseActor(AActor* Actor);
+
 	static bool RunOffGameThreadActorBuild(
 		TWeakObjectPtr<AActor> WeakActor,
 		TFunction<bool()> Prepare,
@@ -84,6 +88,8 @@ protected:
 	virtual bool BeginGeneration() { return true; }
 
 	virtual void OnCleanup() {}
+
+	void DeleteSpawnedActors(const TSet<AActor*>& Actors);
 
 	virtual TArray<FLCActorSpawner> GetSpawners(bool bIsUserInitiated) PURE_VIRTUAL(AActorsGenerator::GetSpawners, return {};);
 

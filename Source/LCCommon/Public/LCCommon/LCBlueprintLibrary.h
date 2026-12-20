@@ -58,8 +58,13 @@ public:
 		return -1;
 	}
 
+	/* First hit of an actor with this tag, through the other actors */
+	static bool TraceActorWithTag(const UWorld* World, const FVector& Start, const FVector& End, FName Tag, FHitResult& OutHit);
+
 	UFUNCTION(BlueprintCallable, Category="LandscapeCombinator")
 	static TArray<AActor*> FindActors(UWorld *World, FName Tag);
+
+	static TSet<TObjectPtr<USplineComponent>> GetSplineComponents(const TSet<UObject*>& Actors);
 
 	static TSet<TObjectPtr<USplineComponent>> FindSplineComponents(UWorld *World, bool bIsUserInitiated, FName Tag, FName ComponentTag);
 

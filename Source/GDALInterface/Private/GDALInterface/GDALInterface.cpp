@@ -1232,16 +1232,20 @@ namespace
 	}
 }
 
-TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326, bool bExteriorRingsOnly)
+TArray<FPointList> GDALInterface::GetPointLists(GDALDataset *Dataset, TSet<FString> &AlreadyHandledFeatures, bool bAddSinglePoints, bool bToWGS84, const double* Bounds4326, bool bExteriorRingsOnly, TSet<FString>* OutSkippedFeatures)
 {
 	TArray<FPointList> PointLists;
 	int NumFeatures = 0;
 	ForEachFeatureGeometry(Dataset, bToWGS84, Bounds4326, [&](OGRFeature* Feature, OGRGeometry* Geometry)
 	{
-		if (!AddFeature(AlreadyHandledFeatures, Feature)) return;
-		NumFeatures += 1;
-
 		TMap<FString, FString> Fields = FieldsFromFeature(Feature);
+		TArray<FString> FeatureIds;
+		if (!AddFeature(AlreadyHandledFeatures, Fields, &FeatureIds))
+		{
+			if (OutSkippedFeatures) OutSkippedFeatures->Append(FeatureIds);
+			return;
+		}
+		NumFeatures += 1;
 		OGRwkbGeometryType GeometryType = wkbFlatten(Geometry->getGeometryType());
 
 		if (GeometryType == wkbMultiPolygon)
@@ -2014,27 +2018,29 @@ bool GDALInterface::IsInFeatureSubset(OGRFeature* Feature, int32 SubsetCount, in
 	return Value % SubsetCount == SubsetIndex;
 }
 
+TArray<FString> GDALInterface::GetFeatureIds(const TMap<FString, FString>& Fields)
+{
+	TArray<FString> Ids;
+	for (const TCHAR* Key : { TEXT("osm_id"), TEXT("osm_way_id") })
+	{
+		const FString* Id = Fields.Find(Key);
+		if (Id && !Id->IsEmpty()) Ids.Add(FString(Key) + TEXT(":") + *Id);
+	}
+	return Ids;
+}
+
+bool GDALInterface::AddFeature(TSet<FString> &AlreadyHandledFeatures, const TMap<FString, FString>& Fields, TArray<FString>* OutIds)
+{
+	TArray<FString> Ids = GetFeatureIds(Fields);
+	const bool bAlreadyHandled = Ids.ContainsByPredicate([&](const FString& Id) { return AlreadyHandledFeatures.Contains(Id); });
+	if (!bAlreadyHandled) AlreadyHandledFeatures.Append(Ids);
+	if (OutIds) *OutIds = MoveTemp(Ids);
+	return !bAlreadyHandled;
+}
+
 bool GDALInterface::AddFeature(TSet<FString> &AlreadyHandledFeatures, OGRFeature *Feature)
 {
-	if (!Feature) return false;
-	TMap<FString, FString> Fields = GDALInterface::FieldsFromFeature(Feature);
-	FString *OSMId = Fields.Find("osm_id");
-	FString *OSMWayId = Fields.Find("osm_way_id");
-
-	if (OSMId && !OSMId->IsEmpty() && AlreadyHandledFeatures.Contains(FString("osm_id:") + *OSMId)) return false;
-	if (OSMWayId && !OSMWayId->IsEmpty()  && AlreadyHandledFeatures.Contains(FString("osm_way_id:") + *OSMWayId)) return false;
-
-	if (OSMId && !OSMId->IsEmpty())
-	{
-		AlreadyHandledFeatures.Add(FString("osm_id:") + *OSMId);
-	}
-
-	if (OSMWayId && !OSMWayId->IsEmpty())
-	{
-		AlreadyHandledFeatures.Add(FString("osm_way_id:") + *OSMWayId);
-	}
-
-	return true;
+	return Feature && AddFeature(AlreadyHandledFeatures, FieldsFromFeature(Feature));
 }
 
 bool GDALInterface::RasterizeGeometryMask(OGRGeometry* Geometry, double MinX, double MaxX, double MinY, double MaxY, int Width, int Height, TArray<uint8>& OutMask, bool bAllTouched, int Supersampling)

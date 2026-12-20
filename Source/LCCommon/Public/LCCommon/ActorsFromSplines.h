@@ -36,6 +36,8 @@ public:
 	)
 	FName SplineComponentsTag;
 
+	virtual void OnObjectsEvicted(const ILCGenerator* Source, const TSet<UObject*>& Objects) override;
+
 #if WITH_EDITOR
 	virtual AActor* Duplicate(FName FromName, FName ToName) override;
 #endif
@@ -57,4 +59,5 @@ protected:
 
 private:
 	TSet<TObjectKey<USplineComponent>> ProcessedSplines;
+	TMap<TObjectKey<USplineComponent>, TArray<TWeakObjectPtr<AActor>>> ActorsBySpline;
 };

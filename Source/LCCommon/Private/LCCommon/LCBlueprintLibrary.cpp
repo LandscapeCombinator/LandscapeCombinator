@@ -71,6 +71,21 @@ bool ULCBlueprintLibrary::GetCmPerPixelForCRS(FString CRS, int &CmPerPixel)
 	}
 }
 
+bool ULCBlueprintLibrary::TraceActorWithTag(const UWorld* World, const FVector& Start, const FVector& End, FName Tag, FHitResult& OutHit)
+{
+	if (!IsValid(World) || Tag.IsNone()) return false;
+	TArray<FHitResult> Hits;
+	World->LineTraceMultiByObjectType(Hits, Start, End, FCollisionObjectQueryParams(ECC_WorldStatic));
+	const FHitResult* BestHit = nullptr;
+	for (const FHitResult& Candidate : Hits)
+	{
+		const AActor* Actor = Candidate.GetActor();
+		if (Actor && Actor->ActorHasTag(Tag) && (!BestHit || Candidate.Distance < BestHit->Distance)) BestHit = &Candidate;
+	}
+	if (BestHit) OutHit = *BestHit;
+	return BestHit != nullptr;
+}
+
 bool ULCBlueprintLibrary::GetEditorViewClientPosition(FVector &OutPosition)
 {
 #if WITH_EDITOR
@@ -115,6 +130,20 @@ TArray<AActor*> ULCBlueprintLibrary::FindActors(UWorld *World, FName Tag)
 	else UGameplayStatics::GetAllActorsWithTag(World, Tag, Actors);
 
 	return Actors;
+}
+
+TSet<TObjectPtr<USplineComponent>> ULCBlueprintLibrary::GetSplineComponents(const TSet<UObject*>& Actors)
+{
+	TSet<TObjectPtr<USplineComponent>> Result;
+	for (const UObject* Object : Actors)
+	{
+		const AActor* Actor = Cast<AActor>(Object);
+		if (!Actor) continue;
+
+		TInlineComponentArray<USplineComponent*> SplineComponents(Actor);
+		for (USplineComponent* SplineComponent : SplineComponents) Result.Add(SplineComponent);
+	}
+	return Result;
 }
 
 TSet<TObjectPtr<USplineComponent>> ULCBlueprintLibrary::FindSplineComponents(UWorld *World, bool bIsUserInitiated, FName Tag, FName ComponentTag)
