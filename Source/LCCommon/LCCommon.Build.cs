@@ -32,7 +32,8 @@ public class LCCommon : ModuleRules
 
 				// Landscape Combinator Dependencies
 				"GDALInterface",
-				"Coordinates"
+				"Coordinates",
+				"OSMUserData"
 			}
 		);
 
