@@ -5,8 +5,10 @@
 #include "CoreMinimal.h"
 #include "Components/SplineComponent.h"
 #include "Templates/Function.h"
+#include "Templates/UniquePtr.h"
 
 class USplineMeshComponent;
+struct FRoadGraphSpatial;
 
 struct FChainSample
 {
@@ -20,8 +22,6 @@ struct FRoadNode
 	TArray<int32> EdgeIndices;
 	bool bValid = true;
 
-	// Position(s) along the original spline chain(s) this node came from.
-	// Usually one entry; can pick up more via MergeNodeInto when chains join.
 	TArray<FChainSample> ChainSamples;
 };
 
@@ -39,26 +39,25 @@ struct FRoadGraph
 	TArray<FRoadNode> Nodes;
 	TArray<FRoadEdge> Edges;
 
-	const int32 SpatialHashCellSize = 200;
-	TMap<FIntVector, TArray<int32>> NodeSpatialHash;
-	TMap<FIntVector, TArray<int32>> EdgeSpatialHash;
-
 	double JoinDistance = 200.0;
 	double IntersectionClearRadius = 400.0;
 	int32 NextChainId = 0;
 
+	FRoadGraph();
+	~FRoadGraph();
+	FRoadGraph(const FRoadGraph&) = delete;
+	FRoadGraph& operator=(const FRoadGraph&) = delete;
+
 	void Reset();
 	bool IsJunctionNode(int32 NodeIndex) const;
-	FIntVector GetSpatialHashCell(const FVector& Location) const;
 
 	int32 AddNode(const FVector& Location);
 	int32 AddEdge(int32 StartNodeIndex, int32 EndNodeIndex, const FVector& StartTangent, const FVector& EndTangent);
 	void DeleteEdge(int32 EdgeIndex);
 	void RemoveEdgeFromNode(int32 NodeIndex, int32 EdgeIndex);
-	void AddEdgeToSpatialHash(int32 EdgeIndex);
-	void RemoveEdgeFromSpatialHash(int32 EdgeIndex);
 
 	TArray<int32> QueryNodesNear(const FVector& Location, double Radius) const;
+	TArray<int32> QueryNodesNearSegment(const FVector& A, const FVector& B, double Radius) const;
 	TArray<int32> QueryNodesInBounds(const FVector& Min, const FVector& Max) const;
 	TArray<int32> QueryEdgesNear(const FVector& Location, double Radius) const;
 	TArray<int32> QueryEdgesNearSegment(const FVector& A, const FVector& B, double Radius) const;
@@ -76,6 +75,8 @@ struct FRoadGraph
 		FOnEdgeRemoved OnEdgeRemoved);
 
 protected:
+	void IndexEdge(int32 EdgeIndex);
+	void UnindexEdge(int32 EdgeIndex);
 	void InvalidateNode(int32 NodeIndex);
 	void MergeNodeInto(int32 NodeToRemove, int32 NodeToKeep, FOnEdgeRemoved OnEdgeRemoved);
 	void ResolveCrossings(TSet<int32>& ChainSet, TArray<int32>& OutTouchedNodeIndices, FOnEdgeSplit OnEdgeSplit, FOnEdgeRemoved OnEdgeRemoved);
@@ -90,4 +91,7 @@ protected:
 	bool FindNearestCrossing(int32 EdgeA, int32& OutEdgeB, FVector& OutLocation) const;
 
 	bool AbsorbDanglingStubs(const TArray<int32>& JunctionSeeds, FOnEdgeRemoved OnEdgeRemoved);
+
+private:
+	TUniquePtr<FRoadGraphSpatial> Spatial;
 };

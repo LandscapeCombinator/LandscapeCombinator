@@ -3,8 +3,26 @@
 #include "BuildingsFromSplines/RoadGraph.h"
 #include "BuildingsFromSplines/LogBuildingsFromSplines.h"
 
+#include "Spatial/SparseDynamicOctree3.h"
+
+struct FRoadGraphSpatial
+{
+	UE::Geometry::FSparseDynamicOctree3 NodeTree;
+	UE::Geometry::FSparseDynamicOctree3 EdgeTree;
+
+	FRoadGraphSpatial()
+	{
+		NodeTree.RootDimension = 50000.0;
+		NodeTree.SetMaxTreeDepth(8);
+		EdgeTree.RootDimension = 50000.0;
+		EdgeTree.SetMaxTreeDepth(8);
+	}
+};
+
 namespace
 {
+	constexpr double SegmentQueryChunkCm = 50000.0;
+
 	double ProjectParam(const FVector& A, const FVector& B, const FVector& P)
 	{
 		const FVector AB = B - A;
@@ -12,10 +30,31 @@ namespace
 		return (LenSq > KINDA_SMALL_NUMBER) ? FMath::Clamp(FVector::DotProduct(P - A, AB) / LenSq, 0.0, 1.0) : 0.0;
 	}
 
-	FVector ClosestPointOnSegment(const FVector& P, const FVector& A, const FVector& B, double& OutT)
+	template<typename CallbackType>
+	void QueryTreeAlongSegment(const UE::Geometry::FSparseDynamicOctree3& Tree, const FVector& A, const FVector& B, double Radius, CallbackType&& Visit)
 	{
-		OutT = ProjectParam(A, B, P);
-		return FMath::Lerp(A, B, OutT);
+		const double Dist = FVector::Dist(A, B);
+		const int32 Chunks = FMath::Max(1, FMath::CeilToInt(Dist / SegmentQueryChunkCm));
+		const FVector Expand(Radius);
+		if (Chunks == 1)
+		{
+			const UE::Geometry::FAxisAlignedBox3d Box(A.ComponentMin(B) - Expand, A.ComponentMax(B) + Expand);
+			Tree.RangeQuery(Box, [&](int32 Id) { Visit(Id); });
+			return;
+		}
+		TSet<int32> Seen;
+		for (int32 i = 0; i < Chunks; i++)
+		{
+			const FVector P0 = FMath::Lerp(A, B, static_cast<double>(i) / Chunks);
+			const FVector P1 = (i + 1 == Chunks) ? B : FMath::Lerp(A, B, static_cast<double>(i + 1) / Chunks);
+			const UE::Geometry::FAxisAlignedBox3d Box(P0.ComponentMin(P1) - Expand, P0.ComponentMax(P1) + Expand);
+			Tree.RangeQuery(Box, [&](int32 Id)
+			{
+				bool bAlreadyIn = false;
+				Seen.Add(Id, &bAlreadyIn);
+				if (!bAlreadyIn) Visit(Id);
+			});
+		}
 	}
 
 	bool TryFindPlanCrossing(const FVector& A0, const FVector& A1, const FVector& B0, const FVector& B1, double JoinDistance, FVector& OutLocation)
@@ -43,12 +82,14 @@ namespace
 	}
 }
 
+FRoadGraph::FRoadGraph() : Spatial(MakeUnique<FRoadGraphSpatial>()) {}
+FRoadGraph::~FRoadGraph() = default;
+
 void FRoadGraph::Reset()
 {
 	Nodes.Empty();
 	Edges.Empty();
-	NodeSpatialHash.Empty();
-	EdgeSpatialHash.Empty();
+	Spatial = MakeUnique<FRoadGraphSpatial>();
 	NextChainId = 0;
 }
 
@@ -57,63 +98,35 @@ bool FRoadGraph::IsJunctionNode(int32 NodeIndex) const
 	return Nodes.IsValidIndex(NodeIndex) && Nodes[NodeIndex].EdgeIndices.Num() > 2;
 }
 
-FIntVector FRoadGraph::GetSpatialHashCell(const FVector& Location) const
-{
-	return FIntVector(
-		FMath::FloorToInt(Location.X / SpatialHashCellSize),
-		FMath::FloorToInt(Location.Y / SpatialHashCellSize),
-		FMath::FloorToInt(Location.Z / SpatialHashCellSize));
-}
-
 int32 FRoadGraph::AddNode(const FVector& Location)
 {
+	if (Location.ContainsNaN()) return INDEX_NONE;
 	FRoadNode NewNode;
 	NewNode.Location = Location;
 	const int32 NewIndex = Nodes.Add(NewNode);
-	NodeSpatialHash.FindOrAdd(GetSpatialHashCell(Location)).Add(NewIndex);
+	Spatial->NodeTree.InsertObject(NewIndex, UE::Geometry::FAxisAlignedBox3d(Location, Location));
 	UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("AddNode: Created Node %d at %s"), NewIndex, *Location.ToString());
 	return NewIndex;
 }
 
 void FRoadGraph::InvalidateNode(int32 NodeIndex)
 {
-	const FIntVector Cell = GetSpatialHashCell(Nodes[NodeIndex].Location);
-	if (TArray<int32>* CellNodes = NodeSpatialHash.Find(Cell))
-	{
-		CellNodes->Remove(NodeIndex);
-		if (CellNodes->Num() == 0) NodeSpatialHash.Remove(Cell);
-	}
+	Spatial->NodeTree.RemoveObject(NodeIndex);
 	Nodes[NodeIndex].bValid = false;
+	UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("InvalidateNode: Node %d marked invalid."), NodeIndex);
 }
 
-void FRoadGraph::AddEdgeToSpatialHash(int32 EdgeIndex)
+void FRoadGraph::IndexEdge(int32 EdgeIndex)
 {
 	const FRoadEdge& Edge = Edges[EdgeIndex];
 	const FVector& A = Nodes[Edge.StartNodeIndex].Location;
 	const FVector& B = Nodes[Edge.EndNodeIndex].Location;
-	const FIntVector CellMin = GetSpatialHashCell(A.ComponentMin(B)) - FIntVector(1);
-	const FIntVector CellMax = GetSpatialHashCell(A.ComponentMax(B)) + FIntVector(1);
-	for (int32 x = CellMin.X; x <= CellMax.X; x++)
-	for (int32 y = CellMin.Y; y <= CellMax.Y; y++)
-	for (int32 z = CellMin.Z; z <= CellMax.Z; z++)
-		EdgeSpatialHash.FindOrAdd(FIntVector(x, y, z)).AddUnique(EdgeIndex);
+	Spatial->EdgeTree.InsertObject(EdgeIndex, UE::Geometry::FAxisAlignedBox3d(A.ComponentMin(B), A.ComponentMax(B)));
 }
 
-void FRoadGraph::RemoveEdgeFromSpatialHash(int32 EdgeIndex)
+void FRoadGraph::UnindexEdge(int32 EdgeIndex)
 {
-	const FRoadEdge& Edge = Edges[EdgeIndex];
-	const FVector& A = Nodes[Edge.StartNodeIndex].Location;
-	const FVector& B = Nodes[Edge.EndNodeIndex].Location;
-	const FIntVector CellMin = GetSpatialHashCell(A.ComponentMin(B)) - FIntVector(1);
-	const FIntVector CellMax = GetSpatialHashCell(A.ComponentMax(B)) + FIntVector(1);
-	for (int32 x = CellMin.X; x <= CellMax.X; x++)
-	for (int32 y = CellMin.Y; y <= CellMax.Y; y++)
-	for (int32 z = CellMin.Z; z <= CellMax.Z; z++)
-		if (TArray<int32>* Cell = EdgeSpatialHash.Find(FIntVector(x, y, z)))
-		{
-			Cell->Remove(EdgeIndex);
-			if (Cell->Num() == 0) EdgeSpatialHash.Remove(FIntVector(x, y, z));
-		}
+	Spatial->EdgeTree.RemoveObject(EdgeIndex);
 }
 
 int32 FRoadGraph::AddEdge(int32 StartNodeIndex, int32 EndNodeIndex, const FVector& StartTangent, const FVector& EndTangent)
@@ -128,9 +141,10 @@ int32 FRoadGraph::AddEdge(int32 StartNodeIndex, int32 EndNodeIndex, const FVecto
 	NewEdge.StartTangentWorld = StartTangent;
 	NewEdge.EndTangentWorld = EndTangent;
 	const int32 EdgeIndex = Edges.Add(NewEdge);
+
 	Nodes[StartNodeIndex].EdgeIndices.Add(EdgeIndex);
 	Nodes[EndNodeIndex].EdgeIndices.Add(EdgeIndex);
-	AddEdgeToSpatialHash(EdgeIndex);
+	IndexEdge(EdgeIndex);
 	UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("AddEdge: Created Edge %d connecting Node %d and Node %d"), EdgeIndex, StartNodeIndex, EndNodeIndex);
 	return EdgeIndex;
 }
@@ -148,7 +162,7 @@ void FRoadGraph::DeleteEdge(int32 EdgeIndex)
 	FRoadEdge& Edge = Edges[EdgeIndex];
 	if (!Edge.bValid) return;
 
-	RemoveEdgeFromSpatialHash(EdgeIndex);
+	UnindexEdge(EdgeIndex);
 	RemoveEdgeFromNode(Edge.StartNodeIndex, EdgeIndex);
 	RemoveEdgeFromNode(Edge.EndNodeIndex, EdgeIndex);
 	Edge.bValid = false;
@@ -157,53 +171,89 @@ void FRoadGraph::DeleteEdge(int32 EdgeIndex)
 TArray<int32> FRoadGraph::QueryNodesNear(const FVector& Location, double Radius) const
 {
 	TArray<int32> Result;
-	const FIntVector CellMin = GetSpatialHashCell(Location - FVector(Radius));
-	const FIntVector CellMax = GetSpatialHashCell(Location + FVector(Radius));
-	for (int32 x = CellMin.X; x <= CellMax.X; x++)
-	for (int32 y = CellMin.Y; y <= CellMax.Y; y++)
-	for (int32 z = CellMin.Z; z <= CellMax.Z; z++)
-		if (const TArray<int32>* Cell = NodeSpatialHash.Find(FIntVector(x, y, z)))
-			for (int32 NodeIndex : *Cell)
-				Result.AddUnique(NodeIndex);
+	if (Location.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.0) return Result;
+	const double RadiusSq = FMath::Square(Radius);
+	const FVector Expand(Radius);
+	Spatial->NodeTree.RangeQuery(UE::Geometry::FAxisAlignedBox3d(Location - Expand, Location + Expand), [&](int32 NodeIndex)
+	{
+		if (Nodes.IsValidIndex(NodeIndex) && Nodes[NodeIndex].bValid && FVector::DistSquared(Nodes[NodeIndex].Location, Location) <= RadiusSq)
+		{
+			Result.Add(NodeIndex);
+		}
+	});
+	return Result;
+}
+
+TArray<int32> FRoadGraph::QueryNodesNearSegment(const FVector& A, const FVector& B, double Radius) const
+{
+	TArray<int32> Result;
+	if (A.ContainsNaN() || B.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.0) return Result;
+	const double RadiusSq = FMath::Square(Radius);
+	QueryTreeAlongSegment(Spatial->NodeTree, A, B, Radius, [&](int32 NodeIndex)
+	{
+		if (Nodes.IsValidIndex(NodeIndex) && Nodes[NodeIndex].bValid && FVector::DistSquared(Nodes[NodeIndex].Location, FMath::ClosestPointOnSegment(Nodes[NodeIndex].Location, A, B)) <= RadiusSq)
+		{
+			Result.Add(NodeIndex);
+		}
+	});
 	return Result;
 }
 
 TArray<int32> FRoadGraph::QueryNodesInBounds(const FVector& Min, const FVector& Max) const
 {
 	TArray<int32> Result;
-	const FIntVector CellMin = GetSpatialHashCell(Min);
-	const FIntVector CellMax = GetSpatialHashCell(Max);
-	for (int32 x = CellMin.X; x <= CellMax.X; x++)
-	for (int32 y = CellMin.Y; y <= CellMax.Y; y++)
-	for (int32 z = CellMin.Z; z <= CellMax.Z; z++)
-		if (const TArray<int32>* Cell = NodeSpatialHash.Find(FIntVector(x, y, z)))
-			for (int32 NodeIndex : *Cell)
-				if (Nodes[NodeIndex].bValid) Result.AddUnique(NodeIndex);
+	if (Min.ContainsNaN() || Max.ContainsNaN()) return Result;
+	const UE::Geometry::FAxisAlignedBox3d Box(Min, Max);
+	Spatial->NodeTree.RangeQuery(Box, [&](int32 NodeIndex)
+	{
+		if (Nodes.IsValidIndex(NodeIndex) && Nodes[NodeIndex].bValid && Box.Contains(Nodes[NodeIndex].Location))
+		{
+			Result.Add(NodeIndex);
+		}
+	});
 	return Result;
 }
 
 TArray<int32> FRoadGraph::QueryEdgesInBounds(const FVector& Min, const FVector& Max) const
 {
 	TArray<int32> Result;
-	const FIntVector CellMin = GetSpatialHashCell(Min);
-	const FIntVector CellMax = GetSpatialHashCell(Max);
-	for (int32 x = CellMin.X; x <= CellMax.X; x++)
-	for (int32 y = CellMin.Y; y <= CellMax.Y; y++)
-	for (int32 z = CellMin.Z; z <= CellMax.Z; z++)
-		if (const TArray<int32>* Cell = EdgeSpatialHash.Find(FIntVector(x, y, z)))
-			for (int32 EdgeIndex : *Cell)
-				if (Edges[EdgeIndex].bValid) Result.AddUnique(EdgeIndex);
+	if (Min.ContainsNaN() || Max.ContainsNaN()) return Result;
+	const UE::Geometry::FAxisAlignedBox3d QueryBox(Min, Max);
+	Spatial->EdgeTree.RangeQuery(QueryBox, [&](int32 EdgeIndex)
+	{
+		if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) return;
+		const FVector& EA = Nodes[Edges[EdgeIndex].StartNodeIndex].Location;
+		const FVector& EB = Nodes[Edges[EdgeIndex].EndNodeIndex].Location;
+		if (QueryBox.Intersects(UE::Geometry::FAxisAlignedBox3d(EA.ComponentMin(EB), EA.ComponentMax(EB))))
+		{
+			Result.Add(EdgeIndex);
+		}
+	});
 	return Result;
 }
 
 TArray<int32> FRoadGraph::QueryEdgesNear(const FVector& Location, double Radius) const
 {
+	if (Location.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.0) return {};
 	return QueryEdgesInBounds(Location - FVector(Radius), Location + FVector(Radius));
 }
 
 TArray<int32> FRoadGraph::QueryEdgesNearSegment(const FVector& A, const FVector& B, double Radius) const
 {
-	return QueryEdgesInBounds(A.ComponentMin(B) - FVector(Radius), A.ComponentMax(B) + FVector(Radius));
+	TArray<int32> Result;
+	if (A.ContainsNaN() || B.ContainsNaN() || !FMath::IsFinite(Radius) || Radius < 0.0) return Result;
+	const double RadiusSq = FMath::Square(Radius);
+	QueryTreeAlongSegment(Spatial->EdgeTree, A, B, Radius, [&](int32 EdgeIndex)
+	{
+		if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) return;
+		FVector P1, P2;
+		FMath::SegmentDistToSegmentSafe(A, B, Nodes[Edges[EdgeIndex].StartNodeIndex].Location, Nodes[Edges[EdgeIndex].EndNodeIndex].Location, P1, P2);
+		if (FVector::DistSquared(P1, P2) <= RadiusSq)
+		{
+			Result.Add(EdgeIndex);
+		}
+	});
+	return Result;
 }
 
 bool FRoadGraph::EdgesShareNode(int32 EdgeA, int32 EdgeB) const
@@ -232,13 +282,13 @@ void FRoadGraph::SplitEdgeAt(int32 EdgeIndex, int32 AtNode, int32& OutLeft, int3
 	OutRight = AddEdge(AtNode, Old.EndNodeIndex, SplitTangent, Old.EndTangentWorld);
 
 	DeleteEdge(EdgeIndex);
-	OnEdgeSplit(OutLeft, EdgeIndex);
-	OnEdgeSplit(OutRight, EdgeIndex);
+	if (OutLeft != INDEX_NONE) OnEdgeSplit(OutLeft, EdgeIndex);
+	if (OutRight != INDEX_NONE) OnEdgeSplit(OutRight, EdgeIndex);
 
 	if (ChainSet && ChainSet->Remove(EdgeIndex) > 0)
 	{
-		ChainSet->Add(OutLeft);
-		ChainSet->Add(OutRight);
+		if (OutLeft != INDEX_NONE) ChainSet->Add(OutLeft);
+		if (OutRight != INDEX_NONE) ChainSet->Add(OutRight);
 	}
 
 	UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("SplitEdgeAt: Split Edge %d at Node %d. Created Left %d, Right %d"), EdgeIndex, AtNode, OutLeft, OutRight);
@@ -277,7 +327,7 @@ void FRoadGraph::MergeNodeInto(int32 NodeToRemove, int32 NodeToKeep, FOnEdgeRemo
 
 	for (int32 EdgeIndex : Nodes[NodeToRemove].EdgeIndices)
 	{
-		RemoveEdgeFromSpatialHash(EdgeIndex);
+		UnindexEdge(EdgeIndex);
 		FRoadEdge& Edge = Edges[EdgeIndex];
 
 		UE_LOG(LogBuildingsFromSplines, Verbose, TEXT("  * Processing edge %d (StartNode: %d, EndNode: %d, bValid: %d)"), 
@@ -295,7 +345,7 @@ void FRoadGraph::MergeNodeInto(int32 NodeToRemove, int32 NodeToKeep, FOnEdgeRemo
 			continue; 
 		}
 
-		AddEdgeToSpatialHash(EdgeIndex);
+		IndexEdge(EdgeIndex);
 		Nodes[NodeToKeep].EdgeIndices.AddUnique(EdgeIndex);
 	}
 
@@ -342,6 +392,7 @@ void FRoadGraph::ResolveCrossings(TSet<int32>& ChainSet, TArray<int32>& OutTouch
 		if (NewNode == INDEX_NONE)
 		{
 			NewNode = AddNode(CrossingLocation);
+			if (NewNode == INDEX_NONE) continue;
 		}
 		OutTouchedNodeIndices.AddUnique(NewNode);
 
@@ -422,9 +473,10 @@ bool FRoadGraph::TrySnapToSegment(int32 NodeIndex, TArray<int32>& OutTouchedNode
 		if (IsSameChainWithinDistance(NodeIndex, Edges[Other].StartNodeIndex, JoinDistance) ||
 			IsSameChainWithinDistance(NodeIndex, Edges[Other].EndNodeIndex, JoinDistance)) continue;
 
-		double T;
-		const FVector P = ClosestPointOnSegment(Location,
-			Nodes[Edges[Other].StartNodeIndex].Location, Nodes[Edges[Other].EndNodeIndex].Location, T);
+		const FVector& SegStart = Nodes[Edges[Other].StartNodeIndex].Location;
+		const FVector& SegEnd = Nodes[Edges[Other].EndNodeIndex].Location;
+		const double T = ProjectParam(SegStart, SegEnd, Location);
+		const FVector P = FMath::ClosestPointOnSegment(Location, SegStart, SegEnd);
 		if (T <= 1e-3 || T >= 1.0 - 1e-3) continue; // near an existing endpoint: TrySnapToNode's job
 
 		const double Dist = FVector::Dist(Location, P);
@@ -433,6 +485,7 @@ bool FRoadGraph::TrySnapToSegment(int32 NodeIndex, TArray<int32>& OutTouchedNode
 	if (BestEdge == INDEX_NONE) return false;
 
 	const int32 NewNode = AddNode(BestPoint);
+	if (NewNode == INDEX_NONE) return false;
 	int32 Left, Right;
 	SplitEdgeAt(BestEdge, NewNode, Left, Right, OnEdgeSplit, ChainSet);
 	MergeNodeInto(NodeIndex, NewNode, OnEdgeRemoved);
@@ -538,12 +591,18 @@ TArray<int32> FRoadGraph::AddNodedChain(
 	OutTouchedNodeIndices.Reset();
 	if (Points.Num() < 2 || Points.Num() != Tangents.Num()) return {};
 
+	for (int32 i = 0; i < Points.Num(); i++)
+	{
+		if (Points[i].ContainsNaN() || Tangents[i].ContainsNaN()) return {};
+	}
+
 	const int32 ChainId = NextChainId++;
 	TArray<int32> ChainNodes;
 	double ArcLength = 0.0;
 	for (int32 i = 0; i < Points.Num(); i++)
 	{
 		const int32 NodeIndex = AddNode(Points[i]);
+		if (NodeIndex == INDEX_NONE) return {};
 		if (i > 0) ArcLength += FVector::Dist(Points[i - 1], Points[i]);
 		Nodes[NodeIndex].ChainSamples.Add({ ChainId, ArcLength });
 		ChainNodes.Add(NodeIndex);
@@ -592,8 +651,7 @@ TArray<int32> FRoadGraph::AddNodedChain(
 		if (!Edges.IsValidIndex(EdgeIndex) || !Edges[EdgeIndex].bValid) continue;
 		const FVector& SegA = Nodes[Edges[EdgeIndex].StartNodeIndex].Location;
 		const FVector& SegB = Nodes[Edges[EdgeIndex].EndNodeIndex].Location;
-		const FVector Margin(JoinDistance);
-		for (int32 Nearby : QueryNodesInBounds(SegA.ComponentMin(SegB) - Margin, SegA.ComponentMax(SegB) + Margin))
+		for (int32 Nearby : QueryNodesNearSegment(SegA, SegB, JoinDistance))
 		{
 			if (Nodes[Nearby].EdgeIndices.Num() == 1)
 			{

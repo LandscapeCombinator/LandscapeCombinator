@@ -1094,30 +1094,39 @@ bool ARoadsFromSplines::BuildEdgesForSpline(USplineComponent* OriginalSpline, co
 
 	if (Points.Num() < 2) return false;
 
+	TSet<int32> SplitSourceEdges;
+	auto RemoveEdgeRecord = [&](int32 EdgeIndex) {
+		TWeakObjectPtr<USplineComponent> OwnerSpline = OriginalSpline;
+		if (const FRoadEdgeSplineData* Data = EdgeSplineData.Find(EdgeIndex))
+		{
+			if (Data->OriginalSplineComponent.IsValid()) OwnerSpline = Data->OriginalSplineComponent;
+		}
+		EdgeSplineData.Remove(EdgeIndex);
+		if (TArray<int32>* Indices = SplineToEdgeIndices.Find(OwnerSpline))
+			Indices->RemoveSwap(EdgeIndex);
+	};
+
 	auto OnEdgeSplit = [&](int32 NewEdgeIndex, int32 SourceEdgeIndex) {
 		DestroyEdgeMesh(SourceEdgeIndex);
+		SplitSourceEdges.Add(SourceEdgeIndex);
+		if (NewEdgeIndex == INDEX_NONE) return;
 
-		if (FRoadEdgeSplineData* SourceData = EdgeSplineData.Find(SourceEdgeIndex))
-		{
-			FRoadEdgeSplineData& NewData = EdgeSplineData.Add(NewEdgeIndex);
-			NewData.OriginalSplineComponent = SourceData->OriginalSplineComponent;
-		}
-		else
-		{
-			EdgeSplineData.Add(NewEdgeIndex).OriginalSplineComponent = OriginalSpline;
-		}
-		SplineToEdgeIndices.FindOrAdd(OriginalSpline).AddUnique(NewEdgeIndex);
+		const FRoadEdgeSplineData* SourceData = EdgeSplineData.Find(SourceEdgeIndex);
+		const TWeakObjectPtr<USplineComponent> SourceSpline = (SourceData && SourceData->OriginalSplineComponent.IsValid())
+			? SourceData->OriginalSplineComponent
+			: TWeakObjectPtr<USplineComponent>(OriginalSpline);
+		EdgeSplineData.Add(NewEdgeIndex).OriginalSplineComponent = SourceSpline;
+		SplineToEdgeIndices.FindOrAdd(SourceSpline).AddUnique(NewEdgeIndex);
 	};
 
 	auto OnEdgeRemoved = [&](int32 RemovedEdgeIndex) {
 		DestroyEdgeMesh(RemovedEdgeIndex);
-		EdgeSplineData.Remove(RemovedEdgeIndex);
-		if (TArray<int32>* Indices = SplineToEdgeIndices.Find(OriginalSpline))
-			Indices->Remove(RemovedEdgeIndex);
+		RemoveEdgeRecord(RemovedEdgeIndex);
 	};
 
 	TArray<int32> TouchedNodeIndices;
 	TArray<int32> NewEdgeIndices = RoadGraph.AddNodedChain(Points, Tangents, bClosedLoop, TouchedNodeIndices, OnEdgeSplit, OnEdgeRemoved);
+	for (const int32 SplitEdge : SplitSourceEdges) RemoveEdgeRecord(SplitEdge);
 
 	if (NewEdgeIndices.Num() == 0) return false;
 
