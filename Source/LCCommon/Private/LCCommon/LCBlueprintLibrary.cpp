@@ -274,6 +274,19 @@ TArray<AActor*> ULCBlueprintLibrary::FindActors(UWorld *World, FName Tag)
 	return Actors;
 }
 
+TArray<FVector> ULCBlueprintLibrary::GetSplinePoints(const USplineComponent* SplineComponent, const FTransform& Frame)
+{
+	TArray<FVector> Points;
+	if (!IsValid(SplineComponent)) return Points;
+	const int32 NumPoints = SplineComponent->GetNumberOfSplinePoints();
+	Points.Reserve(NumPoints);
+	for (int32 i = 0; i < NumPoints; i++)
+	{
+		Points.Add(Frame.InverseTransformPosition(SplineComponent->GetLocationAtSplinePoint(i, ESplineCoordinateSpace::World)));
+	}
+	return Points;
+}
+
 TSet<TObjectPtr<USplineComponent>> ULCBlueprintLibrary::GetSplineComponents(const TSet<UObject*>& Actors)
 {
 	TSet<TObjectPtr<USplineComponent>> Result;
