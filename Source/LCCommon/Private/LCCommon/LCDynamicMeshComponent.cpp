@@ -14,6 +14,41 @@ ULCDynamicMeshComponent::ULCDynamicMeshComponent()
 #endif
 }
 
+void ULCDynamicMeshComponent::CookCollisionAsync(FOnAsyncPhysicsCookFinished OnFinished)
+{
+	check(IsInGameThread());
+	for (UBodySetup* OldBody : AsyncBodySetupQueue)
+	{
+		if (OldBody) OldBody->AbortPhysicsMeshAsyncCreation();
+	}
+
+	UBodySetup* BodySetup = CreateBodySetupHelper();
+	if (!BodySetup)
+	{
+		OnFinished.ExecuteIfBound(false);
+		return;
+	}
+
+	AsyncBodySetupQueue.Add(BodySetup);
+	BodySetup->CollisionTraceFlag = CollisionType;
+	BodySetup->RemoveSimpleCollision();
+	BodySetup->AddCollisionFrom(AggGeom);
+
+	TWeakObjectPtr<ULCDynamicMeshComponent> WeakComp(this);
+	BodySetup->CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished::CreateLambda(
+		[WeakComp, BodySetup, OnFinished = MoveTemp(OnFinished)](bool bSuccess)
+		{
+			bool bInstalled = false;
+			if (ULCDynamicMeshComponent* Comp = WeakComp.Get())
+			{
+				Comp->FinishPhysicsAsyncCook(bSuccess, BodySetup);
+				Comp->bCollisionUpdatePending = false;
+				bInstalled = (Comp->GetBodySetup() == BodySetup);
+			}
+			OnFinished.ExecuteIfBound(bInstalled);
+		}));
+}
+
 void ULCDynamicMeshComponent::GetMeshId(FString& OutMeshId)
 {
 	OutMeshId = FGuid::NewGuid().ToString(EGuidFormats::Digits);

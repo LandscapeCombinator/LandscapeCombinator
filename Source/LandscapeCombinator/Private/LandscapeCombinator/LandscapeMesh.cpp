@@ -21,6 +21,7 @@
 #include "Stats/StatsMisc.h"
 #include "HAL/Event.h"
 #include "UObject/GarbageCollection.h"
+#include <atomic>
 
 using namespace UE::Geometry;
 
@@ -326,53 +327,46 @@ bool ALandscapeMesh::CookCollisionFromCurrentMesh(const TWeakObjectPtr<ALandscap
 	TSharedPtr<FEvent, ESPMode::ThreadSafe> CookDoneEvent = Concurrency::MakeSharedSynchEvent(false);
 	if (!CookDoneEvent) return false;
 
-	struct FEventTriggerOnDestroy
+	struct FCookWaitGuard
 	{
 		TSharedPtr<FEvent, ESPMode::ThreadSafe> Event;
-		~FEventTriggerOnDestroy() { if (Event) Event->Trigger(); }
-	};
-	TSharedRef<FEventTriggerOnDestroy, ESPMode::ThreadSafe> CookTrigger = MakeShared<FEventTriggerOnDestroy, ESPMode::ThreadSafe>(FEventTriggerOnDestroy{ CookDoneEvent });
-
-	bool bSuperseded = false;
-	bool bCommitted = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, CookTrigger, &bSuperseded]()
-	{
-		ALandscapeMesh* StrongThis = WeakThis.Get();
-		if (!IsValid(StrongThis) || !IsValid(StrongThis->MeshComponent)) return false;
-		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) { bSuperseded = true; return false; }
-
-		UBodySetup* BodySetup = StrongThis->MeshComponent->GetBodySetup();
-		if (!IsValid(BodySetup)) return false;
-
-		BodySetup->CollisionTraceFlag = StrongThis->MeshComponent->CollisionType;
-		BodySetup->bHasCookedCollisionData = true;
-		BodySetup->InvalidatePhysicsData();
-
-		BodySetup->CreatePhysicsMeshesAsync(
-			FOnAsyncPhysicsCookFinished::CreateLambda([CookTrigger](bool)
+		explicit FCookWaitGuard(TSharedPtr<FEvent, ESPMode::ThreadSafe> InEvent) : Event(MoveTemp(InEvent)) {}
+		UE_NONCOPYABLE(FCookWaitGuard)
+		~FCookWaitGuard() { Signal(); }
+		void Signal()
+		{
+			if (TSharedPtr<FEvent, ESPMode::ThreadSafe> Local = MoveTemp(Event))
 			{
-				CookTrigger->Event->Trigger();
-			})
-		);
+				Local->Trigger();
+			}
+		}
+	};
 
-		return true;
-	});
+	TSharedPtr<FCookWaitGuard, ESPMode::ThreadSafe> CookGuard = MakeShared<FCookWaitGuard, ESPMode::ThreadSafe>(CookDoneEvent);
+	TSharedRef<std::atomic<bool>, ESPMode::ThreadSafe> bCookInstalled = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
+	TSharedRef<std::atomic<bool>, ESPMode::ThreadSafe> bSuperseded = MakeShared<std::atomic<bool>, ESPMode::ThreadSafe>(false);
 
-	CookTrigger = MakeShared<FEventTriggerOnDestroy, ESPMode::ThreadSafe>();
-	if (!bCommitted) return bSuperseded;
-	if (!Concurrency::WaitForEvent(CookDoneEvent.Get())) return false;
-
-	bSuperseded = false;
-	const bool bRecreated = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, &bSuperseded]()
+	const bool bDispatched = Concurrency::RunOnGameThreadThrottledAndWait([WeakThis, ThisGeneration, CookGuard, bCookInstalled, bSuperseded]()
 	{
 		ALandscapeMesh* StrongThis = WeakThis.Get();
-		if (!IsValid(StrongThis) || !IsValid(StrongThis->MeshComponent)) return false;
-		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) { bSuperseded = true; return false; }
+		if (!IsValid(StrongThis)) return false;
+		ULCDynamicMeshComponent* LCComp = Cast<ULCDynamicMeshComponent>(StrongThis->MeshComponent);
+		if (!IsValid(LCComp)) return false;
+		if (StrongThis->MeshGenerationCounter.GetValue() != ThisGeneration) { bSuperseded->store(true, std::memory_order_release); return false; }
+		if (LCComp->GetCollisionEnabled() == ECollisionEnabled::NoCollision) { bCookInstalled->store(true, std::memory_order_release); return false; }
 
-		StrongThis->MeshComponent->RecreatePhysicsState();
-
+		LCComp->CookCollisionAsync(FOnAsyncPhysicsCookFinished::CreateLambda([CookGuard, bCookInstalled](bool bInstalled)
+		{
+			bCookInstalled->store(bInstalled, std::memory_order_release);
+			CookGuard->Signal();
+		}));
 		return true;
 	});
-	return bRecreated || bSuperseded;
+
+	CookGuard.Reset();
+	if (!bDispatched) return bSuperseded->load(std::memory_order_acquire) || bCookInstalled->load(std::memory_order_acquire);
+	if (!Concurrency::WaitForEvent(CookDoneEvent.Get())) return false;
+	return bCookInstalled->load(std::memory_order_acquire) || bSuperseded->load(std::memory_order_acquire);
 }
 
 bool ALandscapeMesh::IsPointCoveredByHigherOrEqualPriority(const FVector2D& Point, int Priority, const UGlobalCoordinates* GlobalCoordinates, const TWeakObjectPtr<ALandscapeMesh>& SelfWeak, FName SelfName)

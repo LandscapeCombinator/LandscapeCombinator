@@ -3,6 +3,7 @@
 #pragma once
 
 #include "Components/DynamicMeshComponent.h"
+#include "PhysicsEngine/BodySetup.h"
 
 #include "LCDynamicMeshComponent.generated.h"
 
@@ -13,6 +14,8 @@ class LCCOMMON_API ULCDynamicMeshComponent : public UDynamicMeshComponent
 
 public:
 	ULCDynamicMeshComponent();
+
+	void CookCollisionAsync(FOnAsyncPhysicsCookFinished OnFinished);
 
 	virtual void GetMeshId(FString& OutMeshId) override;
 	virtual bool GetTriMeshSizeEstimates(struct FTriMeshCollisionDataEstimates& OutTriMeshEstimates, bool bInUseAllTriData) const override;
