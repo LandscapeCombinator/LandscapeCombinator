@@ -3,6 +3,7 @@
 #include "ConcurrencyHelpers/ConcurrencySettings.h"
 #include "ConcurrencyHelpers/LogConcurrencyHelpers.h"
 
+#include "GenericPlatform/GenericPlatformFile.h"
 #include "HAL/PlatformFileManager.h"
 #include "Misc/App.h"
 #include "Misc/Paths.h"

@@ -256,8 +256,9 @@ $MarketPlaceURLs.Add("SplineImporter",      "855af21d9cb040eab2a7810662baae3d")
 $MarketPlaceURLs.Add("HeightmapModifier",   "")
 
 $UEPluginUsers = @{}
+$UEPluginUsers.Add("EnhancedInput", @("Coordinates"))
 $UEPluginUsers.Add("PCG", @("SplineImporter"))
-$UEPluginUsers.Add("GeometryScripting", @("BuildingFromSpline", "LandscapeUtils"))
+$UEPluginUsers.Add("GeometryScripting", @("BuildingsFromSplines", "LandscapeUtils"))
 
 Remove-Item -Force -Recurse "*UE$EngineVersion*.zip"
 
