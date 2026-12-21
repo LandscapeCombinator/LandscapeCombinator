@@ -217,7 +217,7 @@ bool ASplineImporter::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIn
 	}
 
 	FLCSurfaceFilter SurfaceFilter;
-	Concurrency::RunOnGameThreadAndWait([this, &SurfaceFilter]() {
+	Concurrency::RunOnGameThreadAndWait([&SurfaceFilter, &ActorsOrLandscapesToPlaceSplines]() {
 		SurfaceFilter = FLCSurfaceFilter::FromActors(ActorsOrLandscapesToPlaceSplines);
 		return true;
 	});

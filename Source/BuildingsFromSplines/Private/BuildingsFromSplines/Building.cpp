@@ -31,6 +31,7 @@
 #include "GeometryScript/MeshBooleanFunctions.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Materials/Material.h"
 #include "Materials/MaterialInterface.h"
 #include "GeometryScript/MeshSimplifyFunctions.h"
 #include "GeometryScript/MeshUVFunctions.h"
@@ -2588,7 +2589,8 @@ void ABuilding::BuildFloorInputs(TArray<FInteriorFloorInput>& OutFloors) const
 			{
 				const FVector2D StartPos(BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(StartDistance, ESplineCoordinateSpace::Local));
 				const FVector2D EndPos(BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(StartDistance + SegLen, ESplineCoordinateSpace::Local));
-				const FVector2D SegDir = (EndPos - StartPos).GetSafeNormal(1e-4, Dir);
+				FVector2D SegDir = (EndPos - StartPos).GetSafeNormal(1e-4);
+				if (SegDir.IsNearlyZero()) SegDir = Dir;
 				const FVector2D InnerOffset = Inward * FMath::Max(0.0, ResolvedBCfg->InternalWallThickness);
 				const double WinMargin = FMath::Max(0.0, ResolvedBCfg->WindowKeepoutMargin);
 				FloorInput.Windows.Add({ StartPos + InnerOffset - SegDir * WinMargin, EndPos + InnerOffset + SegDir * WinMargin });
@@ -3030,7 +3032,8 @@ void ABuilding::CollectInteriorSpawnSteps(TArray<TFunction<bool(ABuilding&)>>& O
 		{
 			if (const UMaterialInterface* Mat = Slot.MaterialInterface)
 			{
-				if (!Mat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes)) return false;
+				const UMaterial* BaseMat = Mat->GetMaterial();
+				if (!BaseMat || !BaseMat->GetUsageByFlag(MATUSAGE_InstancedStaticMeshes)) return false;
 			}
 		}
 		return true;

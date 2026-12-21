@@ -81,7 +81,7 @@ static double GetGroundAltitudeCm(const ULCPositionBasedGeneration* PBG, const F
 	static TArray<FFrameEntry> FrameCache;
 	if (IsInGameThread())
 	{
-		const uint64 GenVersion = ILCGenerator::GlobalGenerationVersion.load(std::memory_order_relaxed);
+		const uint64 GenVersion = ILCGenerator::GetGlobalGenerationVersion();
 		if (CachedFrame != GFrameCounter || CachedVersion != GenVersion)
 		{
 			CachedFrame = GFrameCounter;

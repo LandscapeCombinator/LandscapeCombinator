@@ -178,7 +178,7 @@ bool ULCMaterialBinding::BindTilesToTargets(
 		for (const FLCBoundTile& Candidate : Tiles)
 		{
 			if (!IsValid(Candidate.Texture)) continue;
-			const FBox2D Box(Candidate.BoundsMin.ComponentMin(Candidate.BoundsMax), Candidate.BoundsMin.ComponentMax(Candidate.BoundsMax));
+			const FBox2D Box(FVector2D::Min(Candidate.BoundsMin, Candidate.BoundsMax), FVector2D::Max(Candidate.BoundsMin, Candidate.BoundsMax));
 			if (!Box.IsInsideOrOn(Point)) continue;
 			const double Area = Box.GetArea();
 			if (!BestTile || Area <= BestArea)

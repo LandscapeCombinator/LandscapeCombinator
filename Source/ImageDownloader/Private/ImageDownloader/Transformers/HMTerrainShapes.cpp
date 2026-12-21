@@ -340,7 +340,7 @@ namespace
 				{
 					const FVector2D& A = Ring[I];
 					const FVector2D& B = Ring[I + 1];
-					if (BNum > 0) Raster.ForEachPixel(FBox2D(A.ComponentMin(B), A.ComponentMax(B)).ExpandBy(Reach), [&](int64 P, const FVector2D& C)
+					if (BNum > 0) Raster.ForEachPixel(FBox2D(FVector2D::Min(A, B), FVector2D::Max(A, B)).ExpandBy(Reach), [&](int64 P, const FVector2D& C)
 					{
 						const int64 LP = LocalIdx(P);
 						if (bInsideOnly && !Inside[LP]) return;

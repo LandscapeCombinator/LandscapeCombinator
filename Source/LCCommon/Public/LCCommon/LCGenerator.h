@@ -124,6 +124,7 @@ public:
 	EGeneratorStatus GetGeneratorStatus() const { return CurrentStatus; }
 	void SetGeneratorStatus(EGeneratorStatus NewStatus) { CurrentStatus = NewStatus; }
 	void ResetGeneratorStatus() { CurrentStatus = EGeneratorStatus::Idle; LastDependenciesGenerationCount = 0; LastRefreshGlobalVersion = 0; }
+	static uint64 GetGlobalGenerationVersion() { return GlobalGenerationVersion.load(std::memory_order_relaxed); }
 
 protected:
 	static std::atomic<uint64> GlobalGenerationVersion;

@@ -8,6 +8,7 @@
 #include "Chaos/SimCallbackObject.h"
 #include "Physics/Experimental/PhysScene_Chaos.h"
 #include "PBDRigidsSolver.h"
+#include "Runtime/Launch/Resources/Version.h"
 
 struct FLCSphereGravityInput : public Chaos::FSimCallbackInput
 {
@@ -44,7 +45,12 @@ private:
 		for (auto& Particle : GetSolver()->CastChecked().GetEvolution()->GetParticles().GetActiveParticlesView())
 		{
 			if (Particle.GravityGroupIndex() != GravityGroupIndex || !Particle.GravityEnabled() || Particle.ObjectState() != Chaos::EObjectStateType::Dynamic) continue;
-			Particle.AddForce(Up(Particle.GetX()) * (GravityZ * Particle.M()));
+#if ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4)
+			const FVector Pos = Particle.GetX();
+#else
+			const FVector Pos = Particle.X();
+#endif
+			Particle.AddForce(Up(Pos) * (GravityZ * Particle.M()));
 		}
 	}
 

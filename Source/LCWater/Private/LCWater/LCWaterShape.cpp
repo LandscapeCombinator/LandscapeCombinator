@@ -95,7 +95,7 @@ void FLCWaterShape::BuildSegmentTree()
 	for (int32 i = 0; i < Segments.Num(); i++)
 	{
 		const FBankSegment& Seg = Segments[i];
-		SegmentTree->Insert(i, FBox2D(Seg.A.ComponentMin(Seg.B), Seg.A.ComponentMax(Seg.B)).ExpandBy(1.0));
+		SegmentTree->Insert(i, FBox2D(FVector2D::Min(Seg.A, Seg.B), FVector2D::Max(Seg.A, Seg.B)).ExpandBy(1.0));
 	}
 }
 
