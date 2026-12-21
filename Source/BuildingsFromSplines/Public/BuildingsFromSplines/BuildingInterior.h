@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "BuildingsFromSplines/AssetLink.h"
+#include "BuildingsFromSplines/BuildingAttachment.h"
 #include "Engine/TimerHandle.h"
 #include "Polygon2.h"
 #include "Subsystems/WorldSubsystem.h"
@@ -45,8 +46,8 @@ struct BUILDINGSFROMSPLINES_API FInteriorMeshVariant
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
 	TSoftObjectPtr<UStaticMesh> Mesh;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
-	TSoftObjectPtr<UStaticMesh> FallbackMesh;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior", meta = (ClampMin = "0"))
+	double Weight = 1.0;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
 	FRotator RotationOffset = FRotator::ZeroRotator;
@@ -70,13 +71,7 @@ struct BUILDINGSFROMSPLINES_API FInteriorObject
 	FName FloorStyle = NAME_None;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
-	TSoftObjectPtr<UStaticMesh> Mesh;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
-	TSoftObjectPtr<UStaticMesh> FallbackMesh;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
-	TArray<FInteriorMeshVariant> Variants;
+	TArray<FInteriorMeshVariant> Meshes;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
 	bool bVaryPerInstance = true;
@@ -136,10 +131,12 @@ struct BUILDINGSFROMSPLINES_API FInteriorObject
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior", meta = (ClampMin = "0"))
 	double SideClearance = 0.0;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior",
+		meta = (EditConditionHides, EditCondition = "!ActorClass.IsNull()"))
 	FRotator RotationOffset = FRotator::ZeroRotator;
 
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior",
+		meta = (EditConditionHides, EditCondition = "!ActorClass.IsNull()"))
 	FVector Scale = FVector::OneVector;
 };
 
@@ -157,6 +154,18 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
 	FName DefaultFloorStyle = NAME_None;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior", meta = (ClampMin = "0", ClampMax = "1"))
+	float DoorProbability = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior", meta = (ClampMin = "50"))
+	double DoorWidth = 110.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior", meta = (ClampMin = "100"))
+	double DoorHeight = 210.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
+	TArray<FAttachment> DoorAttachments;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Interior")
 	TArray<FInteriorObject> InteriorObjects;
@@ -205,6 +214,10 @@ struct FPreparedRoomRequirement
 	double MinArea = 10.0;
 	double MaxArea = 0.0;
 	float NoWallChance = 1.f;
+	float DoorProbability = 1.f;
+	double DoorWidth = 110.0;
+	double DoorHeight = 210.0;
+	bool bHasDoorAttachments = false;
 	TArray<int32> NoWallPresetIndices;
 };
 
@@ -219,6 +232,11 @@ struct FInteriorPartitionWall
 	FVector2D Start = FVector2D::ZeroVector;
 	FVector2D End = FVector2D::ZeroVector;
 	double DoorDist = -1.0;
+	double DoorWidth = 110.0;
+	double DoorHeight = 210.0;
+	int32 DoorPresetIndex = INDEX_NONE;
+	bool bSpawnDoor = false;
+	bool bHasDoorAttachments = false;
 };
 
 struct FFloorSubdivision
@@ -250,6 +268,7 @@ struct FResolvedInteriorVariant
 	UClass* ActorClass = nullptr;
 	FRotator RotationOffset = FRotator::ZeroRotator;
 	FVector Scale = FVector::OneVector;
+	double Weight = 1.0;
 	double HalfX = 0.0;
 	double HalfY = 0.0;
 	double ObjHeight = 0.0;

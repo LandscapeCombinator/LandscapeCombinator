@@ -2239,7 +2239,12 @@ TArray<UObject *> ABuilding::GetGeneratedObjects() const
 		if (Component.IsValid()) Result.Add(Component.Get());
 
 	for (const TWeakObjectPtr<AActor>& InteriorActor : SpawnedInteriorActors)
-		if (InteriorActor.IsValid()) Result.Add(InteriorActor.Get());
+		if (InteriorActor.IsValid()) Result.AddUnique(InteriorActor.Get());
+
+	TArray<AActor*> AttachedActors;
+	GetAttachedActors(AttachedActors);
+	for (AActor* Attached : AttachedActors)
+		if (IsValid(Attached)) Result.AddUnique(Attached);
 
 	for (auto& Component : SplineMeshComponents)
 		if (Component.IsValid()) Result.Add(Component.Get());
@@ -2262,177 +2267,227 @@ TArray<UObject *> ABuilding::GetGeneratedObjects() const
 	return Result;
 }
 
+namespace
+{
+	struct FInteriorDoorwayGeometry
+	{
+		FVector2D Dir = FVector2D::ZeroVector;
+		FVector2D Normal = FVector2D::ZeroVector;
+		double BotOff = 0.0;
+		double WallH = 0.0;
+		double DoorH = 0.0;
+		double SMin = 0.0;
+		double SMax = 0.0;
+		double D0 = 0.0;
+		double D1 = 0.0;
+		bool bHasDoorway = false;
+	};
+
+	bool ComputeInteriorWallAndDoorway(
+		const UBuildingConfiguration* Config,
+		const ULevelDescription* Level,
+		int32 FloorIndex,
+		int32 NumFloors,
+		bool bPitched,
+		double HalfT,
+		const TArray<FInteriorPartitionWall>& Walls,
+		int32 WallIdx,
+		FInteriorDoorwayGeometry& Out)
+	{
+		if (!IsValid(Config) || !IsValid(Level) || !Walls.IsValidIndex(WallIdx)) return false;
+		Out.BotOff = Config->bBuildFloorTiles ? Level->FloorThickness : 0.0;
+		const double TopOff = (FloorIndex == NumFloors - 1 && bPitched && Level->FloorThickness > 0.0) ? Level->FloorThickness : 0.0;
+		Out.WallH = Level->LevelHeight - Out.BotOff - TopOff;
+		if (Out.WallH <= 1.0) return false;
+
+		const FInteriorPartitionWall& Wall = Walls[WallIdx];
+		const double Len = FVector2D::Distance(Wall.Start, Wall.End);
+		if (Len <= 1.0) return false;
+
+		Out.Dir = (Wall.End - Wall.Start) / Len;
+		Out.Normal = FVector2D(-Out.Dir.Y, Out.Dir.X);
+		Out.SMin = 0.0;
+		Out.SMax = Len;
+		for (int32 p = 0; p < WallIdx; p++)
+		{
+			if (TSegment2<double>::FastDistanceSquared(Walls[p].Start, Walls[p].End, Wall.Start) < 1.0) Out.SMin = HalfT;
+			if (TSegment2<double>::FastDistanceSquared(Walls[p].Start, Walls[p].End, Wall.End) < 1.0) Out.SMax = Len - HalfT;
+		}
+		if (Out.SMax - Out.SMin <= 1.0) return false;
+
+		Out.DoorH = FMath::Min(Wall.DoorHeight, Out.WallH - 10.0);
+		const double HalfDoorW = Wall.DoorWidth * 0.5;
+		Out.D0 = FMath::Clamp(Wall.DoorDist - HalfDoorW, Out.SMin, Out.SMax);
+		Out.D1 = FMath::Clamp(Wall.DoorDist + HalfDoorW, Out.SMin, Out.SMax);
+		Out.bHasDoorway = Wall.DoorDist >= 0.0 && Out.D1 - Out.D0 > 1.0 && Out.DoorH > 10.0;
+		return true;
+	}
+}
+
+void ABuilding::SpawnAttachmentsAt(
+	const TArray<FAttachment>& Attachments,
+	const FVector& LocalLocation,
+	double TangentAngleDeg,
+	double SegmentWidth,
+	double SegmentHeight,
+	double HoleHeight,
+	double HoleDistanceToFloor,
+	double WallThickness,
+	double ExteriorFaceOffset,
+	double SplineStartDistance,
+	double ZOffset,
+	TMap<UStaticMesh*, TArray<FTransform>>& OutBatchedISM)
+{
+	const FQuat LocalRotation(FVector::UpVector, FMath::DegreesToRadians(TangentAngleDeg));
+	const FTransform ActorTransform = GetActorTransform();
+	const bool bWithoutInside = ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithoutInside;
+
+	for (const FAttachment& Attachment : Attachments)
+	{
+		if (Attachment.Probability == 0 || FMath::RandRange(0.0, 1.0) > Attachment.Probability) continue;
+
+		const double TargetWidth = Attachment.bFitToWallSegmentWidth ? SegmentWidth * Attachment.WidthScale : Attachment.OverrideWidth;
+		const double TargetHeight = Attachment.bFitToHoleHeight ? HoleHeight : (Attachment.bFitToWallSegmentHeight ? SegmentHeight : Attachment.OverrideHeight);
+		const double TargetThickness = Attachment.bFitToWallSegmentThickness ? WallThickness : Attachment.OverrideThickness;
+
+		auto GetAxisIndex = [&Attachment](EAxisKind AxisKind) -> int
+		{
+			if (Attachment.XAxis == AxisKind) return 0;
+			else if (Attachment.YAxis == AxisKind) return 1;
+			else return 2;
+		};
+
+		auto GetSize = [&TargetWidth, &TargetThickness, &TargetHeight, &GetAxisIndex](EAxisKind AxisKind, FVector Extent) -> double
+		{
+			if (AxisKind == EAxisKind::Width)
+				return TargetWidth > 0 ? TargetWidth : Extent[GetAxisIndex(AxisKind)] * 2;
+			else if (AxisKind == EAxisKind::Thickness)
+				return TargetThickness > 0 ? TargetThickness : Extent[GetAxisIndex(AxisKind)] * 2;
+			else if (AxisKind == EAxisKind::Height)
+				return TargetHeight > 0 ? TargetHeight : Extent[GetAxisIndex(AxisKind)] * 2;
+			else
+				return 1;
+		};
+
+		auto GetScale = [&TargetWidth, &TargetThickness, &TargetHeight](EAxisKind AxisKind, int AxisIndex, FVector Extent) -> double
+		{
+			if (AxisKind == EAxisKind::Width)
+				return TargetWidth > 0 ? TargetWidth / Extent[AxisIndex] / 2 : 1;
+			else if (AxisKind == EAxisKind::Thickness)
+				return TargetThickness > 0 ? TargetThickness / Extent[AxisIndex] / 2 : 1;
+			else if (AxisKind == EAxisKind::Height)
+				return TargetHeight > 0 ? TargetHeight / Extent[AxisIndex] / 2 : 1;
+			else
+				return 1;
+		};
+
+		auto ComputeBoxTransform = [&](const FVector& Extent, FTransform& OutTransform)
+		{
+			const FVector Scale(
+				GetScale(Attachment.XAxis, 0, Extent),
+				GetScale(Attachment.YAxis, 1, Extent),
+				GetScale(Attachment.ZAxis, 2, Extent)
+			);
+			FVector Offset2 = Attachment.AxisOffsetMultiplier;
+			Offset2[0] *= GetSize(EAxisKind::Width, Extent);
+			Offset2[1] *= GetSize(EAxisKind::Thickness, Extent);
+			Offset2[2] *= GetSize(EAxisKind::Height, Extent);
+			FVector Offset = Attachment.Offset + Offset2;
+			if (Attachment.bAttachToExteriorFace)
+			{
+				if (!bWithoutInside) Offset.Y -= ExteriorFaceOffset;
+			}
+			else if (bWithoutInside)
+			{
+				Offset.Y -= GetSize(EAxisKind::Thickness, Extent) / 2;
+			}
+			if (Attachment.bAddHoleZOffset) Offset.Z += HoleDistanceToFloor;
+			const FVector RotatedOffset = Offset.RotateAngleAxis(TangentAngleDeg, FVector(0, 0, 1));
+			OutTransform.SetLocation(ActorTransform.TransformPosition(LocalLocation + RotatedOffset + FVector(0, 0, ZOffset)));
+			OutTransform.SetRotation(ActorTransform.GetRotation() * LocalRotation * FQuat(Attachment.ExtraRotation));
+			OutTransform.SetScale3D(Scale);
+		};
+
+		switch (Attachment.AttachmentKind)
+		{
+			case EAttachmentKind::InstancedStaticMeshComponent:
+			{
+				UStaticMesh* Mesh = Cast<UStaticMesh>(FWeightedObject::GetRandomObject(Attachment.MeshSelection));
+				if (!IsValid(Mesh)) break;
+
+				FTransform Transform;
+				ComputeBoxTransform(Mesh->GetBoundingBox().GetExtent(), Transform);
+				OutBatchedISM.FindOrAdd(Mesh).Add(Transform);
+				break;
+			}
+			case EAttachmentKind::SplineMeshComponent:
+			{
+				if (SplineStartDistance < 0.0) break;
+				UStaticMesh* Mesh = Cast<UStaticMesh>(FWeightedObject::GetRandomObject(Attachment.MeshSelection));
+				if (!IsValid(Mesh)) break;
+
+				const double Width = TargetWidth > 0 ? TargetWidth : SegmentWidth;
+				FVector Offset = Attachment.Offset;
+				if (Attachment.bAddHoleZOffset) Offset.Z += HoleDistanceToFloor;
+				const FVector SimpleRotatedOffset = Offset.RotateAngleAxis(TangentAngleDeg, FVector(0, 0, 1));
+				AddSplineMesh(
+					Mesh, SplineStartDistance, Width, TargetThickness, TargetHeight,
+					SimpleRotatedOffset + FVector(0, 0, MinHeightLocal + ZOffset), Attachment.SplineMeshAxis
+				);
+				break;
+			}
+			case EAttachmentKind::Actor:
+			{
+				if (!IsValid(Attachment.ActorClass)) break;
+
+				FActorSpawnParameters SpawnParams;
+				SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				AActor* NewActor = GetWorld()->SpawnActor<AActor>(Attachment.ActorClass, FTransform::Identity, SpawnParams);
+				if (!IsValid(NewActor)) break;
+
+				FBox Box(ForceInit);
+				NewActor->ForEachComponent<UPrimitiveComponent>(false, [&Box](UPrimitiveComponent* Comp)
+				{
+					if (Comp->IsA<UShapeComponent>()) return;
+					Box += Comp->Bounds.GetBox();
+				});
+				const FVector ActorExtent = Box.IsValid ? Box.GetExtent() : FVector(50);
+				NewActor->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
+
+				FTransform Transform;
+				ComputeBoxTransform(ActorExtent, Transform);
+				NewActor->SetActorTransform(Transform);
+				break;
+			}
+		}
+	}
+}
+
 bool ABuilding::AddAttachments(int FloorIndex, ULevelDescription* LevelDescription, double ZOffset, TMap<UStaticMesh*, TArray<FTransform>>& OutBatchedISM)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AddAttachments");
 
-	// original number of spline points (without subdivisions)
 	const int NumSplinePoints = SplineComponent->GetNumberOfSplinePoints();
-	const int MaxIterations = LevelDescription->ResetsOnCorners() ? NumSplinePoints : 1;
 	for (int i = 0; i < NumSplinePoints; i++)
 	{
 		double CurrentDistance = BaseClockwiseSplineComponent->GetDistanceAlongSplineAtSplinePoint(SplineIndexToBaseSplineIndex[i]);
-		for (auto &WallSegment : WallSegmentsAtFloorAndSplinePoint[FloorIndex][i])
+		for (auto& WallSegment : WallSegmentsAtFloorAndSplinePoint[FloorIndex][i])
 		{
-			double FinalSegmentLength = WallSegment->bAutoExpand ? FillersSizeAtFloorAndSplinePoint[FloorIndex][i] : WallSegment->SegmentLength;
-			
-			for (auto &Attachment: WallSegment->Attachments)
+			const double FinalSegmentLength = WallSegment->bAutoExpand ? FillersSizeAtFloorAndSplinePoint[FloorIndex][i] : WallSegment->SegmentLength;
+			if (!WallSegment->Attachments.IsEmpty())
 			{
-				if (Attachment.Probability == 0 || FMath::RandRange(0.0, 1.0) > Attachment.Probability) continue;
-
-				double TargetWidth = Attachment.bFitToWallSegmentWidth ? FinalSegmentLength : Attachment.OverrideWidth;
-				double TargetHeight = Attachment.bFitToHoleHeight ? WallSegment->HoleHeight : (Attachment.bFitToWallSegmentHeight ? LevelDescription->LevelHeight : Attachment.OverrideHeight);
-				double TargetThickness = 0;
-
-				auto GetAxisIndex = [&Attachment](EAxisKind AxisKind) -> int
-				{
-					if (Attachment.XAxis == AxisKind) return 0;
-					else if (Attachment.YAxis == AxisKind) return 1;
-					else return 2;
-				};
-
-				auto GetSize = [&TargetWidth, &TargetThickness, &TargetHeight, &GetAxisIndex](EAxisKind AxisKind, FVector Extent) -> double
-				{
-					if (AxisKind == EAxisKind::Width)
-						return TargetWidth > 0 ? TargetWidth : Extent[GetAxisIndex(AxisKind)] * 2;
-					else if (AxisKind == EAxisKind::Thickness)
-						return TargetThickness > 0 ? TargetThickness : Extent[GetAxisIndex(AxisKind)] * 2;
-					else if (AxisKind == EAxisKind::Height)
-						return TargetHeight > 0 ? TargetHeight : Extent[GetAxisIndex(AxisKind)] * 2;
-					else
-						return 1;
-				};
-
-				auto GetScale = [&TargetWidth, &TargetThickness, &TargetHeight](EAxisKind AxisKind, int AxisIndex, FVector Extent) -> double
-				{
-					if (AxisKind == EAxisKind::Width)
-						return TargetWidth > 0 ? TargetWidth / Extent[AxisIndex] / 2 : 1;
-					else if (AxisKind == EAxisKind::Thickness)
-						return TargetThickness > 0 ? TargetThickness / Extent[AxisIndex] / 2 : 1;
-					else if (AxisKind == EAxisKind::Height)
-						return TargetHeight > 0 ? TargetHeight / Extent[AxisIndex] / 2 : 1;
-					else
-						return 1;
-				};
-
-				if (Attachment.bFitToWallSegmentThickness)
-				{
-					if (WallSegment->bOverrideWallThickness)
-						TargetThickness = WallSegment->InternalWallThickness + WallSegment->ExternalWallThickness;
-					else
-						TargetThickness = ResolvedBCfg->InternalWallThickness + ResolvedBCfg->ExternalWallThickness;
-				}
-				else
-				{
-					TargetThickness = Attachment.OverrideThickness;
-				}
-
-				FVector LocalLocation = BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(CurrentDistance, ESplineCoordinateSpace::Local);
-				FVector LocalTangent = BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(CurrentDistance, ESplineCoordinateSpace::Local);
-				double AttachmentTangentAngle = FMath::RadiansToDegrees(FMath::Atan2(LocalTangent.Y, LocalTangent.X));
-				FQuat LocalRotation(FVector::UpVector, FMath::DegreesToRadians(AttachmentTangentAngle));
-				const FTransform ActorTransform = GetActorTransform();
-
-
-				switch (Attachment.AttachmentKind)
-				{
-					case EAttachmentKind::InstancedStaticMeshComponent:
-					{
-						UStaticMesh *Mesh = Cast<UStaticMesh>(FWeightedObject::GetRandomObject(Attachment.MeshSelection));
-						if (!IsValid(Mesh)) break;
-
-						FBox BoundingBox = Mesh->GetBoundingBox();
-						FVector Extent = BoundingBox.GetExtent();
-						FVector Scale(
-							GetScale(Attachment.XAxis, 0, Extent),
-							GetScale(Attachment.YAxis, 1, Extent),
-							GetScale(Attachment.ZAxis, 2, Extent)
-						);
-						FVector Offset2 = Attachment.AxisOffsetMultiplier;
-						Offset2[0] *= GetSize(EAxisKind::Width, Extent);
-						Offset2[1] *= GetSize(EAxisKind::Thickness, Extent);
-						Offset2[2] *= GetSize(EAxisKind::Height, Extent);
-						FVector Offset = Attachment.Offset + Offset2;
-						if (Attachment.bAttachToExteriorFace)
-						{
-							if (ResolvedBCfg->GetBuildingGeometry() != EBuildingGeometry::BuildingWithoutInside)
-							{
-								const double ExtThick = WallSegment->bOverrideWallThickness ? WallSegment->ExternalWallThickness : ResolvedBCfg->ExternalWallThickness;
-								Offset.Y -= ExtThick;
-							}
-						}
-						else if (ResolvedBCfg->GetBuildingGeometry() == EBuildingGeometry::BuildingWithoutInside)
-						{
-							Offset.Y -= GetSize(EAxisKind::Thickness, Extent) / 2;
-						}
-						if (Attachment.bAddHoleZOffset) Offset.Z += WallSegment->HoleDistanceToFloor;
-						FVector RotatedOffset = Offset.RotateAngleAxis(AttachmentTangentAngle, FVector(0, 0, 1));
-
-						FTransform Transform;
-						Transform.SetLocation(ActorTransform.TransformPosition(LocalLocation + RotatedOffset + FVector(0, 0, ZOffset)));
-						Transform.SetRotation(ActorTransform.GetRotation() * LocalRotation * FQuat(Attachment.ExtraRotation));
-						Transform.SetScale3D(Scale);
-						OutBatchedISM.FindOrAdd(Mesh).Add(Transform);
-						break;
-					}
-					case EAttachmentKind::SplineMeshComponent:
-					{
-						UStaticMesh *Mesh = Cast<UStaticMesh>(FWeightedObject::GetRandomObject(Attachment.MeshSelection));
-						if (!IsValid(Mesh)) break;
-
-						double Width = TargetWidth > 0 ? TargetWidth : FinalSegmentLength;
-						FVector Offset = Attachment.Offset;
-						if (Attachment.bAddHoleZOffset) Offset.Z += WallSegment->HoleDistanceToFloor;
-						FVector SimpleRotatedOffset = Offset.RotateAngleAxis(AttachmentTangentAngle, FVector(0, 0, 1));
-						AddSplineMesh(
-							Mesh, CurrentDistance, Width, TargetThickness, TargetHeight,
-							SimpleRotatedOffset + FVector(0, 0, MinHeightLocal + ZOffset), Attachment.SplineMeshAxis
-						);
-						break;
-					}
-					case EAttachmentKind::Actor:
-					{
-						if (!IsValid(Attachment.ActorClass)) break;
-
-						AActor *NewActor = GetWorld()->SpawnActor<AActor>(Attachment.ActorClass);
-						FBox Box(ForceInit);
-						NewActor->ForEachComponent<UPrimitiveComponent>(false, [&Box](UPrimitiveComponent* Comp)
-						{
-							if (Comp->IsA<UShapeComponent>()) return;
-							Box += Comp->Bounds.GetBox();
-						});
-						FVector ActorExtent = Box.IsValid ? Box.GetExtent() : FVector(50);
-						NewActor->AttachToComponent(RootComponent, FAttachmentTransformRules::KeepRelativeTransform);
-
-						FVector Scale(
-							GetScale(Attachment.XAxis, 0, ActorExtent),
-							GetScale(Attachment.YAxis, 1, ActorExtent),
-							GetScale(Attachment.ZAxis, 2, ActorExtent)
-						);
-						FVector Offset2 = Attachment.AxisOffsetMultiplier;
-						Offset2[0] *= GetSize(EAxisKind::Width, ActorExtent);
-						Offset2[1] *= GetSize(EAxisKind::Thickness, ActorExtent);
-						Offset2[2] *= GetSize(EAxisKind::Height, ActorExtent);
-						FVector Offset = Attachment.Offset + Offset2;
-						if (Attachment.bAddHoleZOffset) Offset.Z += WallSegment->HoleDistanceToFloor;
-						FVector RotatedOffset = Offset.RotateAngleAxis(AttachmentTangentAngle, FVector(0, 0, 1));
-
-						NewActor->SetActorScale3D(Scale);
-						NewActor->SetActorLocation(ActorTransform.TransformPosition(LocalLocation + RotatedOffset + FVector(0, 0, ZOffset)));
-						NewActor->SetActorRotation(ActorTransform.GetRotation() * LocalRotation * FQuat(Attachment.ExtraRotation));
-						break;
-					}
-				}
+				const FVector LocalLocation = BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(CurrentDistance, ESplineCoordinateSpace::Local);
+				const FVector LocalTangent = BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(CurrentDistance, ESplineCoordinateSpace::Local);
+				const double TangentAngle = FMath::RadiansToDegrees(FMath::Atan2(LocalTangent.Y, LocalTangent.X));
+				const double ExtThick = WallSegment->bOverrideWallThickness ? WallSegment->ExternalWallThickness : ResolvedBCfg->ExternalWallThickness;
+				const double IntThick = WallSegment->bOverrideWallThickness ? WallSegment->InternalWallThickness : ResolvedBCfg->InternalWallThickness;
+				SpawnAttachmentsAt(
+					WallSegment->Attachments, LocalLocation, TangentAngle,
+					FinalSegmentLength, LevelDescription->LevelHeight, WallSegment->HoleHeight, WallSegment->HoleDistanceToFloor,
+					ExtThick + IntThick, ExtThick, CurrentDistance, ZOffset, OutBatchedISM
+				);
 			}
-
-			if (WallSegment->bAutoExpand)
-			{
-				CurrentDistance += FillersSizeAtFloorAndSplinePoint[FloorIndex][i];
-			}
-			else
-			{
-				CurrentDistance += WallSegment->SegmentLength;
-			}
+			CurrentDistance += FinalSegmentLength;
 		}
 	}
 
@@ -2447,6 +2502,9 @@ bool ABuilding::AddAttachments()
 	TMap<UStaticMesh*, TArray<FTransform>> BatchedISM;
 
 	int NumFloors = ExpandedLevelDescriptionsKeys.Num();
+	const bool bPitched = HasPitchedCeiling(ResolvedBCfg);
+	const double PartThickness = FMath::Max(10.0, ResolvedBCfg->InternalWallThickness);
+	const double PartHalfT = PartThickness * 0.5;
 	for (int FloorIndex = 0; FloorIndex < NumFloors; FloorIndex++)
 	{
 		auto &LevelDescriptionKey = ExpandedLevelDescriptionsKeys[FloorIndex];
@@ -2456,6 +2514,38 @@ bool ABuilding::AddAttachments()
 		ULevelDescription *LevelDescription = ResolvedBCfg->GetLevel(LevelDescriptionKey);
 
 		if (!AddAttachments(FloorIndex, LevelDescription, CurrentHeight, BatchedISM)) return false;
+
+		if (FloorSubdivisions.IsValidIndex(FloorIndex))
+		{
+			const TArray<FInteriorPartitionWall>& Walls = FloorSubdivisions[FloorIndex].Walls;
+			for (int32 w = 0; w < Walls.Num(); w++)
+			{
+				const FInteriorPartitionWall& Wall = Walls[w];
+				if (!Wall.bSpawnDoor || !PreparedRoomPresets.IsValidIndex(Wall.DoorPresetIndex)) continue;
+				const UInteriorPreset* Preset = PreparedRoomPresets[Wall.DoorPresetIndex];
+				if (!IsValid(Preset) || Preset->DoorAttachments.IsEmpty()) continue;
+
+				FInteriorDoorwayGeometry Geom;
+				if (!ComputeInteriorWallAndDoorway(ResolvedBCfg, LevelDescription, FloorIndex, NumFloors, bPitched, PartHalfT, Walls, w, Geom) || !Geom.bHasDoorway) continue;
+
+				const FVector2D DoorStart = Wall.Start + Geom.Dir * Geom.D0;
+				const double TangentAngle = FMath::RadiansToDegrees(FMath::Atan2(Geom.Dir.Y, Geom.Dir.X));
+				SpawnAttachmentsAt(
+					Preset->DoorAttachments,
+					FVector(DoorStart.X, DoorStart.Y, MinHeightLocal + Geom.BotOff),
+					TangentAngle,
+					Geom.D1 - Geom.D0,
+					Geom.WallH,
+					Geom.DoorH,
+					0.0,
+					PartThickness,
+					PartHalfT,
+					-1.0,
+					CurrentHeight,
+					BatchedISM
+				);
+			}
+		}
 
 		CurrentHeight += LevelDescription->LevelHeight;
 	}
@@ -2619,11 +2709,18 @@ void ABuilding::BuildFloorInputs(TArray<FInteriorFloorInput>& OutFloors) const
 	});
 }
 
-void ABuilding::ResetRoomSubdivision()
+void ABuilding::ResetRoomSubdivision(bool bKeepWalls)
 {
 	PreparedRoomPresets.Empty();
 	PreparedFloors.Empty();
-	FloorSubdivisions.Empty();
+	if (bKeepWalls)
+	{
+		for (FFloorSubdivision& Sub : FloorSubdivisions) Sub.Cells.Empty();
+	}
+	else
+	{
+		FloorSubdivisions.Empty();
+	}
 }
 
 void ABuilding::PrepareRoomSubdivision()
@@ -2649,6 +2746,10 @@ void ABuilding::PrepareRoomSubdivision()
 			Copy.MinArea = Req.MinArea;
 			Copy.MaxArea = Req.MaxArea;
 			Copy.NoWallChance = Req.NoWallChance;
+			Copy.DoorProbability = Preset->DoorProbability;
+			Copy.DoorWidth = Preset->DoorWidth;
+			Copy.DoorHeight = Preset->DoorHeight;
+			Copy.bHasDoorAttachments = !Preset->DoorAttachments.IsEmpty();
 			Dst.Add(MoveTemp(Copy));
 		}
 	});
@@ -2705,54 +2806,37 @@ void ABuilding::AppendInteriorPartitionWalls(UDynamicMesh* TargetMesh)
 	ForEachLevelFloor(ResolvedBCfg, [&](int32 FloorIndex, ULevelDescription* Level, double ZOffset)
 	{
 		if (!FloorSubdivisions.IsValidIndex(FloorIndex) || FloorSubdivisions[FloorIndex].Walls.IsEmpty()) return;
-		const double BotOff = ResolvedBCfg->bBuildFloorTiles ? Level->FloorThickness : 0.0;
-		const double TopOff = (FloorIndex == NumFloors - 1 && bPitched && Level->FloorThickness > 0.0) ? Level->FloorThickness : 0.0;
-		const double WallH = Level->LevelHeight - BotOff - TopOff;
-		if (WallH <= 1.0) return;
-		const double ZBot = MinHeightLocal + ZOffset + BotOff;
-		const double DoorH = FMath::Min(BuildingInterior::InteriorDoorHeightCm, WallH - 10.0);
-		const double HalfDoorW = BuildingInterior::InteriorDoorWidthCm * 0.5;
-
 		const TArray<FInteriorPartitionWall>& Walls = FloorSubdivisions[FloorIndex].Walls;
 		for (int32 w = 0; w < Walls.Num(); w++)
 		{
+			FInteriorDoorwayGeometry Geom;
+			if (!ComputeInteriorWallAndDoorway(ResolvedBCfg, Level, FloorIndex, NumFloors, bPitched, HalfT, Walls, w, Geom)) continue;
+
 			const FInteriorPartitionWall& Wall = Walls[w];
-			const double Len = FVector2D::Distance(Wall.Start, Wall.End);
-			if (Len <= 1.0) continue;
-			const FVector2D Dir = (Wall.End - Wall.Start) / Len;
-			const FVector2D Normal(-Dir.Y, Dir.X);
-			double SMin = 0.0, SMax = Len;
-			for (int32 p = 0; p < w; p++)
-			{
-				if (TSegment2<double>::FastDistanceSquared(Walls[p].Start, Walls[p].End, Wall.Start) < 1.0) SMin = HalfT;
-				if (TSegment2<double>::FastDistanceSquared(Walls[p].Start, Walls[p].End, Wall.End) < 1.0) SMax = Len - HalfT;
-			}
-			if (SMax - SMin <= 1.0) continue;
+			const double ZBot = MinHeightLocal + ZOffset + Geom.BotOff;
 			const auto EmitBox = [&](double S0, double S1, double SZ, double SH)
 			{
 				if (S1 - S0 <= 1.0 || SH <= 0.5) return;
-				const FVector2D A = Wall.Start + Dir * S0;
-				const FVector2D B = Wall.Start + Dir * S1;
+				const FVector2D A = Wall.Start + Geom.Dir * S0;
+				const FVector2D B = Wall.Start + Geom.Dir * S1;
 				WallMesh->Reset();
 				UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
 					WallMesh, FGeometryScriptPrimitiveOptions(), FTransform(FVector(0, 0, SZ)),
-					{ A - Normal * HalfT, B - Normal * HalfT, B + Normal * HalfT, A + Normal * HalfT }, SH);
+					{ A - Geom.Normal * HalfT, B - Geom.Normal * HalfT, B + Geom.Normal * HalfT, A + Geom.Normal * HalfT }, SH);
 				UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(WallMesh, 0, MatID);
-				ProjectWallUVs(WallMesh, Dir);
+				ProjectWallUVs(WallMesh, Geom.Dir);
 				UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, WallMesh, FTransform(), true);
 			};
 
-			const double D0 = FMath::Clamp(Wall.DoorDist - HalfDoorW, SMin, SMax);
-			const double D1 = FMath::Clamp(Wall.DoorDist + HalfDoorW, SMin, SMax);
-			if (Wall.DoorDist >= 0.0 && D1 - D0 > 1.0 && DoorH > 10.0)
+			if (Geom.bHasDoorway)
 			{
-				EmitBox(SMin, D0, ZBot, WallH);
-				EmitBox(D0, D1, ZBot + DoorH, WallH - DoorH);
-				EmitBox(D1, SMax, ZBot, WallH);
+				EmitBox(Geom.SMin, Geom.D0, ZBot, Geom.WallH);
+				EmitBox(Geom.D0, Geom.D1, ZBot + Geom.DoorH, Geom.WallH - Geom.DoorH);
+				EmitBox(Geom.D1, Geom.SMax, ZBot, Geom.WallH);
 			}
 			else
 			{
-				EmitBox(SMin, SMax, ZBot, WallH);
+				EmitBox(Geom.SMin, Geom.SMax, ZBot, Geom.WallH);
 			}
 		}
 	});
@@ -2852,7 +2936,7 @@ void ABuilding::LockInteriors()
 	if (InteriorState == EBuildingInteriorState::Materialized)
 	{
 		ClearInteriorBuildData();
-		ResetRoomSubdivision();
+		ResetRoomSubdivision(true);
 	}
 }
 
@@ -2881,7 +2965,7 @@ bool ABuilding::MaterializeComputedInteriors(uint32 Gen, bool bImmediate)
 		if (Building.bInteriorLocked)
 		{
 			Building.ClearInteriorBuildData();
-			Building.ResetRoomSubdivision();
+			Building.ResetRoomSubdivision(true);
 		}
 		Building.OnInteriorsMaterialized.Broadcast(&Building);
 		return true;
@@ -3499,7 +3583,7 @@ void ABuilding::ForEachFloorHole(int32 FloorIndex, TFunctionRef<void(const UWall
 	}
 }
 
-void ABuilding::GetOpenings(TArray<FBuildingOpening>& Out) const
+void ABuilding::GetOpenings(TArray<FBuildingOpening>& Out, bool bIncludeInterior) const
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("ABuilding::GetOpenings");
 	Out.Reset();
@@ -3511,8 +3595,12 @@ void ABuilding::GetOpenings(TArray<FBuildingOpening>& Out) const
 
 	const FTransform ActorTransform = GetActorTransform();
 	const bool bHasInside = Config->GetBuildingGeometry() != EBuildingGeometry::BuildingWithoutInside;
+	const int32 NumFloors = ExpandedLevelDescriptionsKeys.Num();
+	const bool bPitched = HasPitchedCeiling(Config);
+	const double PartThickness = FMath::Max(10.0, Config->InternalWallThickness);
+	const double PartHalfT = PartThickness * 0.5;
 
-	ForEachLevelFloor(Config, [&](int32 FloorIndex, ULevelDescription*, double ZOffset)
+	ForEachLevelFloor(Config, [&](int32 FloorIndex, ULevelDescription* Level, double ZOffset)
 	{
 		ForEachFloorHole(FloorIndex, [&](const UWallSegment& WallSegment, const FString& SegmentKey, double StartDistance, double FinalSegmentLength)
 		{
@@ -3541,8 +3629,37 @@ void ABuilding::GetOpenings(TArray<FBuildingOpening>& Out) const
 			Opening.FloorIndex = FloorIndex;
 			Opening.SegmentKey = SegmentKey;
 			Opening.bHasAttachments = !WallSegment.Attachments.IsEmpty();
+			Opening.bIsInterior = false;
 			Out.Add(MoveTemp(Opening));
 		});
+
+		if (bIncludeInterior && bHasInside && FloorSubdivisions.IsValidIndex(FloorIndex))
+		{
+			const TArray<FInteriorPartitionWall>& Walls = FloorSubdivisions[FloorIndex].Walls;
+			for (int32 w = 0; w < Walls.Num(); w++)
+			{
+				FInteriorDoorwayGeometry Geom;
+				if (!ComputeInteriorWallAndDoorway(Config, Level, FloorIndex, NumFloors, bPitched, PartHalfT, Walls, w, Geom) || !Geom.bHasDoorway) continue;
+
+				const FInteriorPartitionWall& Wall = Walls[w];
+				const FVector2D Mid2D = Wall.Start + Geom.Dir * ((Geom.D0 + Geom.D1) * 0.5);
+				const FVector LocalCenter(Mid2D.X, Mid2D.Y, MinHeightLocal + ZOffset + Geom.BotOff);
+				const FQuat LocalRotation = FRotationMatrix::MakeFromXZ(FVector(Geom.Dir.X, Geom.Dir.Y, 0.0), FVector::UpVector).ToQuat();
+
+				FBuildingOpening Opening;
+				Opening.LocalTransform = FTransform(LocalRotation, LocalCenter, FVector::OneVector);
+				Opening.WorldTransform = FTransform(ActorTransform.GetRotation() * LocalRotation, ActorTransform.TransformPosition(LocalCenter), FVector::OneVector);
+				Opening.Width = Geom.D1 - Geom.D0;
+				Opening.Height = Geom.DoorH;
+				Opening.SillHeight = 0.0;
+				Opening.WallThickness = PartThickness;
+				Opening.FloorIndex = FloorIndex;
+				Opening.SegmentKey = TEXT("InteriorDoor");
+				Opening.bHasAttachments = Wall.bHasDoorAttachments;
+				Opening.bIsInterior = true;
+				Out.Add(MoveTemp(Opening));
+			}
+		}
 	});
 }
 

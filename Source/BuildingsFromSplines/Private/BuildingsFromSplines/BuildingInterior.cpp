@@ -189,7 +189,7 @@ namespace
 		return false;
 	}
 
-	FResolvedInteriorVariant MakeResolvedVariant(UStaticMesh* Mesh, UClass* ActorClass, const FRotator& RotationOffset, const FVector& Scale)
+	FResolvedInteriorVariant MakeResolvedVariant(UStaticMesh* Mesh, UClass* ActorClass, const FRotator& RotationOffset, const FVector& Scale, double Weight = 1.0)
 	{
 		const FBox PlacedBox = ComputePlacedBox(Mesh, ActorClass, RotationOffset, Scale);
 		FResolvedInteriorVariant Var;
@@ -197,6 +197,7 @@ namespace
 		Var.ActorClass = ActorClass;
 		Var.RotationOffset = RotationOffset;
 		Var.Scale = Scale;
+		Var.Weight = Weight;
 		Var.HalfX = FMath::Max((PlacedBox.Max.X - PlacedBox.Min.X) * 0.5, MinObjectHalfExtentCm);
 		Var.HalfY = FMath::Max((PlacedBox.Max.Y - PlacedBox.Min.Y) * 0.5, MinObjectHalfExtentCm);
 		Var.ObjHeight = FMath::Max(PlacedBox.Max.Z - PlacedBox.Min.Z, MinObjectHeightCm);
@@ -371,10 +372,16 @@ namespace
 		for (int32 i = Array.Num() - 1; i > 0; i--) Array.Swap(i, Random.RandRange(0, i));
 	}
 
+	int32 PickWeightedVariant(const TArray<FResolvedInteriorVariant>& Variants, FRandomStream& Random)
+	{
+		if (Variants.Num() <= 1) return 0;
+		const int32 Idx = ULCBlueprintLibrary::GetRandomIndex(Variants, &Random);
+		return Variants.IsValidIndex(Idx) ? Idx : Random.RandRange(0, Variants.Num() - 1);
+	}
+
 	int32 PickVariantIndex(const FResolvedInteriorRule& Item, int32 FixedVarIdx, FRandomStream& Random)
 	{
-		if (FixedVarIdx != INDEX_NONE) return FixedVarIdx;
-		return Item.Variants.Num() > 1 ? Random.RandRange(0, Item.Variants.Num() - 1) : 0;
+		return FixedVarIdx != INDEX_NONE ? FixedVarIdx : PickWeightedVariant(Item.Variants, Random);
 	}
 
 	int32 ComputeTargetCount(const FInteriorObject& Rule, int32 MinCount, int32 MaxCount, double FloorAreaSqM, FRandomStream& Random)
@@ -392,7 +399,7 @@ namespace
 		const int32 TargetCount = ComputeTargetCount(Item.Rule, MinCount, MaxCount, Ctx.FloorAreaSqM, Ctx.Random);
 		if (TargetCount <= 0) return;
 
-		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : Ctx.Random.RandRange(0, Item.Variants.Num() - 1);
+		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : PickWeightedVariant(Item.Variants, Ctx.Random);
 		const bool bWallMounted = !Item.Rule.bOccupyFloor;
 		const double BaseInsetCm = bWallMounted ? WallMountInsetCm : WallInsetCm;
 		const double RefHalfX = FixedVarIdx != INDEX_NONE ? Item.Variants[FixedVarIdx].HalfX : Item.RefHalfX;
@@ -544,7 +551,7 @@ namespace
 		const int32 TargetCount = ComputeTargetCount(Item.Rule, MinCount, MaxCount, Ctx.FloorAreaSqM, Ctx.Random);
 		if (TargetCount <= 0) return;
 
-		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : Ctx.Random.RandRange(0, Item.Variants.Num() - 1);
+		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : PickWeightedVariant(Item.Variants, Ctx.Random);
 		const double RefHalfX = FixedVarIdx != INDEX_NONE ? Item.Variants[FixedVarIdx].HalfX : Item.RefHalfX;
 		const double RefHalfY = FixedVarIdx != INDEX_NONE ? Item.Variants[FixedVarIdx].HalfY : Item.RefHalfY;
 
@@ -595,7 +602,7 @@ namespace
 		const int32 TargetCount = ComputeTargetCount(Item.Rule, MinCount, MaxCount, Ctx.FloorAreaSqM, Ctx.Random);
 		if (TargetCount <= 0) return;
 
-		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : Ctx.Random.RandRange(0, Item.Variants.Num() - 1);
+		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : PickWeightedVariant(Item.Variants, Ctx.Random);
 		const double RefHalfX = FixedVarIdx != INDEX_NONE ? Item.Variants[FixedVarIdx].HalfX : Item.RefHalfX;
 		const double RefHalfY = FixedVarIdx != INDEX_NONE ? Item.Variants[FixedVarIdx].HalfY : Item.RefHalfY;
 
@@ -637,7 +644,7 @@ namespace
 	template<typename FnType>
 	void ForEachTargetParent(const FResolvedInteriorRule& Item, int32 MinCount, int32 MaxCount, int32 MaxBuildingTotal, FFloorPlacementContext& Ctx, FnType&& PlaceForParent)
 	{
-		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : Ctx.Random.RandRange(0, Item.Variants.Num() - 1);
+		const int32 FixedVarIdx = Item.Rule.bVaryPerInstance ? INDEX_NONE : PickWeightedVariant(Item.Variants, Ctx.Random);
 		int32 TotalPlaced = 0;
 		const int32 ExistingCount = Ctx.Placed.Num();
 		for (int32 p = Ctx.CellPlacedStart; p < ExistingCount; p++)
@@ -822,8 +829,14 @@ namespace
 					else
 					{
 						VarOrder.Reserve(Item.Variants.Num());
-						for (int32 i = 0; i < Item.Variants.Num(); i++) VarOrder.Add(i);
-						ShuffleArray(VarOrder, Ctx.Random);
+						const int32 First = PickWeightedVariant(Item.Variants, Ctx.Random);
+						VarOrder.Add(First);
+						for (int32 i = 0; i < Item.Variants.Num(); i++)
+							if (i != First) VarOrder.Add(i);
+						if (VarOrder.Num() > 2)
+						{
+							for (int32 i = VarOrder.Num() - 1; i > 1; i--) VarOrder.Swap(i, Ctx.Random.RandRange(1, i));
+						}
 					}
 					const FVector2D Pos = Parent.Center + Fwd * Offset.X + Right * Offset.Y;
 					const double Yaws[2] = { Parent.YawDeg, Parent.YawDeg + 90.0 };
@@ -883,23 +896,22 @@ void BuildingInterior::ResolveInteriorRules(const TArray<FInteriorObject>& Rules
 		FResolvedInteriorRule Resolved;
 		Resolved.Rule = Rule;
 
-		UStaticMesh* PrimaryMesh = ResolveInteriorMesh(Rule.Mesh);
-		if (!PrimaryMesh) PrimaryMesh = ResolveInteriorMesh(Rule.FallbackMesh);
-		UClass* PrimaryActorClass = PrimaryMesh ? nullptr : ResolveInteriorActorClass(Rule.ActorClass);
-		if (PrimaryMesh || PrimaryActorClass)
+		for (const FInteriorMeshVariant& VariantSpec : Rule.Meshes)
 		{
-			if (PrimaryMesh) ReferencedSet.Add(PrimaryMesh);
-			if (PrimaryActorClass) ReferencedSet.Add(PrimaryActorClass);
-			Resolved.Variants.Add(MakeResolvedVariant(PrimaryMesh, PrimaryActorClass, Rule.RotationOffset, Rule.Scale));
-		}
-
-		for (const FInteriorMeshVariant& VariantSpec : Rule.Variants)
-		{
+			if (VariantSpec.Weight <= 0.0) continue;
 			UStaticMesh* VarMesh = ResolveInteriorMesh(VariantSpec.Mesh);
-			if (!VarMesh) VarMesh = ResolveInteriorMesh(VariantSpec.FallbackMesh);
 			if (!VarMesh) continue;
 			ReferencedSet.Add(VarMesh);
-			Resolved.Variants.Add(MakeResolvedVariant(VarMesh, nullptr, VariantSpec.RotationOffset, VariantSpec.Scale));
+			Resolved.Variants.Add(MakeResolvedVariant(VarMesh, nullptr, VariantSpec.RotationOffset, VariantSpec.Scale, VariantSpec.Weight));
+		}
+
+		if (Resolved.Variants.IsEmpty())
+		{
+			if (UClass* PrimaryActorClass = ResolveInteriorActorClass(Rule.ActorClass))
+			{
+				ReferencedSet.Add(PrimaryActorClass);
+				Resolved.Variants.Add(MakeResolvedVariant(nullptr, PrimaryActorClass, Rule.RotationOffset, Rule.Scale, 1.0));
+			}
 		}
 
 		if (Resolved.Variants.IsEmpty()) continue;
@@ -924,8 +936,20 @@ void BuildingInterior::ResolveInteriorRules(const TArray<FInteriorObject>& Rules
 
 namespace
 {
-	struct FRoomSlot { int32 RoomIndex = 0; double MinA = 10.0, MaxA = 0.0, TargetA = 10.0; };
+	struct FRoomSlot
+	{
+		int32 RoomIndex = 0;
+		double MinA = 10.0, MaxA = 0.0, TargetA = 10.0;
+		double DoorWidth = BuildingInterior::InteriorDoorWidthCm, DoorHeight = BuildingInterior::InteriorDoorHeightCm;
+		float DoorProbability = 1.f;
+	};
 	struct FChordCut { FVector2D A = FVector2D::ZeroVector, B = FVector2D::ZeroVector; TArray<FVector2D> PolyA, PolyB; double AreaA = 0.0, AreaB = 0.0; };
+
+	bool BetterDoorCandidate(float ProbA, double WidthA, float ProbB, double WidthB)
+	{
+		if (!FMath::IsNearlyEqual(ProbA, ProbB, 1e-4f)) return ProbA > ProbB;
+		return WidthA < WidthB;
+	}
 
 	void FacadeOBB(const TArray<FVector2D>& Verts, FVector2D& OutLongAxis, FVector2D& OutShortAxis, double& OutLongSpan, double& OutShortSpan)
 	{
@@ -1018,10 +1042,10 @@ namespace
 		}
 	}
 
-	FPolygon2d MakeDoorKeepout(const FVector2D& A, const FVector2D& B, double DoorDist)
+	FPolygon2d MakeDoorKeepout(const FVector2D& A, const FVector2D& B, double DoorDist, double DoorWidth)
 	{
 		const FVector2D Dir = (B - A).GetSafeNormal();
-		return BuildingInterior::MakeOrientedRect(A + Dir * DoorDist, FMath::RadiansToDegrees(FMath::Atan2(Dir.Y, Dir.X)) + 90.0, 85.0, BuildingInterior::InteriorDoorWidthCm * 0.5 + 20.0);
+		return BuildingInterior::MakeOrientedRect(A + Dir * DoorDist, FMath::RadiansToDegrees(FMath::Atan2(Dir.Y, Dir.X)) + 90.0, 85.0, FMath::Max(50.0, DoorWidth) * 0.5 + 20.0);
 	}
 
 	double SegmentDistSq(const FVector2D& A, const FVector2D& B, const FVector2D& C, const FVector2D& D)
@@ -1034,12 +1058,13 @@ namespace
 	}
 
 	bool FindDoorOnWall(
-		const FVector2D& A, const FVector2D& B, double WallThick,
+		const FVector2D& A, const FVector2D& B, double WallThick, double DoorWidth,
 		const TArray<FInteriorWindowSpan>& Windows, const TArray<FPolygon2d>& Keepouts,
 		double& OutDoorDist, FPolygon2d& OutDoorRect)
 	{
 		const FVector2D Edge = B - A;
-		const double Len = Edge.Size(), Margin = BuildingInterior::InteriorDoorWidthCm * 0.5 + WallThick * 0.5 + 10.0;
+		const double ClampedDoorW = FMath::Max(50.0, DoorWidth);
+		const double Len = Edge.Size(), Margin = ClampedDoorW * 0.5 + WallThick * 0.5 + 10.0;
 		if (Len < Margin * 2.0) return false;
 
 		const double WinClearSq = FMath::Square(WallThick * 0.5 + 4.0);
@@ -1055,7 +1080,7 @@ namespace
 		for (const double Frac : { 0.5, 0.35, 0.65, 0.25, 0.75 })
 		{
 			const double D = FMath::Lerp(Margin, Len - Margin, Frac);
-			const FPolygon2d Rect = MakeDoorKeepout(A, B, D);
+			const FPolygon2d Rect = MakeDoorKeepout(A, B, D, ClampedDoorW);
 			if (!OverlapsAnyPolygon(Rect, Keepouts)) { OutDoorDist = D; OutDoorRect = Rect; return true; }
 		}
 		return false;
@@ -1110,8 +1135,22 @@ namespace
 			for (int32 i = 0; i < SplitCount; i++) LeftSum += Rooms[i].TargetA;
 			const double TargetFrac = TotalSum > 0.0 ? (LeftSum / TotalSum) : 0.5;
 
+			double MaxPairW = 0.0, MinPairW = BIG_NUMBER, RepDoorH = 0.0;
+			for (const FRoomSlot& L : Rooms.Left(SplitCount))
+			{
+				for (const FRoomSlot& R : Rooms.RightChop(SplitCount))
+				{
+					const FRoomSlot& Win = BetterDoorCandidate(L.DoorProbability, L.DoorWidth, R.DoorProbability, R.DoorWidth) ? L : R;
+					MaxPairW = FMath::Max(MaxPairW, Win.DoorWidth);
+					MinPairW = FMath::Min(MinPairW, Win.DoorWidth);
+					RepDoorH = FMath::Max(RepDoorH, Win.DoorHeight);
+				}
+			}
+			if (MaxPairW <= 0.0) MaxPairW = MinPairW = BuildingInterior::InteriorDoorWidthCm;
+			if (RepDoorH <= 0.0) RepDoorH = BuildingInterior::InteriorDoorHeightCm;
+
 			bool bFound = false, bBestSwap = false;
-			double BestScore = BIG_NUMBER, BestDoorDist = 0.0;
+			double BestScore = BIG_NUMBER, BestDoorDist = 0.0, BestDoorWidth = MaxPairW;
 			FChordCut BestCut;
 			FPolygon2d BestDoorRect;
 
@@ -1134,15 +1173,20 @@ namespace
 						const double TotA = Cut.AreaA + Cut.AreaB;
 						const bool bSwap = FMath::Abs(Cut.AreaB / TotA - TargetFrac) < FMath::Abs(Cut.AreaA / TotA - TargetFrac);
 						const double FracErr = FMath::Abs((bSwap ? Cut.AreaB : Cut.AreaA) / TotA - TargetFrac);
-						double DoorDist = 0.0;
+						if (FracErr > 0.30) continue;
+						double DoorDist = 0.0, UsedDoorW = MaxPairW;
 						FPolygon2d DoorRect;
-						if (FracErr > 0.30 || !FindDoorOnWall(Cut.A, Cut.B, WallThick, Windows, Keepouts, DoorDist, DoorRect)) continue;
+						if (!FindDoorOnWall(Cut.A, Cut.B, WallThick, MaxPairW, Windows, Keepouts, DoorDist, DoorRect))
+						{
+							if (MinPairW >= MaxPairW - 0.5 || !FindDoorOnWall(Cut.A, Cut.B, WallThick, MinPairW, Windows, Keepouts, DoorDist, DoorRect)) continue;
+							UsedDoorW = MinPairW;
+						}
 
 						const double Score = FracErr + AxisPenalty + ((Cut.B - Cut.A).Size() / FMath::Max(LongSpan, 1.0)) * 0.05;
 						if (Score < BestScore)
 						{
 							BestScore = Score; BestCut = MoveTemp(Cut); bBestSwap = bSwap;
-							BestDoorDist = DoorDist; BestDoorRect = MoveTemp(DoorRect); bFound = true;
+							BestDoorDist = DoorDist; BestDoorWidth = UsedDoorW; BestDoorRect = MoveTemp(DoorRect); bFound = true;
 						}
 					}
 				}
@@ -1152,7 +1196,7 @@ namespace
 			if (!bFound || BestScore > 0.18) SearchAxis(ShortAx, 0.08);
 			if (!bFound) return false;
 
-			OutSub.Walls.Add({ BestCut.A, BestCut.B, BestDoorDist });
+			OutSub.Walls.Add({ BestCut.A, BestCut.B, BestDoorDist, BestDoorWidth, RepDoorH });
 			Keepouts.Add(BestDoorRect);
 			Subdivide(bBestSwap ? BestCut.PolyB : BestCut.PolyA, Rooms.Left(SplitCount), WallThick, Windows, Keepouts, OutSub);
 			Subdivide(bBestSwap ? BestCut.PolyA : BestCut.PolyB, Rooms.RightChop(SplitCount), WallThick, Windows, Keepouts, OutSub);
@@ -1245,11 +1289,26 @@ void BuildingInterior::SubdivideFloors(
 		}
 
 		TArray<FRoomSlot> Slots;
+		TMap<int32, const FPreparedRoomRequirement*> PresetToReq;
 		for (int32 a = 0; a < Active.Num(); a++)
 		{
 			const FPreparedRoomRequirement& Req = Rooms[Active[a]];
 			const int32 PresetIdx = Req.PresetIndex != INDEX_NONE ? Req.PresetIndex : Active[a];
-			for (int32 c = 0; c < Counts[a]; c++) Slots.Add({ PresetIdx, Req.MinArea, Req.MaxArea, Req.MinArea });
+			if (const FPreparedRoomRequirement* Existing = PresetToReq.FindRef(PresetIdx))
+			{
+				if (BetterDoorCandidate(Req.DoorProbability, Req.DoorWidth, Existing->DoorProbability, Existing->DoorWidth))
+				{
+					PresetToReq.Add(PresetIdx, &Req);
+				}
+			}
+			else
+			{
+				PresetToReq.Add(PresetIdx, &Req);
+			}
+			for (int32 c = 0; c < Counts[a]; c++)
+			{
+				Slots.Add({ PresetIdx, Req.MinArea, Req.MaxArea, Req.MinArea, Req.DoorWidth, Req.DoorHeight, Req.DoorProbability });
+			}
 		}
 		if (Slots.IsEmpty()) continue;
 
@@ -1288,6 +1347,58 @@ void BuildingInterior::SubdivideFloors(
 		Subdivide(RootPoly, Slots, EffectiveWallThick, Floor.Windows, Keepouts, Out[f]);
 		if (Out[f].Walls.IsEmpty() || Out[f].Cells.Num() < 2) continue;
 
+		TArray<FPolygon2d> CellPolys;
+		CellPolys.Reserve(Out[f].Cells.Num());
+		for (const FSubdividedRoomCell& Cell : Out[f].Cells) CellPolys.Emplace(Cell.Polygon);
+
+		const auto FindCellAt = [&](const FVector2D& Pt) -> int32
+		{
+			for (int32 c = 0; c < CellPolys.Num(); c++)
+			{
+				if (CellPolys[c].Contains(Pt)) return Out[f].Cells[c].RoomIndex;
+			}
+			return INDEX_NONE;
+		};
+
+		for (FInteriorPartitionWall& W : Out[f].Walls)
+		{
+			if (W.DoorDist < 0.0) continue;
+			const double Len = FVector2D::Distance(W.Start, W.End);
+			if (Len <= 2.0) continue;
+			const FVector2D Dir = (W.End - W.Start) / Len;
+			const FVector2D Normal(-Dir.Y, Dir.X);
+			const FVector2D DoorCenter = W.Start + Dir * W.DoorDist;
+			const int32 RPos = FindCellAt(DoorCenter + Normal * 2.0);
+			const int32 RNeg = FindCellAt(DoorCenter - Normal * 2.0);
+			const FPreparedRoomRequirement* ReqPos = RPos != INDEX_NONE ? PresetToReq.FindRef(RPos) : nullptr;
+			const FPreparedRoomRequirement* ReqNeg = RNeg != INDEX_NONE ? PresetToReq.FindRef(RNeg) : nullptr;
+			bool bPosWins = true;
+			const FPreparedRoomRequirement* Win = ReqPos;
+			if (ReqPos && ReqNeg)
+			{
+				bPosWins = !BetterDoorCandidate(ReqNeg->DoorProbability, ReqNeg->DoorWidth, ReqPos->DoorProbability, ReqPos->DoorWidth);
+				Win = bPosWins ? ReqPos : ReqNeg;
+			}
+			else if (ReqNeg)
+			{
+				bPosWins = false;
+				Win = ReqNeg;
+			}
+			if (!Win) continue;
+
+			W.DoorWidth = FMath::Clamp(FMath::Min(Win->DoorWidth, W.DoorWidth), 50.0, FMath::Max(50.0, Len - EffectiveWallThick - 16.0));
+			W.DoorHeight = FMath::Max(100.0, Win->DoorHeight);
+			W.DoorPresetIndex = Win->PresetIndex;
+			const float Prob = FMath::Clamp(Win->DoorProbability, 0.f, 1.f);
+			W.bSpawnDoor = Prob > 0.f && Random.FRand() <= Prob;
+			W.bHasDoorAttachments = W.bSpawnDoor && Win->bHasDoorAttachments;
+			if (!bPosWins)
+			{
+				Swap(W.Start, W.End);
+				W.DoorDist = Len - W.DoorDist;
+			}
+		}
+
 		TMap<FIntPoint, float> PairChance;
 		for (const int32 r : Active)
 		{
@@ -1309,19 +1420,6 @@ void BuildingInterior::SubdivideFloors(
 			if (Pair.Value > 0.f && Random.FRand() <= Pair.Value) OpenPairs.Add(Pair.Key);
 		}
 		if (OpenPairs.IsEmpty()) continue;
-
-		TArray<FPolygon2d> CellPolys;
-		CellPolys.Reserve(Out[f].Cells.Num());
-		for (const FSubdividedRoomCell& Cell : Out[f].Cells) CellPolys.Emplace(Cell.Polygon);
-
-		const auto FindCellAt = [&](const FVector2D& Pt) -> int32
-		{
-			for (int32 c = 0; c < CellPolys.Num(); c++)
-			{
-				if (CellPolys[c].Contains(Pt)) return Out[f].Cells[c].RoomIndex;
-			}
-			return INDEX_NONE;
-		};
 
 		TArray<FInteriorPartitionWall> KeptWalls;
 		KeptWalls.Reserve(Out[f].Walls.Num());
@@ -1386,7 +1484,7 @@ void BuildingInterior::SubdivideFloors(
 				if (!Closed.IsEmpty() && FMath::IsNearlyEqual(Closed.Last().S1, Span.S0, 1.0)) Closed.Last().S1 = Span.S1;
 				else Closed.Add(Span);
 			}
-			const double DoorMargin = InteriorDoorWidthCm * 0.5 + HalfWallThick + 2.0;
+			const double DoorMargin = W.DoorWidth * 0.5 + HalfWallThick + 2.0;
 			for (const FWallSpan& Span : Closed)
 			{
 				const double S0 = Span.S0 > 1.0 ? FMath::Max(0.0, Span.S0 - HalfWallThick) : 0.0;
@@ -1394,7 +1492,19 @@ void BuildingInterior::SubdivideFloors(
 				const double KeptDoor = (W.DoorDist >= 0.0 && W.DoorDist - Span.S0 > DoorMargin && Span.S1 - W.DoorDist > DoorMargin)
 					? (W.DoorDist - S0)
 					: -1.0;
-				if (S1 - S0 > 2.0) KeptWalls.Add({ W.Start + Dir * S0, W.Start + Dir * S1, KeptDoor });
+				if (S1 - S0 > 2.0)
+				{
+					KeptWalls.Add({
+						W.Start + Dir * S0,
+						W.Start + Dir * S1,
+						KeptDoor,
+						W.DoorWidth,
+						W.DoorHeight,
+						KeptDoor >= 0.0 ? W.DoorPresetIndex : INDEX_NONE,
+						KeptDoor >= 0.0 && W.bSpawnDoor,
+						KeptDoor >= 0.0 && W.bHasDoorAttachments
+					});
+				}
 			}
 		}
 		Out[f].Walls = MoveTemp(KeptWalls);
@@ -1438,7 +1548,7 @@ void BuildingInterior::BuildInteriorPlacements(const TArray<FVector2D>& Interior
 			if (Len < 2.0) continue;
 			const double Yaw = FMath::RadiansToDegrees(FMath::Atan2(Edge.Y, Edge.X));
 			WallBoxes.Add(MakeOrientedRect((W.Start + W.End) * 0.5, Yaw, FMath::Max(1.0, Len * 0.5 - 1.0), PartHalfThick));
-			if (W.DoorDist >= 0.0) CellFloor.Keepouts.Add(MakeDoorKeepout(W.Start, W.End, W.DoorDist));
+			if (W.DoorDist >= 0.0) CellFloor.Keepouts.Add(MakeDoorKeepout(W.Start, W.End, W.DoorDist, W.DoorWidth));
 		}
 
 		TArray<FPolygon2d> FloorOccupied = WallBoxes;

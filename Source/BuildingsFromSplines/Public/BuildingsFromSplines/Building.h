@@ -33,6 +33,7 @@ struct BUILDINGSFROMSPLINES_API FBuildingOpening
 	int FloorIndex = 0;
 	FString SegmentKey;
 	bool bHasAttachments = false;
+	bool bIsInterior = false;
 };
 
 class ABuilding;
@@ -175,7 +176,7 @@ public:
 	UPROPERTY()
 	TObjectPtr<UOpeningsVisualizerComponent> OpeningsVisualizerComponent;
 
-	void GetOpenings(TArray<FBuildingOpening>& Out) const;
+	void GetOpenings(TArray<FBuildingOpening>& Out, bool bIncludeInterior = false) const;
 
 #if WITH_EDITOR
 	void GetOpeningHandles(TArray<FOpeningHandle>& Out) const;
@@ -336,12 +337,26 @@ protected:
 	
 	bool AddAttachments();
 	bool AddAttachments(int FloorIndex, ULevelDescription* LevelDescription, double ZOffset, TMap<UStaticMesh*, TArray<FTransform>>& OutBatchedISM);
+	void SpawnAttachmentsAt(
+		const TArray<FAttachment>& Attachments,
+		const FVector& LocalLocation,
+		double TangentAngleDeg,
+		double SegmentWidth,
+		double SegmentHeight,
+		double HoleHeight,
+		double HoleDistanceToFloor,
+		double WallThickness,
+		double ExteriorFaceOffset,
+		double SplineStartDistance,
+		double ZOffset,
+		TMap<UStaticMesh*, TArray<FTransform>>& OutBatchedISM
+	);
 	UInstancedStaticMeshComponent* GetOrCreateISM(UStaticMesh* Mesh, bool bInterior = false, bool bBlocksPawn = true);
 	bool HasInteriorRules() const;
 	void BuildFloorInputs(TArray<FInteriorFloorInput>& OutFloors) const;
 	void PrepareRoomSubdivision();
 	void PrepareInteriorInput();
-	void ResetRoomSubdivision();
+	void ResetRoomSubdivision(bool bKeepWalls = false);
 	bool MaterializeComputedInteriors(uint32 Gen, bool bImmediate);
 	void AbortInteriorMaterialization();
 	void CollectInteriorSpawnSteps(TArray<TFunction<bool(ABuilding&)>>& OutSteps, bool bClearPlacementsAfter);
