@@ -8,6 +8,7 @@
 #include "Engine/StaticMesh.h"
 #include "Misc/EngineVersionComparison.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "Templates/Greater.h"
 
 namespace
 {
