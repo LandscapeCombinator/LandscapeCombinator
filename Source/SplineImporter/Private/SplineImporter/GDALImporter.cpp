@@ -55,7 +55,7 @@ void AGDALImporter::SetOverpassShortQuery()
 	}
 	else if (Source == EVectorSource::OSM_Buildings)
 	{
-		OverpassShortQuery = "nwr[\"building\"][\"building\"!=\"no\"];";
+		OverpassShortQuery = "nwr[\"building\"][\"building\"!=\"no\"][\"location\"!=\"underground\"];";
 	}
 	else if (Source == EVectorSource::OSM_Rivers)
 	{
