@@ -1848,8 +1848,19 @@ GDALDataset* GDALInterface::LoadGDALVectorDatasetFromQuery(FString Query, bool b
 	FString XmlFilePath;
 	if (!DownloadOverpassQuery(Query, bIsUserInitiated, XmlFilePath)) return nullptr;
 
-	GDALDataset* Dataset = LoadGDALVectorDatasetFromFile(XmlFilePath);
-	if (!Dataset) IFileManager::Get().Delete(*XmlFilePath);
+	const char* const OpenOptions[] = { "USE_CUSTOM_INDEXING=NO", nullptr };
+	GDALDataset* Dataset = (GDALDataset*) GDALOpenEx(TCHAR_TO_UTF8(*XmlFilePath), GDAL_OF_VECTOR, nullptr, OpenOptions, nullptr);
+	if (!Dataset)
+	{
+		LCReporter::ShowError(
+			FText::Format(
+				LOCTEXT("FileNotFound", "Could not load vector file '{0}'.\n{1}"),
+				FText::FromString(XmlFilePath),
+				FText::FromString(FString(CPLGetLastErrorMsg()))
+			)
+		);
+		IFileManager::Get().Delete(*XmlFilePath);
+	}
 	return Dataset;
 }
 

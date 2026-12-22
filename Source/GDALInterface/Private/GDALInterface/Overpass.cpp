@@ -46,19 +46,18 @@ namespace
 
 FString Overpass::QueryFromShortQuery(const FString& OverpassServer, double South, double West, double North, double East, const FString& ShortQuery, bool bIncludeEnclosingAreas)
 {
-	if (!bIncludeEnclosingAreas)
-	{
-		return FString::Format(TEXT("{0}?data=%5Bbbox%3A{1}%2C{2}%2C{3}%2C{4}%5D%3B%28{5}%29%3B%28%2E%5F%3B%3E%3B%29%3Bout%3B%0A"),
-			{ OverpassServer, South, West, North, East, ShortQuery });
-	}
-
+	const FString OutputSuffix = TEXT("%2D%3E%2Em%3B%28%2Em%3B%3E%3B%29%2D%3E%2Ea%3Bnode%2Em%3Bout%3B%28node%2Ea%3B%20-%20node%2Em%3B%29%3Bout%20skel%3Bway%2Em%3Bout%3B%28way%2Ea%3B%20-%20way%2Em%3B%29%3Bout%20skel%3Brel%2Em%3Bout%3B%0A");
 	const FString Box = FString::Format(TEXT("%28{0}%2C{1}%2C{2}%2C{3}%29"), { South, West, North, East });
 	FString Union;
 	for (const FString& Statement : SplitShortQueryStatements(ShortQuery))
 	{
-		Union += Statement + Box + TEXT("%3B") + Statement + TEXT("%28pivot%2Eenclosing%29%3B");
+		Union += Statement + Box + TEXT("%3B");
+		if (bIncludeEnclosingAreas) Union += Statement + TEXT("%28pivot%2Eenclosing%29%3B");
 	}
-
-	return FString::Format(TEXT("{0}?data=is_in%28{1}%2C{2}%29%2D%3E%2Eenclosing%3B%28{3}%29%3B%28%2E%5F%3B%3E%3B%29%3Bout%3B%0A"),
-		{ OverpassServer, (South + North) * 0.5, (West + East) * 0.5, Union });
+	if (!bIncludeEnclosingAreas)
+	{
+		return FString::Format(TEXT("{0}?data=%28{1}%29{2}"), { OverpassServer, Union, OutputSuffix });
+	}
+	return FString::Format(TEXT("{0}?data=is_in%28{1}%2C{2}%29%2D%3E%2Eenclosing%3B%28{3}%29{4}"),
+		{ OverpassServer, (South + North) * 0.5, (West + East) * 0.5, Union, OutputSuffix });
 }
