@@ -7,6 +7,7 @@
 #include "Coordinates/LevelCoordinates.h"
 #include "LandscapeUtils/LandscapeUtils.h"
 #include "LCCommon/LCBlueprintLibrary.h"
+#include "LCCommon/LCHoleProvider.h"
 
 #include "PCGComponent.h"
 #if !UE_VERSION_OLDER_THAN(5, 7, 0)
@@ -155,6 +156,7 @@ namespace LCOGRSampler
 		void AddSpline(
 			const FInterpCurveVector& PositionCurve,
 			const FTransform& Transform,
+			TConstArrayView<TArray<FVector>> Holes,
 			bool bClosedLoop,
 			bool bExcludeBorder,
 			bool bFillInterior,
@@ -165,54 +167,82 @@ namespace LCOGRSampler
 			const bool bWantBorder = bExcludeBorder && Radius > 0.0;
 			if (N < 2 || (!bWantBorder && !bFillInterior)) return;
 
-			const int32 NumSpans = bClosedLoop ? N : (N - 1);
+			auto ProjectRing = [&](int32 NumSpans, bool bCollect, auto&& GetSpan, TArray<FVector2D>& OutVerts) -> bool
+			{
+				if (bCollect) OutVerts.Reserve(NumSpans);
+				bool bValid = bCollect;
+				for (int32 i = 0; i < NumSpans; ++i)
+				{
+					FVector W0, W1;
+					int32 Steps = 1;
+					const auto Eval = GetSpan(i, W0, W1, Steps);
+					FVector2D Prev;
+					bool bHavePrev = false;
+					for (int32 s = 0; s <= Steps; ++s)
+					{
+						const FVector W = (s == 0) ? W0 : ((s == Steps) ? W1 : Eval(s, Steps));
+						FVector2D Curr;
+						if (!ProjectTo2D(W, Curr))
+						{
+							bValid = false;
+							bHavePrev = false;
+							continue;
+						}
+						if (s > 0 && bWantBorder && bHavePrev) AddSegment(Prev, Curr);
+						if (bValid && s < Steps) OutVerts.Add(Curr);
+						Prev = Curr;
+						bHavePrev = true;
+					}
+				}
+				return bValid && OutVerts.Num() >= 3 && FBox2D(OutVerts).Intersect(CandBounds2D);
+			};
+
 			const double ScaleMax = Transform.GetScale3D().GetAbsMax();
 			TArray<FVector2D> PolyVerts;
-			if (bFillInterior) PolyVerts.Reserve(N);
-			bool bPolyValid = bFillInterior;
-
-			for (int32 i = 0; i < NumSpans; ++i)
+			const bool bAddPoly = ProjectRing(bClosedLoop ? N : (N - 1), bFillInterior, [&](int32 i, FVector& W0, FVector& W1, int32& Steps)
 			{
 				const int32 j = (i + 1 < N) ? (i + 1) : 0;
-				const FVector W0 = Transform.TransformPosition(Points[i].OutVal);
-				const FVector W1 = Transform.TransformPosition(Points[j].OutVal);
+				W0 = Transform.TransformPosition(Points[i].OutVal);
+				W1 = Transform.TransformPosition(Points[j].OutVal);
 				const bool bLinear = Points[i].InterpMode == CIM_Linear;
 				const float T0 = Points[i].InVal;
-				const float T1 = (i + 1 < N)
-					? Points[j].InVal
-					: (PositionCurve.bIsLooped ? (T0 + PositionCurve.LoopKeyOffset) : T0);
+				const float T1 = (i + 1 < N) ? Points[j].InVal : (PositionCurve.bIsLooped ? (T0 + PositionCurve.LoopKeyOffset) : T0);
 				const double Chord = FVector::Dist(W0, W1);
 				const double TangentBound = bLinear ? 0.0 : 0.25 * (Points[i].LeaveTangent.Size() + Points[j].ArriveTangent.Size()) * ScaleMax;
 				const double StepLen = bLinear ? 50000.0 : FMath::Max(CurveStepCm, 50.0);
-				const int32 Steps = (!bLinear && T1 <= T0)
-					? 1
-					: FMath::Clamp(FMath::CeilToInt(FMath::Max(Chord, TangentBound * 2.0) / StepLen), 1, 64);
-
-				FVector2D Prev;
-				bool bHavePrev = false;
-				for (int32 s = 0; s <= Steps; ++s)
+				Steps = (!bLinear && T1 <= T0) ? 1 : FMath::Clamp(FMath::CeilToInt(FMath::Max(Chord, TangentBound * 2.0) / StepLen), 1, 64);
+				return [&, W0, W1, bLinear, T0, T1](int32 s, int32 NumSteps)
 				{
-					const FVector W = (s == 0) ? W0 : ((s == Steps) ? W1 : (bLinear
-						? FMath::Lerp(W0, W1, double(s) / double(Steps))
-						: Transform.TransformPosition(PositionCurve.Eval(FMath::Lerp(T0, T1, float(s) / float(Steps)), FVector::ZeroVector))));
-					FVector2D Curr;
-					if (!ProjectTo2D(W, Curr))
+					return bLinear
+						? FMath::Lerp(W0, W1, double(s) / double(NumSteps))
+						: Transform.TransformPosition(PositionCurve.Eval(FMath::Lerp(T0, T1, float(s) / float(NumSteps)), FVector::ZeroVector));
+				};
+			}, PolyVerts);
+
+			FOGRArealIndex::FPolygon2D Poly;
+			if (bAddPoly) Poly.Outer = MoveTemp(PolyVerts);
+
+			if ((bAddPoly || bWantBorder) && !Holes.IsEmpty())
+			{
+				for (const TArray<FVector>& Hole : Holes)
+				{
+					const int32 HoleN = Hole.Num();
+					if (HoleN < 3) continue;
+					TArray<FVector2D> HoleVerts;
+					if (ProjectRing(HoleN, bAddPoly, [&](int32 i, FVector& W0, FVector& W1, int32& Steps)
 					{
-						bPolyValid = false;
-						bHavePrev = false;
-						continue;
+						W0 = Hole[i];
+						W1 = Hole[(i + 1 < HoleN) ? (i + 1) : 0];
+						Steps = FMath::Clamp(FMath::CeilToInt(FVector::Dist(W0, W1) / 50000.0), 1, 64);
+						return [W0, W1](int32 s, int32 NumSteps) { return FMath::Lerp(W0, W1, double(s) / double(NumSteps)); };
+					}, HoleVerts))
+					{
+						Poly.Holes.Add(MoveTemp(HoleVerts));
 					}
-					if (s > 0 && bWantBorder && bHavePrev) AddSegment(Prev, Curr);
-					if (bPolyValid && s < Steps) PolyVerts.Add(Curr);
-					Prev = Curr;
-					bHavePrev = true;
 				}
 			}
 
-			if (bPolyValid && PolyVerts.Num() >= 3 && FBox2D(PolyVerts).Intersect(CandBounds2D))
-			{
-				Polygons.Add(MoveTemp(PolyVerts));
-			}
+			if (bAddPoly) Polygons.Add(MoveTemp(Poly));
 		}
 
 		void FinalizeGrid()
@@ -271,7 +301,7 @@ namespace LCOGRSampler
 		FBox2D CandBounds2D = FBox2D(ForceInit);
 		TArray<FSegment2D> Segments;
 		TUniquePtr<TQuadTree<int32>> SegmentTree;
-		TArray<TArray<FVector2D>> Polygons;
+		TArray<FOGRArealIndex::FPolygon2D> Polygons;
 		TSharedPtr<const FOGRArealIndex> PolygonIndex;
 	};
 }
@@ -292,6 +322,7 @@ struct FOGRSurfaceSamplerState
 	{
 		FInterpCurveVector Position;
 		FTransform Transform;
+		TArray<TArray<FVector>> Holes;
 		bool bClosedLoop = false;
 		bool bExcludeBorder = false;
 		bool bFillInterior = false;
@@ -395,6 +426,8 @@ namespace
 		auto AddActorSplines = [&](AActor* Actor, bool bMatchesBorder, bool bMatchesFill)
 		{
 			if (!IsValid(Actor) || (!bMatchesBorder && !bMatchesFill)) return;
+			const ILCHoleProvider* HoleProvider = Cast<ILCHoleProvider>(Actor);
+			bool bAddedHoles = false;
 			Actor->ForEachComponent<USplineComponent>(false, [&](USplineComponent* Spline)
 			{
 				if (!IsValid(Spline) || Spline->GetNumberOfSplinePoints() < 2) return;
@@ -412,7 +445,17 @@ namespace
 					if (Between > Area.CellAngle + BoundsAngle + Area.MarginAngle) return;
 				}
 
-				S.NearbySplines.Add({ Spline->GetSplineCurves().Position, Spline->GetComponentTransform(), bClosedLoop, bMatchesBorder, bFillInterior });
+				FOGRSurfaceSamplerState::FNearbySpline& Entry = S.NearbySplines.AddDefaulted_GetRef();
+				Entry.Position = Spline->GetSplineCurves().Position;
+				Entry.Transform = Spline->GetComponentTransform();
+				Entry.bClosedLoop = bClosedLoop;
+				Entry.bExcludeBorder = bMatchesBorder;
+				Entry.bFillInterior = bFillInterior;
+				if (bClosedLoop && HoleProvider && !bAddedHoles)
+				{
+					HoleProvider->GetHoleRingsWorld(Entry.Holes);
+					bAddedHoles = true;
+				}
 			});
 		};
 
@@ -505,7 +548,7 @@ namespace
 			while (S.NextExcludeSpline < S.NearbySplines.Num())
 			{
 				const FOGRSurfaceSamplerState::FNearbySpline& Spline = S.NearbySplines[S.NextExcludeSpline++];
-				S.ExclusionIndex.AddSpline(Spline.Position, Spline.Transform, Spline.bClosedLoop, Spline.bExcludeBorder, Spline.bFillInterior, S.ExcludeCurveStepCm);
+				S.ExclusionIndex.AddSpline(Spline.Position, Spline.Transform, Spline.Holes, Spline.bClosedLoop, Spline.bExcludeBorder, Spline.bFillInterior, S.ExcludeCurveStepCm);
 				if ((++Processed & 15) == 0 && FPlatformTime::Seconds() > Deadline) return false;
 			}
 

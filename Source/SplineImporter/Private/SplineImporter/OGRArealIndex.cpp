@@ -12,19 +12,17 @@ TSharedRef<FOGRArealIndex> FOGRArealIndex::Create(const OGRGeometry* Geometry)
 	return Index;
 }
 
-TSharedRef<FOGRArealIndex> FOGRArealIndex::Create(TConstArrayView<TArray<FVector2D>> Polygons)
+TSharedRef<FOGRArealIndex> FOGRArealIndex::Create(TConstArrayView<FPolygon2D> Polygons)
 {
 	TSharedRef<FOGRArealIndex> Index = MakeShareable(new FOGRArealIndex());
-	for (const TArray<FVector2D>& Ring : Polygons)
+	for (const FPolygon2D& Polygon : Polygons)
 	{
-		const int32 Num = Ring.Num();
-		if (Num < 3) continue;
+		if (Polygon.Outer.Num() < 3) continue;
 		const int32 PolygonId = Index->NumPolygons++;
-		for (int32 i = 0; i < Num; ++i)
+		Index->AddRing(Polygon.Outer, PolygonId);
+		for (const TArray<FVector2D>& Hole : Polygon.Holes)
 		{
-			const FVector2D& A = Ring[i];
-			const FVector2D& B = Ring[(i + 1 < Num) ? (i + 1) : 0];
-			Index->AddEdge(A.X, A.Y, B.X, B.Y, PolygonId);
+			Index->AddRing(Hole, PolygonId);
 		}
 	}
 	Index->BuildBuckets();
@@ -87,6 +85,19 @@ void FOGRArealIndex::AddRing(const OGRLinearRing* Ring, int32 PolygonId)
 	if (Ring->getX(0) != Ring->getX(Num - 1) || Ring->getY(0) != Ring->getY(Num - 1))
 	{
 		AddEdge(Ring->getX(Num - 1), Ring->getY(Num - 1), Ring->getX(0), Ring->getY(0), PolygonId);
+	}
+}
+
+void FOGRArealIndex::AddRing(TConstArrayView<FVector2D> Ring, int32 PolygonId)
+{
+	const int32 Num = Ring.Num();
+	if (Num < 3) return;
+
+	for (int32 i = 0; i < Num; ++i)
+	{
+		const FVector2D& A = Ring[i];
+		const FVector2D& B = Ring[(i + 1 < Num) ? (i + 1) : 0];
+		AddEdge(A.X, A.Y, B.X, B.Y, PolygonId);
 	}
 }
 
