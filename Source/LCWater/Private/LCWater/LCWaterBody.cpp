@@ -77,9 +77,10 @@ TUniquePtr<FLCWaterShape> ALCWaterBody::MakeShape() const
 	NewShape->bFollowTerrain = bFollowTerrain;
 	NewShape->TerrainOffset = Settings.TerrainOffset;
 	NewShape->TerrainEdgeLength = Settings.TerrainEdgeLength;
-	NewShape->BankSmoothing = Settings.BankSmoothing;
 	NewShape->BankOverlap = Settings.BankOverlap;
 	NewShape->UnknownPoints = UnknownPoints;
+	NewShape->HeightSamples = HeightSamples;
+	NewShape->SampleRadius = SampleRadius;
 	return NewShape;
 }
 
@@ -157,4 +158,18 @@ void ALCWaterBody::Finish()
 	DynamicMeshComponent->SetComplexAsSimpleCollisionEnabled(DynamicMeshComponent->IsCollisionEnabled());
 	DynamicMeshComponent->SetMaterial(0, Settings.Material.LoadSynchronous());
 	DynamicMeshComponent->GetDynamicMesh()->SetMesh(MoveTemp(*BuiltMesh->ExtractMesh()));
+}
+
+void ALCWaterBody::GetHoleRingsWorld(TArray<TArray<FVector>>& OutHoles) const
+{
+	if (Holes.IsEmpty()) return;
+	const FTransform Transform = GetActorTransform();
+	OutHoles.Reserve(OutHoles.Num() + Holes.Num());
+	for (const FLCWaterRing& Hole : Holes)
+	{
+		if (Hole.Points.Num() < 3) continue;
+		TArray<FVector>& Ring = OutHoles.AddDefaulted_GetRef();
+		Ring.Reserve(Hole.Points.Num());
+		for (const FVector& Point : Hole.Points) Ring.Add(Transform.TransformPosition(Point));
+	}
 }

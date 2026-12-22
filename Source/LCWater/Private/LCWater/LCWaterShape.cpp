@@ -5,7 +5,6 @@
 
 #include "Curve/GeneralPolygon2.h"
 #include "GeometryScript/PolygonFunctions.h"
-#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 using UE::Geometry::FGeneralPolygon2d;
 using UE::Geometry::FPolygon2d;
@@ -24,79 +23,45 @@ namespace
 
 bool FLCWaterShape::Build()
 {
-	BankPoints.Reset();
-	BankHeights.Reset();
-	Segments.Reset();
-	SegmentTree.Reset();
-	MaxTreeExtent = 0;
+	Samples.Reset();
+	SampleBuckets.Reset();
+	OutlinePoints.Reset();
+	OutlineHeights.Reset();
 
-	TArray<TPair<int32, int32>> RingRanges;
-	auto AddBank = [&](const TArray<FVector>& Points)
+	if (bFollowTerrain && SampleRadius > 0 && !HeightSamples.IsEmpty())
 	{
-		const int32 Start = BankPoints.Num();
-		for (const FVector& Point : Points)
+		Samples.Reserve(HeightSamples.Num());
+		for (const FVector& Point : HeightSamples)
 		{
-			BankPoints.Add(FVector2D(Point));
-			BankHeights.Add(GetHeight(Point));
+			const int32 Idx = Samples.Add({ FVector2D(Point), GetHeight(Point) });
+			const FIntPoint Key(FMath::FloorToInt32(Point.X / SampleRadius), FMath::FloorToInt32(Point.Y / SampleRadius));
+			SampleBuckets.FindOrAdd(Key).Add(Idx);
 		}
-		RingRanges.Emplace(Start, Points.Num());
-	};
-	AddBank(Outline);
-	for (const TArray<FVector>& Hole : Holes) AddBank(Hole);
-	for (const int32 i : UnknownPoints)
-	{
-		if (BankHeights.IsValidIndex(i)) BankHeights[i] = NAN;
+		Level = Samples[0].Height;
 	}
-
-	TArray<double> SortedHeights = BankHeights;
-	SortedHeights.RemoveAll([](double Height) { return FMath::IsNaN(Height); });
-	if (SortedHeights.IsEmpty()) return false;
-	SortedHeights.Sort();
-	const double BankLevel = SortedHeights[FMath::FloorToInt32(BankLevelPercentile * (SortedHeights.Num() - 1))];
-	for (double& Bank : BankHeights) Bank -= BankLevel;
-	Level = SurfacePoint && !bFollowTerrain ? GetHeight(*SurfacePoint) : BankLevel;
-
-	if (!BuildPolygons() || !KeepKnownPart()) return false;
-
-	if (bFollowTerrain)
+	else
 	{
-		for (int32 RingIdx = 0; RingIdx < RingRanges.Num(); RingIdx++)
+		OutlinePoints.Reserve(Outline.Num());
+		OutlineHeights.Reserve(Outline.Num());
+		for (const FVector& Point : Outline)
 		{
-			const int32 Start = RingRanges[RingIdx].Key;
-			const int32 Count = RingRanges[RingIdx].Value;
-			if (Count <= 0) continue;
-			if (Count == 1)
-			{
-				Segments.Add({ BankPoints[Start], BankPoints[Start], BankHeights[Start], BankHeights[Start] });
-				continue;
-			}
-			for (int32 i = 0; i + 1 < Count; i++)
-			{
-				Segments.Add({ BankPoints[Start + i], BankPoints[Start + i + 1], BankHeights[Start + i], BankHeights[Start + i + 1] });
-			}
-			if (RingIdx > 0 || !bLine)
-			{
-				Segments.Add({ BankPoints[Start + Count - 1], BankPoints[Start], BankHeights[Start + Count - 1], BankHeights[Start] });
-			}
+			OutlinePoints.Add(FVector2D(Point));
+			OutlineHeights.Add(GetHeight(Point));
 		}
-		BuildSegmentTree();
-	}
-	return true;
-}
+		for (const int32 i : UnknownPoints)
+		{
+			if (OutlineHeights.IsValidIndex(i)) OutlineHeights[i] = NAN;
+		}
 
-void FLCWaterShape::BuildSegmentTree()
-{
-	TRACE_CPUPROFILER_EVENT_SCOPE_STR("FLCWaterShape::BuildSegmentTree");
-	if (Segments.IsEmpty()) return;
-
-	const FBox2D Bounds = FBox2D(BankPoints).ExpandBy(100.0);
-	MaxTreeExtent = Bounds.GetSize().GetMax() * 2.0 + 1000.0;
-	SegmentTree = MakeUnique<TQuadTree<int32>>(Bounds, 100.0);
-	for (int32 i = 0; i < Segments.Num(); i++)
-	{
-		const FBankSegment& Seg = Segments[i];
-		SegmentTree->Insert(i, FBox2D(FVector2D::Min(Seg.A, Seg.B), FVector2D::Max(Seg.A, Seg.B)).ExpandBy(1.0));
+		TArray<double> SortedHeights = OutlineHeights;
+		SortedHeights.RemoveAll([](double Height) { return FMath::IsNaN(Height); });
+		if (SortedHeights.IsEmpty()) return false;
+		SortedHeights.Sort();
+		const double BankLevel = SortedHeights[FMath::FloorToInt32(BankLevelPercentile * (SortedHeights.Num() - 1))];
+		Level = SurfacePoint && !bFollowTerrain ? GetHeight(*SurfacePoint) : BankLevel;
 	}
+
+	return BuildPolygons() && KeepKnownPart();
 }
 
 bool FLCWaterShape::KeepKnownPart()
@@ -104,12 +69,20 @@ bool FLCWaterShape::KeepKnownPart()
 	if (UnknownPoints.IsEmpty() || !bFollowTerrain) return true;
 
 	FBox2D Known(ForceInit);
-	for (int32 i = 0; i < BankPoints.Num(); i++)
+	if (!Samples.IsEmpty())
 	{
-		if (!FMath::IsNaN(BankHeights[i])) Known += BankPoints[i];
+		for (const FSample& Sample : Samples) Known += Sample.Position;
+		Known = Known.ExpandBy(SampleRadius + BankOverlap + TerrainEdgeLength);
+	}
+	else
+	{
+		for (int32 i = 0; i < OutlinePoints.Num(); i++)
+		{
+			if (!FMath::IsNaN(OutlineHeights[i])) Known += OutlinePoints[i];
+		}
+		if (Known.bIsValid) Known = Known.ExpandBy(BankOverlap + 2 * TerrainEdgeLength);
 	}
 	if (!Known.bIsValid) return false;
-	Known = Known.ExpandBy(BankOverlap + 2 * TerrainEdgeLength);
 
 	FGeometryScriptGeneralPolygonList KnownPart;
 	KnownPart.Reset();
@@ -143,15 +116,24 @@ bool FLCWaterShape::BuildPolygons()
 
 	FPolygon2d Outer = ToPolygon(Outline);
 	if (Outer.IsClockwise()) Outer.Reverse();
-	FGeneralPolygon2d Polygon(MoveTemp(Outer));
-	for (const TArray<FVector>& Points : Holes)
+	Polygons.Polygons->Add(FGeneralPolygon2d(MoveTemp(Outer)));
+	if (!Holes.IsEmpty())
 	{
-		if (Points.Num() < 3) continue;
-		FPolygon2d Hole = ToPolygon(Points);
-		if (!Hole.IsClockwise()) Hole.Reverse();
-		if (!Polygon.AddHole(Hole)) UE_LOG(LogLCWater, Warning, TEXT("Skipping a water hole that is not inside its outline or overlaps another hole"));
+		FGeometryScriptGeneralPolygonList HolePolygons;
+		HolePolygons.Reset();
+		for (const TArray<FVector>& Points : Holes)
+		{
+			if (Points.Num() < 3) continue;
+			FPolygon2d Hole = ToPolygon(Points);
+			if (Hole.IsClockwise()) Hole.Reverse();
+			HolePolygons.Polygons->Add(FGeneralPolygon2d(MoveTemp(Hole)));
+		}
+		if (!HolePolygons.Polygons->IsEmpty())
+		{
+			Polygons = UGeometryScriptLibrary_PolygonListFunctions::PolygonsDifference(Polygons, HolePolygons);
+			if (!Polygons.Polygons.IsValid() || Polygons.Polygons->IsEmpty()) return false;
+		}
 	}
-	Polygons.Polygons->Add(MoveTemp(Polygon));
 	if (BankOverlap <= 0) return true;
 
 	bool bSuccess = false;
@@ -176,83 +158,74 @@ FBox2D FLCWaterShape::GetBounds() const
 TOptional<double> FLCWaterShape::GetSurfaceHeight(const FVector2D& Point) const
 {
 	if (!bFollowTerrain) return SurfacePoint ? Level : Level + TerrainOffset;
-	const TOptional<double> Bank = GetBankHeight(Point);
-	return Bank ? Level + *Bank + TerrainOffset : TOptional<double>();
+	const TOptional<double> Height = !Samples.IsEmpty() ? SampleHeight(Point) : GetOutlineHeight(Point);
+	return Height ? *Height + TerrainOffset : TOptional<double>();
 }
 
-TOptional<double> FLCWaterShape::GetBankHeight(const FVector2D& Point) const
+TOptional<double> FLCWaterShape::SampleHeight(const FVector2D& Point) const
 {
-	if (!SegmentTree || Segments.IsEmpty()) return 0.0;
+	if (Samples.IsEmpty() || SampleRadius <= 0) return {};
+	const double Radius2 = FMath::Square(SampleRadius);
+	const int32 CX = FMath::FloorToInt32(Point.X / SampleRadius);
+	const int32 CY = FMath::FloorToInt32(Point.Y / SampleRadius);
+	double SumW = 0, SumH = 0;
+	for (int32 DY = -1; DY <= 1; DY++)
+	{
+		for (int32 DX = -1; DX <= 1; DX++)
+		{
+			const TArray<int32>* Bucket = SampleBuckets.Find(FIntPoint(CX + DX, CY + DY));
+			if (!Bucket) continue;
+			for (int32 Idx : *Bucket)
+			{
+				const FSample& Sample = Samples[Idx];
+				const double D2 = FVector2D::DistSquared(Point, Sample.Position);
+				if (D2 >= Radius2) continue;
+				const double T = 1.0 - FMath::Sqrt(D2) / SampleRadius;
+				const double W = T * T;
+				SumW += W;
+				SumH += W * Sample.Height;
+			}
+		}
+	}
+	return SumW > 0 ? SumH / SumW : TOptional<double>();
+}
 
+TOptional<double> FLCWaterShape::GetOutlineHeight(const FVector2D& Point) const
+{
+	const int32 Num = OutlinePoints.Num();
+	if (Num == 0) return {};
+	if (Num == 1) return FMath::IsNaN(OutlineHeights[0]) ? TOptional<double>() : OutlineHeights[0];
+
+	const int32 NumSegs = bLine ? Num - 1 : Num;
 	double BestDist2 = TNumericLimits<double>::Max();
-	int32 BestSeg = INDEX_NONE;
-	double SearchExtent = FMath::Max3(TerrainEdgeLength * 2.0, LineWidth + BankOverlap, 1000.0);
-	TArray<int32> Candidates;
-
-	for (;;)
+	int32 BestA = INDEX_NONE;
+	int32 BestB = INDEX_NONE;
+	double BestT = 0;
+	for (int32 i = 0; i < NumSegs; i++)
 	{
-		Candidates.Reset();
-		SegmentTree->GetElements(FBox2D(Point - FVector2D(SearchExtent), Point + FVector2D(SearchExtent)), Candidates);
-		for (const int32 SegIdx : Candidates)
+		const int32 Next = (i + 1) % Num;
+		const FVector2D& A = OutlinePoints[i];
+		const FVector2D& B = OutlinePoints[Next];
+		const FVector2D Closest = FMath::ClosestPointOnSegment2D(Point, A, B);
+		const double Dist2 = FVector2D::DistSquared(Point, Closest);
+		if (Dist2 < BestDist2)
 		{
-			const FBankSegment& Seg = Segments[SegIdx];
-			const FVector2D Closest = FMath::ClosestPointOnSegment2D(Point, Seg.A, Seg.B);
-			const double Dist2 = FVector2D::DistSquared(Point, Closest);
-			if (Dist2 < BestDist2)
-			{
-				BestDist2 = Dist2;
-				BestSeg = SegIdx;
-			}
-		}
-		if ((BestSeg != INDEX_NONE && BestDist2 <= FMath::Square(SearchExtent)) || SearchExtent >= MaxTreeExtent) break;
-		SearchExtent = FMath::Min(SearchExtent * 2.0, MaxTreeExtent);
-	}
-
-	if (BestSeg == INDEX_NONE) return {};
-
-	auto EvalSegmentHeight = [&](const FBankSegment& Seg, double T) -> TOptional<double>
-	{
-		const bool bHasA = !FMath::IsNaN(Seg.HeightA);
-		const bool bHasB = !FMath::IsNaN(Seg.HeightB);
-		if (!bHasA && !bHasB) return {};
-		if (!bHasA) return T < 0.5 ? TOptional<double>() : Seg.HeightB;
-		if (!bHasB) return T > 0.5 ? TOptional<double>() : Seg.HeightA;
-		return FMath::Lerp(Seg.HeightA, Seg.HeightB, T);
-	};
-
-	auto ProjectT = [&](const FBankSegment& Seg) -> double
-	{
-		const FVector2D AB = Seg.B - Seg.A;
-		const double Len2 = AB.SizeSquared();
-		return Len2 > 0 ? FMath::Clamp((Point - Seg.A).Dot(AB) / Len2, 0.0, 1.0) : 0.0;
-	};
-
-	const FBankSegment& NearestSeg = Segments[BestSeg];
-	const TOptional<double> NearestHeight = EvalSegmentHeight(NearestSeg, ProjectT(NearestSeg));
-	if (!NearestHeight) return {};
-	if (bLine) return NearestHeight;
-
-	double Height = *NearestHeight;
-	const double NearestDistance = FMath::Sqrt(BestDist2);
-	const double Radius = NearestDistance + (BankSmoothing > 0 ? BankSmoothing : NearestDistance);
-	const double Radius2 = FMath::Square(Radius);
-	Candidates.Reset();
-	SegmentTree->GetElements(FBox2D(Point - FVector2D(Radius), Point + FVector2D(Radius)), Candidates);
-	for (const int32 SegIdx : Candidates)
-	{
-		const FBankSegment& Seg = Segments[SegIdx];
-		if (!FMath::IsNaN(Seg.HeightA) && FVector2D::DistSquared(Point, Seg.A) <= Radius2) Height = FMath::Min(Height, Seg.HeightA);
-		if (!FMath::IsNaN(Seg.HeightB) && FVector2D::DistSquared(Point, Seg.B) <= Radius2) Height = FMath::Min(Height, Seg.HeightB);
-		if (!FMath::IsNaN(Seg.HeightA) && !FMath::IsNaN(Seg.HeightB))
-		{
-			const FVector2D Closest = FMath::ClosestPointOnSegment2D(Point, Seg.A, Seg.B);
-			if (FVector2D::DistSquared(Point, Closest) <= Radius2)
-			{
-				Height = FMath::Min(Height, FMath::Lerp(Seg.HeightA, Seg.HeightB, ProjectT(Seg)));
-			}
+			BestDist2 = Dist2;
+			BestA = i;
+			BestB = Next;
+			const FVector2D AB = B - A;
+			const double Len2 = AB.SizeSquared();
+			BestT = Len2 > 0 ? FMath::Clamp((Point - A).Dot(AB) / Len2, 0.0, 1.0) : 0.0;
 		}
 	}
-	return Height;
+	if (BestA == INDEX_NONE) return {};
+
+	const bool bHasA = !FMath::IsNaN(OutlineHeights[BestA]);
+	const bool bHasB = !FMath::IsNaN(OutlineHeights[BestB]);
+	if (!bHasA && !bHasB) return {};
+	if (!bHasA) return BestT < 0.5 ? TOptional<double>() : OutlineHeights[BestB];
+	if (!bHasB) return BestT > 0.5 ? TOptional<double>() : OutlineHeights[BestA];
+	return FMath::Lerp(OutlineHeights[BestA], OutlineHeights[BestB], BestT);
 }
 
 double FLCWaterShape::GetHeight(const FVector& Point) const

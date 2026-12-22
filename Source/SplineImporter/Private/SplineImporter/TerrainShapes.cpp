@@ -32,6 +32,8 @@ void ATerrainShapes::GetTerrainShapes(const FBox2D& BoundsWGS84, TArray<FLCTerra
 		if (!bLearnHeights)
 		{
 			Shape.bHasLevel = false;
+			Shape.CellSize = FVector2D::ZeroVector;
+			Shape.CellHeights.Reset();
 			for (FLCTerrainRing& Ring : Shape.Rings) Ring.Heights.Init(NAN, Ring.Points.Num());
 		}
 	}
@@ -48,6 +50,21 @@ void ATerrainShapes::LearnHeights(const FLCTerrainShape& Shape)
 		Stored.bHasLevel = true;
 		Stored.Level = Shape.Level;
 		bLearned = true;
+	}
+	if (Shape.CellSize.X > 0 && Shape.CellSize.Y > 0 && !Shape.CellHeights.IsEmpty())
+	{
+		if (Stored.CellSize.X <= 0 || Stored.CellSize.Y <= 0) Stored.CellSize = Shape.CellSize;
+		if (Stored.CellSize == Shape.CellSize)
+		{
+			for (const TPair<FIntPoint, double>& Pair : Shape.CellHeights)
+			{
+				if (!Stored.CellHeights.Contains(Pair.Key))
+				{
+					Stored.CellHeights.Add(Pair.Key, Pair.Value);
+					bLearned = true;
+				}
+			}
+		}
 	}
 	for (int32 Ring = 0; Ring < FMath::Min(Stored.Rings.Num(), Shape.Rings.Num()); Ring++)
 	{
@@ -71,7 +88,7 @@ void ATerrainShapes::LearnHeights(const FLCTerrainShape& Shape)
 FLCTerrainRing ATerrainShapes::MakeRing(const TArray<OGRPoint>& Points) const
 {
 	FLCTerrainRing Ring;
-	const double MaxLength = Smoothing / 4;
+	const double MaxLength = bAreas ? 0 : Smoothing / 4;
 	for (const OGRPoint& Point : Points)
 	{
 		const FVector2D End(Point.getX(), Point.getY());
@@ -124,7 +141,7 @@ bool ATerrainShapes::OnGenerate(FName SpawnedActorsPathOverride, bool bIsUserIni
 	const bool bLocalFile = Source == EVectorSource::LocalFile;
 	double CropBounds[4] = { 0, 0, 0, 0 };
 	const bool bCrop = bLocalFile && GetLocalFileCropBounds(CropBounds);
-	TArray<FPointList> PointLists = GDALInterface::GetPointLists(Dataset, LocalHandledFeatures, false, bLocalFile, bCrop ? CropBounds : nullptr, !bAreas);
+	TArray<FPointList> PointLists = GDALInterface::GetPointLists(Dataset, LocalHandledFeatures, false, bLocalFile, bCrop ? CropBounds : nullptr, !bAreas, nullptr, bAreas);
 	GDALClose(Dataset);
 
 	TArray<FLCTerrainShape> NewShapes;
@@ -211,13 +228,16 @@ void ATerrainShapes::PostEditChangeProperty(FPropertyChangedEvent& Event)
 	{
 		const FName PropName = Event.Property->GetFName();
 		if (PropName == GET_MEMBER_NAME_CHECKED(ATerrainShapes, bAreas)) SetOverpassShortQuery();
-		else if (PropName == GET_MEMBER_NAME_CHECKED(ATerrainShapes, bLearnHeights) && !bLearnHeights)
+		else if ((PropName == GET_MEMBER_NAME_CHECKED(ATerrainShapes, bLearnHeights) && !bLearnHeights)
+			|| PropName == GET_MEMBER_NAME_CHECKED(ATerrainShapes, Smoothing))
 		{
 			for (FLCTerrainShape& Shape : Shapes)
 			{
 				NextRevision = FMath::Max(NextRevision, Shape.Revision);
 				Shape.Revision = 0;
 				Shape.bHasLevel = false;
+				Shape.CellSize = FVector2D::ZeroVector;
+				Shape.CellHeights.Reset();
 				for (FLCTerrainRing& Ring : Shape.Rings) Ring.Heights.Init(NAN, Ring.Points.Num());
 			}
 		}

@@ -12,6 +12,11 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(LCWaterFromTerrainShapes)
 
+namespace
+{
+	constexpr double MetersPerDegree = 111320.0;
+}
+
 ALCWaterFromTerrainShapes::ALCWaterFromTerrainShapes()
 {
 	SpawnedActorsPath = TEXT("WaterFromTerrainShapes");
@@ -208,39 +213,58 @@ ALCWaterBody* ALCWaterFromTerrainShapes::SpawnWater(const FLCTerrainShape& Shape
 {
 	if (Shape.Rings.IsEmpty() || Shape.Rings[0].Points.IsEmpty()) return nullptr;
 	const bool bSphere = GlobalCoordinates->IsSphere();
+	const bool bHasGrid = !Shape.bHasLevel && Shape.CellSize.X > 0 && Shape.CellSize.Y > 0 && !Shape.CellHeights.IsEmpty();
 
-	double LastHeight = Shape.Level;
-	for (const FLCTerrainRing& Ring : Shape.Rings)
+	auto ToWorldPos = [&](const FVector2D& LonLat, double HeightMeters, FVector& OutWorld) -> bool
 	{
-		const double* Known = Shape.bHasLevel ? nullptr : Ring.Heights.FindByPredicate([](double Height) { return !FMath::IsNaN(Height); });
-		if (!Known) continue;
-		LastHeight = *Known;
-		break;
+		if (bSphere)
+		{
+			OutWorld = GlobalCoordinates->ToWorld(LonLat.X, LonLat.Y, HeightMeters * 100);
+			return true;
+		}
+		FVector2D XY;
+		if (!const_cast<UGlobalCoordinates*>(GlobalCoordinates)->GetUnrealCoordinatesFromCRS(LonLat.X, LonLat.Y, FromWGS84, XY)) return false;
+		OutWorld = FVector(XY, HeightMeters * 100);
+		return true;
+	};
+
+	double LastHeight = bHasGrid ? Shape.CellHeights.CreateConstIterator()->Value : Shape.Level;
+	if (!Shape.bHasLevel && !bHasGrid)
+	{
+		for (const FLCTerrainRing& Ring : Shape.Rings)
+		{
+			if (const double* Known = Ring.Heights.FindByPredicate([](double Height) { return !FMath::IsNaN(Height); }))
+			{
+				LastHeight = *Known;
+				break;
+			}
+		}
 	}
 
 	TSet<int32> UnknownPoints;
 	TArray<TArray<FVector>> Rings;
 	int32 NumPoints = 0;
-	for (const FLCTerrainRing& Ring : Shape.Rings)
+	for (int32 RingIdx = 0; RingIdx < Shape.Rings.Num(); RingIdx++)
 	{
+		const FLCTerrainRing& Ring = Shape.Rings[RingIdx];
 		TArray<FVector>& Points = Rings.AddDefaulted_GetRef();
 		for (int32 i = 0; i < Ring.Points.Num(); i++, NumPoints++)
 		{
-			if (!Shape.bHasLevel)
+			const FVector2D& LonLat = Ring.Points[i];
+			if (bHasGrid)
+			{
+				if (const TOptional<double> Sampled = Shape.SampleCells(LonLat)) LastHeight = *Sampled;
+				else if (RingIdx == 0) UnknownPoints.Add(NumPoints);
+			}
+			else if (!Shape.bHasLevel)
 			{
 				if (!Ring.Heights.IsValidIndex(i) || FMath::IsNaN(Ring.Heights[i])) UnknownPoints.Add(NumPoints);
 				else LastHeight = Ring.Heights[i];
 			}
 
-			const FVector2D& LonLat = Ring.Points[i];
-			if (bSphere)
-			{
-				Points.Add(GlobalCoordinates->ToWorld(LonLat.X, LonLat.Y, LastHeight * 100));
-				continue;
-			}
-			FVector2D XY;
-			if (!const_cast<UGlobalCoordinates*>(GlobalCoordinates)->GetUnrealCoordinatesFromCRS(LonLat.X, LonLat.Y, FromWGS84, XY)) return nullptr;
-			Points.Emplace(XY, LastHeight * 100);
+			FVector WorldPos;
+			if (!ToWorldPos(LonLat, LastHeight, WorldPos)) return nullptr;
+			Points.Add(WorldPos);
 		}
 	}
 
@@ -262,6 +286,24 @@ ALCWaterBody* ALCWaterFromTerrainShapes::SpawnWater(const FLCTerrainShape& Shape
 	{
 		TArray<FVector>& Points = WaterBody->Holes.AddDefaulted_GetRef().Points;
 		for (const FVector& Point : Rings[Ring]) Points.Add(Frame.InverseTransformPosition(Point));
+	}
+
+	if (bHasGrid)
+	{
+		const FVector2D RefCenter = (FVector2D(Shape.CellHeights.CreateConstIterator()->Key) + 0.5) * Shape.CellSize;
+		FVector RefP0, RefP1;
+		WaterBody->SampleRadius = (ToWorldPos(RefCenter, 0, RefP0) && ToWorldPos(RefCenter + FVector2D(0, Shape.CellSize.Y), 0, RefP1))
+			? 2.0 * FVector::Distance(RefP0, RefP1)
+			: 2.0 * Shape.CellSize.Y * MetersPerDegree * 100.0;
+		WaterBody->HeightSamples.Reserve(Shape.CellHeights.Num());
+		for (const TPair<FIntPoint, double>& Pair : Shape.CellHeights)
+		{
+			FVector WorldPos;
+			if (ToWorldPos((FVector2D(Pair.Key) + 0.5) * Shape.CellSize, Pair.Value, WorldPos))
+			{
+				WaterBody->HeightSamples.Add(Frame.InverseTransformPosition(WorldPos));
+			}
+		}
 	}
 	return WaterBody;
 }

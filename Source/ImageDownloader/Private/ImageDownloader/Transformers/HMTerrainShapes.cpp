@@ -43,8 +43,16 @@ namespace
 		int Width = 0;
 		int Height = 0;
 		FVector2D Pixel = FVector2D::UnitVector;
+		FVector2D CenterLonLat = FVector2D::ZeroVector;
+		FVector2D LonLatStepX = FVector2D::ZeroVector;
+		FVector2D LonLatStepY = FVector2D::ZeroVector;
 		TArray<float> Heights;
 		TOptional<float> NoData;
+
+		FVector2D LonLatAt(const FVector2D& Pos) const
+		{
+			return CenterLonLat + LonLatStepX * (Pos.X / Pixel.X - Width * 0.5) + LonLatStepY * (Pos.Y / Pixel.Y - Height * 0.5);
+		}
 
 		bool HasHeight(int64 Index) const { return !FMath::IsNaN(Heights[Index]) && (!NoData || Heights[Index] != *NoData); }
 
@@ -114,82 +122,39 @@ namespace
 		}
 	};
 
-	struct FProfile
+	void SmoothLineHeights(const FRaster& Raster, const TArray<FVector2D>& Line, double Smoothing, ELCTerrainShapeBlend Blend, TArray<double>& OutHeights)
 	{
-		double Step = 1;
-		TArray<double> Lengths;
-		TArray<double> Heights;
-
-		FProfile(const FRaster& Raster, const TArray<FVector2D>& Line, double Step0, double Smoothing, ELCTerrainShapeBlend Blend, bool bClosed) : Step(Step0)
+		const int32 Num = FMath::Min(Line.Num(), OutHeights.Num());
+		if (Num <= 0) return;
+		TArray<double> Lengths, Samples, Window;
+		Lengths.SetNumUninitialized(Num);
+		Samples.SetNumUninitialized(Num);
+		for (int32 I = 0; I < Num; I++)
 		{
-			Lengths.Add(0);
-			for (int I = 1; I < Line.Num(); I++) Lengths.Add(Lengths.Last() + FVector2D::Distance(Line[I - 1], Line[I]));
-
-			TArray<double> Samples;
-			const double TotalLength = Lengths.Last();
-			if (TotalLength > 0)
-			{
-				const int NumSteps = FMath::Max(bClosed ? 3 : 1, FMath::CeilToInt(TotalLength / Step0));
-				Step = TotalLength / NumSteps;
-				int Segment = 0;
-				for (int K = 0; K <= NumSteps; K++)
-				{
-					const double S = K == NumSteps ? TotalLength : K * Step;
-					while (Segment + 2 < Lengths.Num() && Lengths[Segment + 1] < S) Segment++;
-					const double SegmentLength = Lengths[Segment + 1] - Lengths[Segment];
-					const double T = SegmentLength > 0 ? FMath::Clamp((S - Lengths[Segment]) / SegmentLength, 0.0, 1.0) : 0;
-					Samples.Add(Raster.Sample(FMath::Lerp(Line[Segment], Line[Segment + 1], T)));
-				}
-			}
-			else
-			{
-				Step = FMath::Max(Step0, 1.0);
-				Samples.Add(Raster.Sample(Line[0]));
-			}
-
-			const bool bWrap = bClosed && Samples.Num() > 1;
-			const int Period = bWrap ? Samples.Num() - 1 : Samples.Num();
-			const int MaxRadius = bWrap ? FMath::Min(FMath::RoundToInt(Smoothing / (2 * Step)), Period / 2) : FMath::RoundToInt(Smoothing / (2 * Step));
-			auto SampleAt = [&](int Idx) -> double
-			{
-				if (bWrap) return Samples[((Idx % Period) + Period) % Period];
-				return (Idx >= 0 && Idx < Samples.Num()) ? Samples[Idx] : NAN;
-			};
-
-			TArray<double> Window;
-			for (int K = 0; K < Samples.Num(); K++)
-			{
-				if (FMath::IsNaN(SampleAt(K)))
-				{
-					Heights.Add(NAN);
-					continue;
-				}
-				int Half = 0;
-				while (Half < MaxRadius && !FMath::IsNaN(SampleAt(K - Half - 1)) && !FMath::IsNaN(SampleAt(K + Half + 1)))
-				{
-					Half++;
-				}
-				Window.Reset();
-				for (int I = K - Half; I <= K + Half; I++)
-				{
-					Window.Add(SampleAt(I));
-				}
-				Heights.Add(GetPercentile(Window, Blend));
-			}
+			Lengths[I] = I > 0 ? Lengths[I - 1] + FVector2D::Distance(Line[I - 1], Line[I]) : 0.0;
+			Samples[I] = Raster.Sample(Line[I]);
 		}
-
-		double At(double S) const
+		for (int32 I = 0; I < Num; I++)
 		{
-			if (Heights.IsEmpty()) return NAN;
-			const double F = FMath::Clamp(S / Step, 0.0, Heights.Num() - 1.0);
-			const int K = FMath::FloorToInt(F);
-			const double H0 = Heights[K];
-			const double H1 = Heights[FMath::Min(K + 1, Heights.Num() - 1)];
-			if (FMath::IsNaN(H0)) return H1;
-			if (FMath::IsNaN(H1)) return H0;
-			return FMath::Lerp(H0, H1, F - K);
+			if (!FMath::IsNaN(OutHeights[I]) || FMath::IsNaN(Samples[I])) continue;
+			double Span = Smoothing * 0.5;
+			for (int32 J = I - 1; J >= 0 && Lengths[I] - Lengths[J] <= Span; J--) if (FMath::IsNaN(Samples[J])) { Span = Lengths[I] - Lengths[J + 1]; break; }
+			for (int32 J = I + 1; J < Num && Lengths[J] - Lengths[I] <= Span; J++) if (FMath::IsNaN(Samples[J])) { Span = Lengths[J - 1] - Lengths[I]; break; }
+			Window.Reset();
+			for (int32 J = I; J >= 0 && Lengths[I] - Lengths[J] <= Span; J--) Window.Add(Samples[J]);
+			for (int32 J = I + 1; J < Num && Lengths[J] - Lengths[I] <= Span; J++) Window.Add(Samples[J]);
+			OutHeights[I] = GetPercentile(Window, Blend);
 		}
-	};
+	}
+
+	double LineHeightAt(const TArray<double>& Heights, int32 I, double T)
+	{
+		const double H0 = Heights.IsValidIndex(I) ? Heights[I] : NAN;
+		const double H1 = Heights.IsValidIndex(I + 1) ? Heights[I + 1] : NAN;
+		if (FMath::IsNaN(H0)) return H1;
+		if (FMath::IsNaN(H1)) return H0;
+		return FMath::Lerp(H0, H1, T);
+	}
 
 	double DistanceSquaredToSegment(const FVector2D& C, const FVector2D& A, const FVector2D& B, double& OutT)
 	{
@@ -215,6 +180,14 @@ namespace
 
 		for (int32 Index = 0; Index < Shapes.Num(); Index++)
 		{
+			if (Shapes[Index].bArea && Shapes[Index].Blend == ELCTerrainShapeBlend::Lower && !ShapeRings[Index].IsEmpty() && ShapeRings[Index][0].Num() >= 2)
+			{
+				Raster.ForEachInside(ShapeRings[Index], [&](int64 P) { LowerAreaMask[P] = true; });
+			}
+		}
+
+		for (int32 Index = 0; Index < Shapes.Num(); Index++)
+		{
 			FLCTerrainShape& Shape = Shapes[Index];
 			const TArray<TArray<FVector2D>>& Rings = ShapeRings[Index];
 			if (Rings.IsEmpty() || Rings[0].Num() < 2) continue;
@@ -222,7 +195,7 @@ namespace
 			const bool bIsLower = Shape.Blend == ELCTerrainShapeBlend::Lower;
 			const double Margin = bInsideOnly ? 0 : Shape.Width / 2;
 			const double EffectiveFalloff = bInsideOnly ? FMath::Max(Shape.Falloff, Step) : Shape.Falloff;
-			const double Reach = bInsideOnly ? FMath::Max(EffectiveFalloff, Shape.Smoothing) : Margin + FMath::Max(Shape.Falloff, Shape.bArea ? Shape.Smoothing : 0);
+			const double Reach = bInsideOnly ? EffectiveFalloff : Margin + Shape.Falloff;
 			const double Reach2 = FMath::Square(Reach);
 
 			FBox2D ShapeBox(ForceInit);
@@ -251,7 +224,6 @@ namespace
 				{
 					Inside[LocalIdx(P)] = true;
 					InsidePixels.Add(P);
-					if (bIsLower) LowerAreaMask[P] = true;
 					if (Raster.HasHeight(P)) InsideHeights.Add(Raster.Heights[P]);
 				});
 			}
@@ -283,36 +255,86 @@ namespace
 				}
 			}
 
-			auto Offer = [&](int64 P, double E, double Height)
+			if (Shape.bArea && !bLevel && Shape.Smoothing > 0)
 			{
-				if (!((E <= 0 || E < EffectiveFalloff) && !FMath::IsNaN(Height))) return;
+				if (Shape.CellSize.X <= 0 || Shape.CellSize.Y <= 0)
+				{
+					const double CenterLat = Shape.BoundsWGS84.bIsValid ? Shape.BoundsWGS84.GetCenter().Y : Shape.Rings[0].Points[0].Y;
+					const double SizeLat = Shape.Smoothing / MetersPerDegree;
+					Shape.CellSize = FVector2D(SizeLat / FMath::Max(FMath::Cos(FMath::DegreesToRadians(CenterLat)), 0.1), SizeLat);
+				}
+				TMap<FIntPoint, TArray<double>> NewBuckets;
+				auto AddSample = [&](const FVector2D& Pos, double H)
+				{
+					const FVector2D LonLat = Raster.LonLatAt(Pos);
+					const FIntPoint Key(FMath::FloorToInt32(LonLat.X / Shape.CellSize.X), FMath::FloorToInt32(LonLat.Y / Shape.CellSize.Y));
+					if (!Shape.CellHeights.Contains(Key)) NewBuckets.FindOrAdd(Key).Add(H);
+				};
+				for (int64 P : InsidePixels)
+				{
+					if (Raster.HasHeight(P)) AddSample(Raster.Center((int32)(P % Raster.Width), (int32)(P / Raster.Width)), Raster.Heights[P]);
+				}
+				if (InsideHeights.IsEmpty())
+				{
+					const double SampleStep = FMath::Max(Step, Shape.Smoothing * 0.5);
+					const TArray<FVector2D>& Outer = Rings[0];
+					for (int32 I = 0; I + 1 < Outer.Num(); I++)
+					{
+						const FVector2D& A = Outer[I];
+						const FVector2D& B = Outer[I + 1];
+						const int32 Steps = FMath::Max(1, FMath::CeilToInt(FVector2D::Distance(A, B) / SampleStep));
+						for (int32 K = 0; K <= Steps; K++)
+						{
+							const FVector2D Pt = FMath::Lerp(A, B, (double)K / Steps);
+							if (!Raster.Contains(Pt)) continue;
+							const double H = Raster.Sample(Pt);
+							if (!FMath::IsNaN(H)) AddSample(Pt, H);
+						}
+					}
+				}
+				for (TPair<FIntPoint, TArray<double>>& Bucket : NewBuckets)
+				{
+					Shape.CellHeights.Add(Bucket.Key, GetPercentile(Bucket.Value, Shape.Blend));
+				}
+			}
+
+			auto SampleArea = [&](const FVector2D& Pos) -> double
+			{
+				if (bLevel) return Shape.Level;
+				return Shape.SampleCells(Raster.LonLatAt(Pos)).Get(NAN);
+			};
+
+			auto Offer = [&](int64 P, double E, double TargetHeight)
+			{
+				if (!((E <= 0 || E < EffectiveFalloff) && !FMath::IsNaN(TargetHeight))) return;
 				const int32 ExistingOwner = Owner[P];
 				if (ExistingOwner != INDEX_NONE)
 				{
 					const bool bOldLower = Shapes[ExistingOwner].Blend == ELCTerrainShapeBlend::Lower;
 					if (!bIsLower && bOldLower) return;
-					if (bIsLower == bOldLower && E >= Excess[P]) return;
+					if (bIsLower && bOldLower && E <= 0 && Excess[P] <= 0)
+					{
+						if (TargetHeight >= Target[P]) return;
+					}
+					else if (bIsLower == bOldLower && E >= Excess[P]) return;
 				}
 				Excess[P] = E;
-				Target[P] = Height + Shape.Offset;
+				Target[P] = TargetHeight;
 				Owner[P] = Index;
 			};
 
 			TArray<float> ShapeDist;
-			TArray<float> ShapeHeightDist;
-			TArray<float> ShapeHeight;
 			if (bInsideOnly && BNum > 0)
 			{
 				ShapeDist.Init(TNumericLimits<float>::Max(), BNum);
-				if (!bLevel)
-				{
-					ShapeHeightDist.Init(TNumericLimits<float>::Max(), BNum);
-					ShapeHeight.Init(NAN, BNum);
-				}
 			}
 			else if (Shape.bArea)
 			{
-				for (int64 P : InsidePixels) Offer(P, -Reach, bLevel ? Shape.Level : (Raster.HasHeight(P) ? (double) Raster.Heights[P] : NAN));
+				for (int64 P : InsidePixels)
+				{
+					const double H = SampleArea(Raster.Center((int32)(P % Raster.Width), (int32)(P / Raster.Width)));
+					Offer(P, -Reach, H + Shape.Offset);
+				}
 			}
 
 			for (int32 RingIndex = 0; RingIndex < Rings.Num(); RingIndex++)
@@ -320,26 +342,26 @@ namespace
 				const TArray<FVector2D>& Ring = Rings[RingIndex];
 				if (Ring.Num() < 2) continue;
 
-				TOptional<FProfile> Profile;
 				TArray<double>& Heights = Shape.Rings[RingIndex].Heights;
-				if (!bLevel)
-				{
-					Profile.Emplace(Raster, Ring, Step, Shape.Smoothing, Shape.Blend, Shape.bArea);
-					for (int32 I = 0; I < Heights.Num(); I++)
-					{
-						if (FMath::IsNaN(Heights[I]) && !FMath::IsNaN(Raster.Sample(Ring[I]))) Heights[I] = Profile->At(Profile->Lengths[I]);
-					}
-				}
-				auto HeightAt = [&](int32 I, double T)
-				{
-					if (bLevel) return Shape.Level;
-					const double Height = FMath::Lerp(Heights[I], Heights[(I + 1) % Heights.Num()], T);
-					return FMath::IsNaN(Height) ? Profile->At(FMath::Lerp(Profile->Lengths[I], Profile->Lengths[I + 1], T)) : Height;
-				};
+				if (!Shape.bArea) SmoothLineHeights(Raster, Ring, Shape.Smoothing, Shape.Blend, Heights);
+
 				for (int I = 0; I + 1 < Ring.Num(); I++)
 				{
 					const FVector2D& A = Ring[I];
 					const FVector2D& B = Ring[I + 1];
+					if (bInsideOnly && bIsLower)
+					{
+						const FVector2D Dir = (B - A).GetSafeNormal();
+						const FVector2D Normal(-Dir.Y, Dir.X);
+						const FVector2D Mid = (A + B) * 0.5;
+						auto IsLowerWater = [&](const FVector2D& Pos)
+						{
+							const int32 PX = FMath::FloorToInt32(Pos.X / Raster.Pixel.X);
+							const int32 PY = FMath::FloorToInt32(Pos.Y / Raster.Pixel.Y);
+							return PX >= 0 && PX < Raster.Width && PY >= 0 && PY < Raster.Height && LowerAreaMask[(int64)PY * Raster.Width + PX];
+						};
+						if (IsLowerWater(Mid + Normal * Step) && IsLowerWater(Mid - Normal * Step)) continue;
+					}
 					if (BNum > 0) Raster.ForEachPixel(FBox2D(FVector2D::Min(A, B), FVector2D::Max(A, B)).ExpandBy(Reach), [&](int64 P, const FVector2D& C)
 					{
 						const int64 LP = LocalIdx(P);
@@ -351,25 +373,12 @@ namespace
 						if (bInsideOnly)
 						{
 							if (D < ShapeDist[LP]) ShapeDist[LP] = D;
-							if (!bLevel && D < ShapeHeightDist[LP])
-							{
-								const double H = HeightAt(I, T);
-								if (!FMath::IsNaN(H))
-								{
-									ShapeHeightDist[LP] = D;
-									ShapeHeight[LP] = H;
-								}
-							}
 							return;
 						}
-						const bool bInArea = Shape.bArea && Inside[LP];
-						const double E = bInArea ? FMath::Min(D - Reach, 0.0) - Reach : D - Margin;
-						double H = HeightAt(I, T);
-						if (bInArea && !bLevel && D > Margin && Reach > Margin && Raster.HasHeight(P) && !FMath::IsNaN(H))
-						{
-							H = FMath::Lerp(H, (double) Raster.Heights[P], FMath::SmoothStep(Margin, Reach, D));
-						}
-						Offer(P, E, H);
+						if (Shape.bArea && Inside[LP]) return;
+						double H = Shape.bArea ? SampleArea(C) : LineHeightAt(Heights, I, T);
+						if (Shape.bArea && !bLevel && FMath::IsNaN(H)) H = SampleArea(FMath::Lerp(A, B, T));
+						Offer(P, D - Margin, H + Shape.Offset);
 					});
 				}
 			}
@@ -379,10 +388,10 @@ namespace
 				for (int64 P : InsidePixels)
 				{
 					const int64 LP = LocalIdx(P);
-					const double FallbackH = Raster.HasHeight(P) ? (double) Raster.Heights[P] : NAN;
-					const double H = bLevel ? Shape.Level : (!FMath::IsNaN(ShapeHeight[LP]) ? (double) ShapeHeight[LP] : FallbackH);
+					const double W = SampleArea(Raster.Center((int32)(P % Raster.Width), (int32)(P / Raster.Width)));
+					if (FMath::IsNaN(W)) continue;
 					const double E = ShapeDist[LP] < EffectiveFalloff ? EffectiveFalloff - ShapeDist[LP] : 0.0;
-					Offer(P, E, H);
+					Offer(P, E, W + Shape.Offset);
 				}
 			}
 		}
@@ -485,6 +494,9 @@ bool HMTerrainShapes::ApplyShapes(const FString& InputFile, const FString& Outpu
 	};
 	const FVector2D Meters(WGS84Meters(1) / FMath::Abs(GeoTransform[1]), WGS84Meters(2) / FMath::Abs(GeoTransform[5]));
 	Raster.Pixel = FVector2D(GeoTransform[1], GeoTransform[5]) * Meters;
+	Raster.CenterLonLat = FVector2D(ProbeX[0], ProbeY[0]);
+	Raster.LonLatStepX = FVector2D(ProbeX[1] - ProbeX[0], ProbeY[1] - ProbeY[0]);
+	Raster.LonLatStepY = FVector2D(ProbeX[2] - ProbeX[0], ProbeY[2] - ProbeY[0]);
 
 	auto ToLocal = [&](const TArray<FVector2D>& Points, bool bClose, TArray<FVector2D>& OutPoints)
 	{

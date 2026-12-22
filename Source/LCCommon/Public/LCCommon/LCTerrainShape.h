@@ -69,6 +69,38 @@ struct LCCOMMON_API FLCTerrainShape
 	double FallbackLevel = 0;
 
 	UPROPERTY()
+	FVector2D CellSize = FVector2D::ZeroVector;
+
+	UPROPERTY()
+	TMap<FIntPoint, double> CellHeights;
+
+	TOptional<double> SampleCells(const FVector2D& LonLat) const
+	{
+		if (CellSize.X <= 0 || CellSize.Y <= 0 || CellHeights.IsEmpty()) return {};
+		const double GX = LonLat.X / CellSize.X;
+		const double GY = LonLat.Y / CellSize.Y;
+		const int32 CX = FMath::FloorToInt32(GX);
+		const int32 CY = FMath::FloorToInt32(GY);
+		double SumW = 0, SumH = 0;
+		for (int32 DY = -2; DY <= 2; DY++)
+		{
+			for (int32 DX = -2; DX <= 2; DX++)
+			{
+				if (const double* H = CellHeights.Find(FIntPoint(CX + DX, CY + DY)))
+				{
+					const double D2 = FMath::Square(CX + DX + 0.5 - GX) + FMath::Square(CY + DY + 0.5 - GY);
+					if (D2 >= 4.0) continue;
+					const double T = 1.0 - FMath::Sqrt(D2) * 0.5;
+					const double W = T * T;
+					SumW += W;
+					SumH += W * (*H);
+				}
+			}
+		}
+		return SumW > 0 ? SumH / SumW : TOptional<double>();
+	}
+
+	UPROPERTY()
 	double Width = 0;
 
 	double Falloff = 0;

@@ -2,9 +2,7 @@
 
 #pragma once
 
-#include "GenericQuadTree.h"
 #include "GeometryScript/GeometryScriptTypes.h"
-#include "Templates/UniquePtr.h"
 
 struct FLCWaterShape
 {
@@ -16,9 +14,10 @@ struct FLCWaterShape
 	bool bFollowTerrain = false;
 	double TerrainOffset = 0;
 	double TerrainEdgeLength = 0;
-	double BankSmoothing = 0;
 	double BankOverlap = 0;
 	TSet<int32> UnknownPoints;
+	TArray<FVector> HeightSamples;
+	double SampleRadius = 0;
 	bool bSphere = false;
 	FVector SphereCenter = FVector::ZeroVector;
 
@@ -38,25 +37,22 @@ struct FLCWaterShape
 	FVector AtHeight(const FVector2D& Point, double Height) const;
 
 private:
-	struct FBankSegment
+	struct FSample
 	{
-		FVector2D A = FVector2D::ZeroVector;
-		FVector2D B = FVector2D::ZeroVector;
-		double HeightA = 0;
-		double HeightB = 0;
+		FVector2D Position = FVector2D::ZeroVector;
+		double Height = 0;
 	};
 
 	FGeometryScriptGeneralPolygonList Polygons;
-	TArray<FVector2D> BankPoints;
-	TArray<double> BankHeights;
-	TArray<FBankSegment> Segments;
-	TUniquePtr<TQuadTree<int32>> SegmentTree;
-	double MaxTreeExtent = 0;
+	TArray<FSample> Samples;
+	TMap<FIntPoint, TArray<int32>> SampleBuckets;
+	TArray<FVector2D> OutlinePoints;
+	TArray<double> OutlineHeights;
 	double Level = 0;
 
 	bool BuildPolygons();
 	bool KeepKnownPart();
-	void BuildSegmentTree();
-	TOptional<double> GetBankHeight(const FVector2D& Point) const;
+	TOptional<double> SampleHeight(const FVector2D& Point) const;
+	TOptional<double> GetOutlineHeight(const FVector2D& Point) const;
 	double GetHeight(const FVector& Point) const;
 };

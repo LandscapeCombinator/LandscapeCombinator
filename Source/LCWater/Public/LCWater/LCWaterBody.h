@@ -5,6 +5,7 @@
 
 #include "Engine/CollisionProfile.h"
 #include "GameFramework/Actor.h"
+#include "LCCommon/LCHoleProvider.h"
 #include "Materials/MaterialInterface.h"
 #include "Templates/UniquePtr.h"
 
@@ -45,17 +46,13 @@ struct LCWATER_API FLCWaterSettings
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "Water", meta = (ClampMin = "100"))
 	double TerrainEdgeLength = 2000;
 
-	/* Water that follows the terrain takes the height of its lowest spline point up to this distance beyond the nearest one (in cm). 0: up to twice the distance of the nearest one. */
-	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "Water", meta = (ClampMin = "0"))
-	double BankSmoothing = 0;
-
 	/* Distance by which the surface extends under its banks, so that the terrain hides its edge (in cm) */
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "Water", meta = (ClampMin = "0"))
 	double BankOverlap = 0;
 };
 
 UCLASS()
-class LCWATER_API ALCWaterBody : public AActor
+class LCWATER_API ALCWaterBody : public AActor, public ILCHoleProvider
 {
 	GENERATED_BODY()
 
@@ -95,12 +92,20 @@ public:
 	UPROPERTY()
 	TSet<int32> UnknownPoints;
 
+	UPROPERTY()
+	TArray<FVector> HeightSamples;
+
+	UPROPERTY()
+	double SampleRadius = 0;
+
 	static ALCWaterBody* Spawn(UWorld* World, const UGlobalCoordinates* GlobalCoordinates, const FVector& Location);
 
 	bool Prepare();
 	bool BuildMesh();
 	void Finish();
 	void Abort();
+
+	virtual void GetHoleRingsWorld(TArray<TArray<FVector>>& OutHoles) const override;
 
 
 private:
