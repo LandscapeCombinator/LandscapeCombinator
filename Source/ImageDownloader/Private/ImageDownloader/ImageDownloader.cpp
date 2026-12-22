@@ -37,6 +37,7 @@
 #include "ImageDownloader/Transformers/HMAddMissingTiles.h"
 #include "ImageDownloader/Transformers/HMFunction.h"
 #include "ImageDownloader/Transformers/HMClip.h"
+#include "ImageDownloader/Transformers/HMDespike.h"
 #include "ImageDownloader/Transformers/HMTerrainShapes.h"
 #include "GDALInterface/GDALInterface.h"
 #include "GDALInterface/Overpass.h"
@@ -619,6 +620,11 @@ HMFetcher* UImageDownloader::CreateFetcher(
 	if (bEnsureOneBand && IsOGC())
 	{
 		Result = Result->AndThen(new HMDebugFetcher("EnsureOneBand", new HMEnsureOneBand()));
+	}
+
+	if (bDespike && bEnsureOneBand && DespikeThreshold > 0.0f)
+	{
+		Result = Result->AndThen(new HMDebugFetcher("Despike", new HMDespike(Name, DespikeThreshold)));
 	}
 
 	if (GlobalCoordinates)

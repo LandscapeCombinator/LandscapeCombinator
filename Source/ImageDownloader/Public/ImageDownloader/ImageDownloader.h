@@ -787,6 +787,22 @@ public:
 	)
 	float TransformedValue = -10;
 
+	UPROPERTY(AdvancedDisplay,
+		EditAnywhere, BlueprintReadWrite, Category = "Remap",
+		meta = (DisplayPriority = "5")
+	)
+	bool bDespike = false;
+
+	UPROPERTY(AdvancedDisplay,
+		EditAnywhere, BlueprintReadWrite, Category = "Remap",
+		meta = (
+			EditCondition = "bDespike",
+			EditConditionHides, DisplayPriority = "6",
+			ClampMin = "0.0"
+		)
+	)
+	float DespikeThreshold = 300.0f;
+
 
 	/*****************
 	 * Preprocessing *
