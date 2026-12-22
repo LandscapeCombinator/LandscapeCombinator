@@ -100,6 +100,7 @@ public:
 	TObjectPtr<USceneComponent> StairsHandle;
 
 	void AppendStairs(UDynamicMesh* TargetMesh);
+	void AppendExteriorDoorStairs(UDynamicMesh* TargetMesh);
 
 	UPROPERTY(AdvancedDisplay, EditAnywhere, BlueprintReadWrite, Category = "Cutouts")
 	FActorSelection CutoutSelection;
@@ -286,9 +287,23 @@ protected:
 	FCriticalSection GeometryLock;
 	TArray<TPair<FTransform, FVector>> Cutouts;
 
+	struct FExteriorDoorStairInfo
+	{
+		FVector2D WallOuterPos = FVector2D::ZeroVector;
+		FVector2D Outward = FVector2D::UnitX();
+		FVector2D Tangent = FVector2D::UnitY();
+		double StairWidth = 0.0;
+		double WallOverlap = 0.0;
+		double ThresholdZ = 0.0;
+		double GroundZ = 0.0;
+		double ParallelDir = 0.0;
+	};
+	TArray<FExteriorDoorStairInfo> PreparedExteriorDoorStairs;
+
 	bool ResolveLevels();
 	bool NeedsStairs() const;
 	void PlaceStairsHandle();
+	void PrepareExteriorDoorStairs();
 	void GatherCutouts();
 	void ApplyMaterials();
 	void ApplyCollisionSettings();

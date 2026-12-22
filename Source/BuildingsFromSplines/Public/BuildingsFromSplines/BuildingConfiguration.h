@@ -66,6 +66,11 @@ public:
 	)
 	double HoleHeight = 100;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "WallSegment",
+		meta = (EditCondition = "WallSegmentKind == EWallSegmentKind::Hole", EditConditionHides, DisplayPriority = "1")
+	)
+	bool bIsDoor = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "WallSegment",
 		meta = (EditCondition = "WallSegmentKind == EWallSegmentKind::Hole", EditConditionHides, DisplayPriority = "1")
 	)
@@ -284,20 +289,35 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs")
 	bool bAutoStairs = false;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs")
+	bool bAutoExteriorDoorStairs = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoExteriorDoorStairs", EditConditionHides, ClampMin = "0"))
+	double ExteriorDoorStairsMinDrop = 25.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoExteriorDoorStairs", EditConditionHides, ClampMin = "0"))
+	double ExteriorDoorStairsMaxDrop = 150.0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoExteriorDoorStairs", EditConditionHides, ClampMin = "0"))
+	int32 MaxExteriorDoorStairs = 1;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoExteriorDoorStairs", EditConditionHides))
+	bool bParallelExteriorDoorStairs = true;
+
 	// Width of the stairs
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs"))
 	double StairsWidth = 100;
 
 	// Maximum height of one step; the number of steps is derived from the level height
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs || bAutoExteriorDoorStairs"))
 	double StairsMaxRiser = 18;
 
 	// Depth of one step
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs || bAutoExteriorDoorStairs"))
 	double StairsTreadDepth = 27;
 
 	// Material expression of the stairs; if empty, the stairs use the floor material of the level they start from
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs"))
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stairs", meta = (EditCondition = "bAutoStairs || bAutoExteriorDoorStairs"))
 	FString StairsMaterialExpr;
 
 	// Minimum headroom above the stairs; the floor above a flight is cut away where there is less

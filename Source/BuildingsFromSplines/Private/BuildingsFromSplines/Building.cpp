@@ -46,6 +46,7 @@
 #include "Stats/Stats.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Misc/MessageDialog.h"
+#include "Engine/OverlapResult.h"
 #include "Engine/World.h"
 #include "Misc/EngineVersionComparison.h"
 
@@ -109,6 +110,22 @@ namespace
 		if (!bBlocksPawn) Comp.SetCollisionResponseToChannel(ECC_Pawn, ECR_Ignore);
 		Comp.ComponentTags.AddUnique(ABuilding::InteriorObjectTag);
 		Comp.ComponentTags.AddUnique(ULCBlueprintLibrary::NoPushComponentTag);
+	}
+
+	namespace ExteriorDoorStairs
+	{
+		constexpr double LandingDepth = 80.0;
+		constexpr double ParallelDropThreshold = 70.0;
+		constexpr double SideMargin = 20.0;
+		constexpr double DefaultMaxRiser = 18.0;
+		constexpr double DefaultTreadDepth = 28.0;
+		constexpr double EmbedDepth = 50.0;
+		constexpr double MinStairWidth = 40.0;
+		constexpr int32 MaxSteps = 24;
+
+		double GetMaxRiser(const UBuildingConfiguration* Cfg) { return (IsValid(Cfg) && Cfg->StairsMaxRiser > 0.0) ? Cfg->StairsMaxRiser : DefaultMaxRiser; }
+		double GetTreadDepth(const UBuildingConfiguration* Cfg) { return (IsValid(Cfg) && Cfg->StairsTreadDepth > 0.0) ? Cfg->StairsTreadDepth : DefaultTreadDepth; }
+		bool IsDoorSegment(const UWallSegment& Segment, bool bHasExplicitDoors) { return bHasExplicitDoors ? Segment.bIsDoor : (Segment.HoleDistanceToFloor <= BuildingInterior::DoorSillMaxHeightCm); }
 	}
 }
 
@@ -202,6 +219,7 @@ bool ABuilding::Cleanup_Implementation(bool bSkipPrompt)
 	InteriorMeshToISM.Empty();
 	bInteriorLocked = false;
 	InteriorState = EBuildingInteriorState::None;
+	PreparedExteriorDoorStairs.Empty();
 	ClearInteriorBuildData();
 	ResetRoomSubdivision();
 	if (bHadInteriors) OnInteriorsDespawned.Broadcast(this);
@@ -241,6 +259,7 @@ void ABuilding::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	InteriorGeneration++;
 	InteriorState = EBuildingInteriorState::None;
 	bInteriorLocked = false;
+	PreparedExteriorDoorStairs.Empty();
 	ClearInteriorBuildData();
 	ResetRoomSubdivision();
 	if (EndPlayReason != EEndPlayReason::Quit && EndPlayReason != EEndPlayReason::EndPlayInEditor)
@@ -543,7 +562,15 @@ FVector2D ABuilding::GetShiftedPoint(const TArray<FVector2D>& Polygon, int Index
 		return Point;
 	}
 
-	return GetIntersection(PointShift1, WallDirection1, PointShift2, WallDirection2);
+	const FVector2D Intersection = GetIntersection(PointShift1, WallDirection1, PointShift2, WallDirection2);
+	const double MaxMiter = FMath::Abs(Offset) * 4.0;
+	const FVector2D Delta = Intersection - Point;
+	if (MaxMiter > 0.0 && Delta.SizeSquared() > MaxMiter * MaxMiter)
+	{
+		if (bOutValid) *bOutValid = false;
+		return Point + Delta.GetSafeNormal() * MaxMiter;
+	}
+	return Intersection;
 }
 
 FVector2D ABuilding::GetIntersection(FVector2D Point1, FVector2D Direction1, FVector2D Point2, FVector2D Direction2)
@@ -2044,6 +2071,7 @@ bool ABuilding::PrepareBuilding()
 	if (!InitializeWallSegments()) return false;
 
 	if (NeedsStairs()) PlaceStairsHandle();
+	PrepareExteriorDoorStairs();
 	GatherCutouts();
 
 	if (!IsValid(DetachedMesh)) DetachedMesh = NewObject<UDynamicMesh>(this);
@@ -2656,6 +2684,12 @@ void ABuilding::BuildFloorInputs(TArray<FInteriorFloorInput>& OutFloors) const
 			? (ResolvedBCfg->RoofKind == ERoofKind::Flat || bHasPitchedCeiling)
 			: ResolvedBCfg->bBuildFloorTiles;
 
+		bool bHasExplicitDoors = false;
+		ForEachFloorHole(FloorIndex, [&](const UWallSegment& Segment, const FString&, double, double)
+		{
+			if (Segment.bIsDoor) bHasExplicitDoors = true;
+		});
+
 		ForEachFloorHole(FloorIndex, [&](const UWallSegment& Segment, const FString&, double StartDistance, double SegLen)
 		{
 			const double MidDist = StartDistance + SegLen * 0.5;
@@ -2664,7 +2698,7 @@ void ABuilding::BuildFloorInputs(TArray<FInteriorFloorInput>& OutFloors) const
 			FVector2D Inward(-Dir.Y, Dir.X);
 			if (!BasePoly.Contains(MidPos + Inward * BuildingInterior::InwardProbeDistanceCm)) Inward = -Inward;
 
-			if (Segment.HoleDistanceToFloor <= BuildingInterior::DoorSillMaxHeightCm)
+			if (ExteriorDoorStairs::IsDoorSegment(Segment, bHasExplicitDoors))
 			{
 				const double DoorYaw = FMath::RadiansToDegrees(FMath::Atan2(Inward.Y, Inward.X));
 				const double DoorHalfDepth = FMath::Max(0.0, ResolvedBCfg->DoorKeepoutHalfDepth);
@@ -3437,11 +3471,327 @@ void ABuilding::AppendStairs(UDynamicMesh* TargetMesh)
 	ReleaseScratchMesh(HoleMesh);
 }
 
+void ABuilding::PrepareExteriorDoorStairs()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("PrepareExteriorDoorStairs");
+
+	PreparedExteriorDoorStairs.Reset();
+	if (!IsValid(ResolvedBCfg) || !ResolvedBCfg->bAutoExteriorDoorStairs || ResolvedBCfg->MaxExteriorDoorStairs <= 0) return;
+	if (ResolvedBCfg->GetBuildingGeometry() != EBuildingGeometry::BuildingWithFloorsAndEmptyInside) return;
+	if (ExpandedLevelDescriptionsKeys.IsEmpty() || BaseVertices2D.Num() < 3) return;
+	if (!IsValid(BaseClockwiseSplineComponent) || !IsValid(SplineComponent)) return;
+
+	const double MinDrop = FMath::Max(0.0, ResolvedBCfg->ExteriorDoorStairsMinDrop);
+	const double MaxDrop = FMath::Max(MinDrop, ResolvedBCfg->ExteriorDoorStairsMaxDrop);
+	if (MaxDrop <= MinDrop) return;
+
+	const FString& Level0Key = ExpandedLevelDescriptionsKeys[0];
+	ULevelDescription* Level0 = ResolvedBCfg->HasLevel(Level0Key) ? ResolvedBCfg->GetLevel(Level0Key) : nullptr;
+	const double Floor0BaseZ = MinHeightLocal + EffectiveExtraWallBottom;
+	const double Floor0TopOffset = (ResolvedBCfg->bBuildFloorTiles && IsValid(Level0)) ? FMath::Max(0.0, Level0->FloorThickness) : 0.0;
+	const double MaxRiser = ExteriorDoorStairs::GetMaxRiser(ResolvedBCfg);
+	const double TreadDepth = ExteriorDoorStairs::GetTreadDepth(ResolvedBCfg);
+
+	const TPolygon2<double> BasePoly(BaseVertices2D);
+	const FTransform SplineRelTransform = SplineComponent->GetRelativeTransform();
+	UWorld* World = GetWorld();
+	const FTransform ActorTransform = GetActorTransform();
+
+	FLCSurfaceFilter SurfaceFilter;
+	UGlobalCoordinates* GlobalCoordinates = nullptr;
+	const bool bHasReprojectionSelection =
+		ResolvedBCfg->bReprojectSplineOnLandscapeAfterPush ||
+		(ResolvedBCfg->ReprojectionActorSelection.ActorSelectionMode == EActorSelectionMode::Actor
+			? !ResolvedBCfg->ReprojectionActorSelection.Actor.IsNull()
+			: !ResolvedBCfg->ReprojectionActorSelection.ActorTag.IsNone());
+	if (IsValid(World) && bHasReprojectionSelection)
+	{
+		SurfaceFilter = FLCSurfaceFilter::FromSelection(World, ResolvedBCfg->ReprojectionActorSelection, false);
+		if (SurfaceFilter.IsValid()) GlobalCoordinates = ALevelCoordinates::GetGlobalCoordinatesFor(this, false);
+	}
+
+	FCollisionQueryParams TraceParams(SCENE_QUERY_STAT(ExteriorDoorStairs), true, this);
+	FCollisionQueryParams ClearanceParams(SCENE_QUERY_STAT(ExteriorDoorStairsClearance), false, this);
+
+	auto TraceGroundLocalZ = [&](const FVector2D& Point2D, double RefThresholdZ, double& OutLocalZ) -> bool
+	{
+		if (!IsValid(World)) return false;
+
+		if (SurfaceFilter.IsValid())
+		{
+			FVector SurfaceWorld;
+			const FVector QueryWorld = ActorTransform.TransformPosition(FVector(Point2D.X, Point2D.Y, RefThresholdZ));
+			if (!LandscapeUtils::GetSurfaceLocation(World, SurfaceFilter, GlobalCoordinates, QueryWorld, SurfaceWorld, false)) return false;
+			const double HitLocalZ = ActorTransform.InverseTransformPosition(SurfaceWorld).Z;
+			if (!FMath::IsFinite(HitLocalZ) || HitLocalZ > RefThresholdZ + 10.0) return false;
+			OutLocalZ = HitLocalZ;
+			return true;
+		}
+
+		const FVector StartWorld = ActorTransform.TransformPosition(FVector(Point2D.X, Point2D.Y, RefThresholdZ + 50.0));
+		const FVector EndWorld = ActorTransform.TransformPosition(FVector(Point2D.X, Point2D.Y, MinHeightLocal - MaxDrop));
+		FCollisionQueryParams LocalParams = TraceParams;
+		for (int32 Attempt = 0; Attempt < 4; Attempt++)
+		{
+			TArray<FHitResult> Hits;
+			if (!World->LineTraceMultiByChannel(Hits, StartWorld, EndWorld, ECC_WorldStatic, LocalParams)) return false;
+			bool bIgnoredBlocking = false;
+			for (const FHitResult& Hit : Hits)
+			{
+				const AActor* HitActor = Hit.GetActor();
+				const UPrimitiveComponent* HitComp = Hit.GetComponent();
+				if ((HitActor && HitActor->IsA<ABuilding>()) || (HitComp && (HitComp->IsA<UInstancedStaticMeshComponent>() || HitComp->ComponentHasTag(ULCBlueprintLibrary::NoPushComponentTag))))
+				{
+					if (Hit.bBlockingHit && HitComp)
+					{
+						LocalParams.AddIgnoredComponent(HitComp);
+						bIgnoredBlocking = true;
+					}
+					continue;
+				}
+				const double HitLocalZ = ActorTransform.InverseTransformPosition(Hit.ImpactPoint).Z;
+				if (!FMath::IsFinite(HitLocalZ) || HitLocalZ > RefThresholdZ + 10.0) continue;
+				OutLocalZ = HitLocalZ;
+				return true;
+			}
+			if (!bIgnoredBlocking) return false;
+		}
+		return false;
+	};
+
+	auto IsFootprintClear = [&](const FVector2D& Origin, const FVector2D& Outward, const FVector2D& Axis, double MinOut, double MaxOut, double MinAxis, double MaxAxis, double GroundZ, double ThresholdZ, int32 NumSteps, TPolygon2<double>& OutPoly) -> bool
+	{
+		OutPoly = TPolygon2<double>({
+			Origin + Outward * MinOut + Axis * MinAxis,
+			Origin + Outward * MaxOut + Axis * MinAxis,
+			Origin + Outward * MaxOut + Axis * MaxAxis,
+			Origin + Outward * MinOut + Axis * MaxAxis
+		});
+		if (BasePoly.Overlaps(OutPoly)) return false;
+
+		if (IsValid(World))
+		{
+			const double CheckMinZ = GroundZ - 10.0;
+			const double CheckMaxZ = FMath::Max(GroundZ + (ThresholdZ - GroundZ) / NumSteps + 40.0, ThresholdZ + 20.0);
+			const FVector2D BoxCenter2D = Origin + Outward * ((MinOut + MaxOut) * 0.5) + Axis * ((MinAxis + MaxAxis) * 0.5);
+			const FVector CenterWorld = ActorTransform.TransformPosition(FVector(BoxCenter2D.X, BoxCenter2D.Y, (CheckMinZ + CheckMaxZ) * 0.5));
+			const FQuat WorldRot = ActorTransform.GetRotation() * FRotator(0.0, FMath::RadiansToDegrees(FMath::Atan2(Outward.Y, Outward.X)), 0.0).Quaternion();
+			const FVector Scale = ActorTransform.GetScale3D().GetAbs();
+			const FVector HalfExtent(
+				FMath::Max(1.0, (MaxOut - MinOut) * 0.5) * Scale.X,
+				FMath::Max(1.0, (MaxAxis - MinAxis) * 0.5) * Scale.Y,
+				FMath::Max(1.0, (CheckMaxZ - CheckMinZ) * 0.5) * Scale.Z
+			);
+
+			TArray<FOverlapResult> Overlaps;
+			World->OverlapMultiByChannel(Overlaps, CenterWorld, WorldRot, ECC_Visibility, FCollisionShape::MakeBox(HalfExtent), ClearanceParams);
+			for (const FOverlapResult& Overlap : Overlaps)
+			{
+				const AActor* HitActor = Overlap.GetActor();
+				const UPrimitiveComponent* HitComp = Overlap.GetComponent();
+				if (!HitActor || HitActor == this) continue;
+				if (HitComp && HitComp->ComponentHasTag(ULCBlueprintLibrary::NoPushComponentTag)) continue;
+				if (HitActor->IsA<ABuilding>() || (!ResolvedBCfg->PusherTag.IsNone() && HitActor->ActorHasTag(ResolvedBCfg->PusherTag))) return false;
+			}
+		}
+
+		return true;
+	};
+
+	bool bHasExplicitDoors = false;
+	ForEachFloorHole(0, [&](const UWallSegment& Segment, const FString&, double, double)
+	{
+		if (Segment.bIsDoor) bHasExplicitDoors = true;
+	});
+
+	struct FStairCandidate
+	{
+		FExteriorDoorStairInfo Info;
+		TPolygon2<double> Footprint;
+	};
+	TArray<FStairCandidate> Candidates;
+
+	ForEachFloorHole(0, [&](const UWallSegment& Segment, const FString&, double StartDistance, double SegLen)
+	{
+		if (!ExteriorDoorStairs::IsDoorSegment(Segment, bHasExplicitDoors)) return;
+
+		const double MidDist = StartDistance + SegLen * 0.5;
+		const FVector2D MidPos(BaseClockwiseSplineComponent->GetLocationAtDistanceAlongSpline(MidDist, ESplineCoordinateSpace::Local));
+		FVector2D Dir(BaseClockwiseSplineComponent->GetTangentAtDistanceAlongSpline(MidDist, ESplineCoordinateSpace::Local));
+		if (!Dir.Normalize()) return;
+
+		FVector2D Inward(-Dir.Y, Dir.X);
+		if (!BasePoly.Contains(MidPos + Inward * BuildingInterior::InwardProbeDistanceCm)) Inward = -Inward;
+		const FVector2D Outward = -Inward;
+
+		const double ExtThick = Segment.bOverrideWallThickness ? Segment.ExternalWallThickness : ResolvedBCfg->ExternalWallThickness;
+		const FVector2D WallOuterPos = MidPos + Outward * ExtThick;
+		const double ThresholdZ = Floor0BaseZ + FMath::Max(FMath::Max(0.0, Segment.HoleDistanceToFloor), Floor0TopOffset);
+		const double StairWidth = SegLen + ExteriorDoorStairs::SideMargin;
+		if (StairWidth < ExteriorDoorStairs::MinStairWidth) return;
+
+		double BaseGroundZ = 0.0;
+		if (!TraceGroundLocalZ(WallOuterPos + Outward * (ExteriorDoorStairs::LandingDepth * 0.5), ThresholdZ, BaseGroundZ))
+		{
+			const FVector QueryWorld = ActorTransform.TransformPosition(FVector(MidPos.X, MidPos.Y, MinHeightLocal));
+			BaseGroundZ = SplineRelTransform.TransformPosition(SplineComponent->FindLocationClosestToWorldLocation(QueryWorld, ESplineCoordinateSpace::Local)).Z;
+		}
+
+		const double InitialDrop = ThresholdZ - BaseGroundZ;
+		if (!FMath::IsFinite(InitialDrop) || InitialDrop <= MinDrop || InitialDrop > MaxDrop) return;
+
+		auto TryBuildCandidate = [&](double ParallelDir, FExteriorDoorStairInfo& OutInfo, TPolygon2<double>& OutPoly) -> bool
+		{
+			double GroundZ = BaseGroundZ;
+			const int32 EstSteps = FMath::Clamp(FMath::CeilToInt(InitialDrop / MaxRiser), 1, ExteriorDoorStairs::MaxSteps);
+			const double EstRun = EstSteps * TreadDepth;
+			const FVector2D FootProbe = ParallelDir != 0.0
+				? WallOuterPos + Outward * (ExteriorDoorStairs::LandingDepth * 0.5) + Dir * (ParallelDir * (StairWidth * 0.5 + EstRun))
+				: WallOuterPos + Outward * (ExteriorDoorStairs::LandingDepth + EstRun);
+			double FootGroundZ = GroundZ;
+			if (TraceGroundLocalZ(FootProbe, ThresholdZ, FootGroundZ) && FootGroundZ < GroundZ)
+			{
+				GroundZ = FMath::Max(ThresholdZ - MaxDrop, FootGroundZ);
+			}
+
+			const double FinalDrop = ThresholdZ - GroundZ;
+			if (!FMath::IsFinite(FinalDrop) || FinalDrop <= MinDrop || FinalDrop > MaxDrop) return false;
+
+			const int32 NumSteps = FMath::Clamp(FMath::CeilToInt(FinalDrop / MaxRiser), 1, ExteriorDoorStairs::MaxSteps);
+			const double RunLen = NumSteps * TreadDepth;
+			const FVector2D Axis = ParallelDir != 0.0 ? Dir * ParallelDir : Dir;
+			const double MaxOut = ParallelDir != 0.0 ? ExteriorDoorStairs::LandingDepth : ExteriorDoorStairs::LandingDepth + RunLen;
+			const double MaxAxis = ParallelDir != 0.0 ? StairWidth * 0.5 + RunLen : StairWidth * 0.5;
+			if (!IsFootprintClear(WallOuterPos, Outward, Axis, 1.0, MaxOut, -StairWidth * 0.5, MaxAxis, GroundZ, ThresholdZ, NumSteps, OutPoly)) return false;
+
+			OutInfo = { WallOuterPos, Outward, Dir, StairWidth, FMath::Min(FMath::Max(0.0, ExtThick) * 0.25, 2.0), ThresholdZ, GroundZ, ParallelDir };
+			return true;
+		};
+
+		FExteriorDoorStairInfo BestInfo;
+		TPolygon2<double> BestPoly;
+		bool bFound = false;
+
+		if (ResolvedBCfg->bParallelExteriorDoorStairs && InitialDrop > ExteriorDoorStairs::ParallelDropThreshold)
+		{
+			for (const double Sign : { 1.0, -1.0 })
+			{
+				FExteriorDoorStairInfo TrialInfo;
+				TPolygon2<double> TrialPoly;
+				if (TryBuildCandidate(Sign, TrialInfo, TrialPoly) &&
+					(!bFound || (TrialInfo.ThresholdZ - TrialInfo.GroundZ) < (BestInfo.ThresholdZ - BestInfo.GroundZ)))
+				{
+					BestInfo = TrialInfo;
+					BestPoly = MoveTemp(TrialPoly);
+					bFound = true;
+				}
+			}
+		}
+
+		if (!bFound) bFound = TryBuildCandidate(0.0, BestInfo, BestPoly);
+		if (bFound) Candidates.Add({ BestInfo, MoveTemp(BestPoly) });
+	});
+
+	Candidates.Sort([](const FStairCandidate& A, const FStairCandidate& B)
+	{
+		return (A.Info.ThresholdZ - A.Info.GroundZ) < (B.Info.ThresholdZ - B.Info.GroundZ);
+	});
+
+	TArray<TPolygon2<double>> AcceptedFootprints;
+	for (const FStairCandidate& Candidate : Candidates)
+	{
+		if (PreparedExteriorDoorStairs.Num() >= ResolvedBCfg->MaxExteriorDoorStairs) break;
+		if (AcceptedFootprints.ContainsByPredicate([&](const TPolygon2<double>& P) { return P.Overlaps(Candidate.Footprint); })) continue;
+		PreparedExteriorDoorStairs.Add(Candidate.Info);
+		AcceptedFootprints.Add(Candidate.Footprint);
+	}
+}
+
+void ABuilding::AppendExteriorDoorStairs(UDynamicMesh* TargetMesh)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendExteriorDoorStairs");
+
+	if (!IsValid(TargetMesh) || !IsValid(ResolvedBCfg) || !ResolvedBCfg->bAutoExteriorDoorStairs || PreparedExteriorDoorStairs.IsEmpty()) return;
+
+	const double MinDrop = FMath::Max(0.0, ResolvedBCfg->ExteriorDoorStairsMinDrop);
+	const double MaxDrop = FMath::Max(MinDrop, ResolvedBCfg->ExteriorDoorStairsMaxDrop);
+	ULevelDescription* Level0 = (!ExpandedLevelDescriptionsKeys.IsEmpty() && ResolvedBCfg->HasLevel(ExpandedLevelDescriptionsKeys[0]))
+		? ResolvedBCfg->GetLevel(ExpandedLevelDescriptionsKeys[0])
+		: nullptr;
+	const FString& StairMaterialExpr = !ResolvedBCfg->StairsMaterialExpr.IsEmpty()
+		? ResolvedBCfg->StairsMaterialExpr
+		: (!ResolvedBCfg->ExtraWallBottomMaterialExpr.IsEmpty()
+			? ResolvedBCfg->ExtraWallBottomMaterialExpr
+			: (IsValid(Level0) && !Level0->FloorMaterialExpr.IsEmpty()
+				? Level0->FloorMaterialExpr
+				: ResolvedBCfg->ExteriorMaterialExpr));
+	const int32 MaterialID = ResolvedBCfg->ResolveMaterial(StairMaterialExpr);
+	const double MaxRiser = ExteriorDoorStairs::GetMaxRiser(ResolvedBCfg);
+	const double TreadDepth = ExteriorDoorStairs::GetTreadDepth(ResolvedBCfg);
+
+	UDynamicMesh* StairMesh = AcquireScratchMesh();
+	for (const FExteriorDoorStairInfo& Info : PreparedExteriorDoorStairs)
+	{
+		const double Drop = Info.ThresholdZ - Info.GroundZ;
+		if (!FMath::IsFinite(Drop) || Drop <= MinDrop || Drop > MaxDrop || Info.StairWidth <= 1.0) continue;
+
+		const int32 NumSteps = FMath::Clamp(FMath::CeilToInt(Drop / MaxRiser), 1, ExteriorDoorStairs::MaxSteps);
+		const double StepHeight = Drop / NumSteps;
+		const double EmbedBottomZ = Info.GroundZ - ExteriorDoorStairs::EmbedDepth;
+		const bool bParallel = Info.ParallelDir != 0.0;
+		const double StartX = bParallel ? -Info.StairWidth * 0.5 : -Info.WallOverlap;
+		const double LandingEndX = bParallel ? Info.StairWidth * 0.5 : ExteriorDoorStairs::LandingDepth;
+
+		TArray<FVector2D> Profile;
+		Profile.Reserve(4 + NumSteps * 2);
+		Profile.Add(FVector2D(StartX, EmbedBottomZ));
+		Profile.Add(FVector2D(StartX, Info.ThresholdZ));
+		Profile.Add(FVector2D(LandingEndX, Info.ThresholdZ));
+		for (int32 i = 0; i < NumSteps; i++)
+		{
+			const double StepZ = Info.ThresholdZ - (i + 1) * StepHeight;
+			Profile.Add(FVector2D(LandingEndX + i * TreadDepth, StepZ));
+			Profile.Add(FVector2D(LandingEndX + (i + 1) * TreadDepth, StepZ));
+		}
+		Profile.Add(FVector2D(LandingEndX + NumSteps * TreadDepth, EmbedBottomZ));
+		if (TPolygon2<double>(Profile).IsClockwise()) Algo::Reverse(Profile);
+
+		const FVector2D RunDir = bParallel ? Info.Tangent * Info.ParallelDir : Info.Outward;
+		const FVector AxisX(RunDir.X, RunDir.Y, 0.0);
+		const FVector AxisY = FVector::UpVector;
+		const FVector AxisZ = FVector::CrossProduct(AxisX, AxisY);
+		const FVector OutVec(Info.Outward.X, Info.Outward.Y, 0.0);
+		const FVector BaseOrigin(Info.WallOuterPos.X, Info.WallOuterPos.Y, 0.0);
+		const FVector Origin = bParallel
+			? BaseOrigin + OutVec * (FVector::DotProduct(AxisZ, OutVec) >= 0.0 ? -Info.WallOverlap : ExteriorDoorStairs::LandingDepth)
+			: BaseOrigin - AxisZ * (Info.StairWidth * 0.5);
+		const float ExtrudeDist = static_cast<float>(bParallel ? (ExteriorDoorStairs::LandingDepth + Info.WallOverlap) : Info.StairWidth);
+
+		StairMesh->Reset();
+		UGeometryScriptLibrary_MeshPrimitiveFunctions::AppendSimpleExtrudePolygon(
+			StairMesh,
+			FGeometryScriptPrimitiveOptions(),
+			FTransform(AxisX, AxisY, AxisZ, Origin),
+			Profile,
+			ExtrudeDist
+		);
+		UGeometryScriptLibrary_MeshMaterialFunctions::RemapMaterialIDs(StairMesh, 0, MaterialID);
+		ProjectWallUVs(StairMesh, Info.Tangent);
+		UGeometryScriptLibrary_MeshBasicEditFunctions::AppendMesh(TargetMesh, StairMesh, FTransform(), true);
+	}
+	ReleaseScratchMesh(StairMesh);
+}
+
 bool ABuilding::AppendBuilding(UDynamicMesh* TargetMesh)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE_STR("AppendBuilding");
 
 	AppendBuildingStructure(TargetMesh);
+
+	if (ResolvedBCfg->bAutoExteriorDoorStairs)
+	{
+		AppendExteriorDoorStairs(TargetMesh);
+	}
 		
 	if (
 		ResolvedBCfg->RoofKind != ERoofKind::None &&
