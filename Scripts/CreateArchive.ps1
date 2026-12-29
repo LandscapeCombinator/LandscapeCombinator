@@ -26,62 +26,71 @@ function New-Archive {
 
     Copy-Item -Path Config -Destination $TempFolder -Force -Recurse
     Copy-Item -Path Content -Destination $TempFolder -Force -Recurse
+    if (Test-Path "Resources")
+    {
+        Copy-Item -Path Resources -Destination $TempFolder -Force -Recurse
+    }
     Copy-Item -Path LandscapeCombinator.uplugin -Destination $TempFolder/$Plugin.uplugin -Force
 
     foreach ($Dependency in $Dependencies[$Plugin])
     {
         Copy-Item -Path "Source/$Dependency" -Destination "$TempFolder/Source/$Dependency" -Force -Recurse
     }
+    if (($Dependencies[$Plugin] -contains "LCShaders") -and (Test-Path "Shaders"))
+    {
+        Copy-Item -Path Shaders -Destination $TempFolder -Force -Recurse
+    }
 
     # Modify uplugin file
- 
-    $UPlugin = Get-Content "$TempFolder/$Plugin.uplugin" -Raw
-    $NewUPlugin = $UPlugin
 
-    $NewUPlugin = $NewUPlugin -replace "`"FriendlyName`": `"LandscapeCombinator`"", "`"FriendlyName`": `"$Plugin`""
-    $NewUPlugin = $NewUPlugin -replace
-        "`"MarketplaceURL`": `".*`"",
-        "`"MarketplaceURL`": `"com.epicgames.launcher://ue/marketplace/product/$($MarketplaceURLs[$Plugin])`""
-    if ($NewUPlugin -match "`"EngineVersion`"")
-    {
-        $NewUPlugin = $NewUPlugin -replace
-            "`"EngineVersion`": `".*`"",
-            "`"EngineVersion`": `"$EngineVersion`""
-    }
-    else
-    {
-        $NewUPlugin = $NewUPlugin -replace
-            "(?m)^(\s*)(`"VersionName`": `".*`",)",
-            "`$1`$2`n`$1`"EngineVersion`": `"$EngineVersion`","
-    }
-    $NewUPlugin = $NewUPlugin -replace
-        "`"VersionName`": `".*`"",
-        "`"VersionName`": `"$PluginVersion`""
+    $FullEngineVersion = if ($EngineVersion -match '^\d+\.\d+$') { "$EngineVersion.0" } else { $EngineVersion }
+    $PluginDependencies = @($Dependencies[$Plugin])
 
-    $PluginDependencies = $Dependencies[$Plugin]
-
-    foreach ($Module in $Modules)
+    $UPluginJson = Get-Content "$TempFolder/$Plugin.uplugin" -Raw | ConvertFrom-Json
+    $OrderedUPlugin = [ordered]@{}
+    foreach ($Prop in $UPluginJson.PSObject.Properties)
     {
-        if (!$PluginDependencies.Contains($Module))
+        switch ($Prop.Name)
         {
-            $NewUPlugin = $NewUPlugin -replace "[\s\r]*\n.*{[\n\s]+`"Name`": `"$Module`".*\n.*\n.*\n.*\n.*},?", ""
+            "VersionName"
+            {
+                $OrderedUPlugin["VersionName"] = $PluginVersion
+                $OrderedUPlugin["EngineVersion"] = $FullEngineVersion
+            }
+            "EngineVersion" { }
+            "FriendlyName" { $OrderedUPlugin["FriendlyName"] = $Plugin }
+            "MarketplaceURL" { $OrderedUPlugin["MarketplaceURL"] = "com.epicgames.launcher://ue/marketplace/product/$($MarketplaceURLs[$Plugin])" }
+            "Modules"
+            {
+                $OrderedUPlugin["Modules"] = if ($Plugin -eq "LandscapeCombinator")
+                {
+                    [object[]]@($Prop.Value)
+                }
+                else
+                {
+                    [object[]]@($Prop.Value | Where-Object { $PluginDependencies -contains $_.Name -or (($PluginDependencies -contains "StraightSkeletonWrapper") -and $_.Name -eq "StraightSkeleton") })
+                }
+            }
+            "Plugins"
+            {
+                $OrderedUPlugin["Plugins"] = [object[]]@(
+                    $Prop.Value | Where-Object {
+                        $PluginName = $_.Name
+                        if (-not $UEPluginUsers.ContainsKey($PluginName)) { return $true }
+                        return @($PluginDependencies | Where-Object { $UEPluginUsers[$PluginName] -contains $_ }).Count -gt 0
+                    }
+                )
+            }
+            default { $OrderedUPlugin[$Prop.Name] = $Prop.Value }
         }
     }
-
-    foreach ($UEPlugin in $UEPluginUsers.Keys)
+    if (-not $OrderedUPlugin.Contains("EngineVersion"))
     {
-        Write-Output "Checking $UEPlugin"
-        Write-Output "PluginDependencies: $PluginDependencies"
-        $Users = $PluginDependencies | ?{$UEPluginUsers[$UEPlugin] -contains $_}
-        Write-Output "Users: $Users"
-        if ($null -eq $Users)
-        {
-            Write-Output "Removing $UEPlugin"
-            $NewUPlugin = $NewUPlugin -replace "[\s\r]*\n.*{[\n\s]+`"Name`": `"$UEPlugin`".*\n.*\n.*},?", ""
-        }
+        $OrderedUPlugin["EngineVersion"] = $FullEngineVersion
     }
 
-    Set-Content $TempFolder/$Plugin.uplugin $NewUPlugin
+    $NewUPlugin = $OrderedUPlugin | ConvertTo-Json -Depth 10
+    [IO.File]::WriteAllText((Join-Path (Resolve-Path $TempFolder).Path "$Plugin.uplugin"), $NewUPlugin + "`r`n", [Text.UTF8Encoding]::new($false))
 
 
     # GDAL
@@ -91,7 +100,7 @@ function New-Archive {
         # Remove GDAL from FilterPlugin.ini for plugins that do not depend on GDAL
         $FilterPlugin = Get-Content "$TempFolder/Config/FilterPlugin.ini" -Raw
         $FilterPlugin = $FilterPlugin -replace ".*ThirdParty.*\n.*\n", ""
-        Set-Content "$TempFolder/Config/FilterPlugin.ini" $FilterPlugin    
+        Set-Content "$TempFolder/Config/FilterPlugin.ini" $FilterPlugin
     }
     else
     {
@@ -104,7 +113,7 @@ function New-Archive {
 
 
     # Remove Examples folder for all plugins except LandscapeCombinator and ImageDownloader
-    
+
     if ($Plugin -ne "LandscapeCombinator" -and $Plugin -ne "ImageDownloader")
     {
         $FilterPlugin = Get-Content "$TempFolder/Config/FilterPlugin.ini" -Raw
@@ -188,7 +197,7 @@ function Get-Direct-Dependencies {
 
 function Update-Transitive {
     param(
-        [HashTable]$Graph        
+        [HashTable]$Graph
     )
 
     $Changed = $true
@@ -226,12 +235,12 @@ function Write-Graph {
     foreach ($Key in $Graph.Keys)
     {
         Write-Output $Key":"
-    
+
         foreach ($Value in $Graph[$Key])
         {
             Write-Output $Value
         }
-    
+
         Write-Output "`n"
     }
 
@@ -249,6 +258,7 @@ foreach($Module in $Modules)
 }
 
 $Dependencies = Update-Transitive $DirectDependencies
+$Dependencies["LandscapeCombinator"] = @($Modules)
 
 $MarketPlaceURLs = @{}
 $MarketPlaceURLs.Add("LandscapeCombinator", "675e54fcb72f42db82125d5573d0667e")
@@ -262,6 +272,7 @@ $UEPluginUsers = @{}
 $UEPluginUsers.Add("EnhancedInput", @("Coordinates"))
 $UEPluginUsers.Add("PCG", @("SplineImporter"))
 $UEPluginUsers.Add("GeometryScripting", @("BuildingsFromSplines", "LandscapeUtils", "LCWater"))
+$UEPluginUsers.Add("Water", @("LCWater"))
 
 Remove-Item -Force -Recurse "*UE$EngineVersion*.zip"
 
