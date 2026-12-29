@@ -18,24 +18,26 @@ bool UStraightSkeletonFunctionLibrary::ComputeStraightSkeleton(const TArray<FVec
 
 		if (!Skel.Edges || !Skel.Distances) return false;
 
-		OutSkeleton.Edges.Empty();
+		FStraightSkeleton LocalResult;
 		for (auto& ER : *(Skel.Edges))
 		{
-			if (!ER || !ER->edge || !ER->Polygon) return false;
+			if (!ER || !ER->edge || !ER->edge->Begin || !ER->edge->End || !ER->Polygon) return false;
 
 			FSkeletonEdgeResult EdgeResult;
 			EdgeResult.Begin = FVector2D(ER->edge->Begin->X, ER->edge->Begin->Y);
 			EdgeResult.End = FVector2D(ER->edge->End->X, ER->edge->End->Y);
 
 			for (auto& P : *(ER->Polygon))
+			{
+				if (!P) return false;
 				EdgeResult.Polygon.Add(FVector2D(P->X, P->Y));
+			}
 
-			OutSkeleton.Edges.Add(EdgeResult);
+			LocalResult.Edges.Add(MoveTemp(EdgeResult));
 		}
 
-		OutSkeleton.Distances.Empty();
 		for (auto& Pair : *(Skel.Distances))
-			OutSkeleton.Distances.Add(FVector2D(Pair.first.X, Pair.first.Y), static_cast<float>(Pair.second));
+			LocalResult.Distances.Add(FVector2D(Pair.first.X, Pair.first.Y), static_cast<float>(Pair.second));
 
 		FBox2D Box(Polygon);
 		Box = Box.ExpandBy(1e-3 * Box.GetSize().Size() + 1);
@@ -46,12 +48,13 @@ bool UStraightSkeletonFunctionLibrary::ComputeStraightSkeleton(const TArray<FVec
 				*P.ToString(), *FString::JoinBy(Polygon, TEXT(","), [](const FVector2D& V) { return V.ToString(); }));
 			return false;
 		};
-		for (const FSkeletonEdgeResult& EdgeResult : OutSkeleton.Edges)
+		for (const FSkeletonEdgeResult& EdgeResult : LocalResult.Edges)
 			for (const FVector2D& P : EdgeResult.Polygon)
 				if (!CheckInside(P)) return false;
-		for (const auto& Pair : OutSkeleton.Distances)
+		for (const auto& Pair : LocalResult.Distances)
 			if (!CheckInside(Pair.Key)) return false;
 
+		OutSkeleton = MoveTemp(LocalResult);
 		return true;
 	}
 	catch (...) {

@@ -97,6 +97,9 @@ function New-Archive {
     {
         # Copy ThirdParty/GDAL for plugins that depend on it
         Copy-Item -Path "Source/ThirdParty" -Destination "$TempFolder/Source/ThirdParty" -Force -Recurse
+        Get-ChildItem -Path "$TempFolder/Source/ThirdParty/StraightSkeleton" -Directory -Recurse -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -in @("x64", "Tests", ".vs") } |
+            ForEach-Object { if (Test-Path -LiteralPath $_.FullName) { Remove-Item -LiteralPath $_.FullName -Recurse -Force } }
     }
 
 
@@ -258,7 +261,7 @@ $MarketPlaceURLs.Add("HeightmapModifier",   "")
 $UEPluginUsers = @{}
 $UEPluginUsers.Add("EnhancedInput", @("Coordinates"))
 $UEPluginUsers.Add("PCG", @("SplineImporter"))
-$UEPluginUsers.Add("GeometryScripting", @("BuildingsFromSplines", "LandscapeUtils"))
+$UEPluginUsers.Add("GeometryScripting", @("BuildingsFromSplines", "LandscapeUtils", "LCWater"))
 
 Remove-Item -Force -Recurse "*UE$EngineVersion*.zip"
 

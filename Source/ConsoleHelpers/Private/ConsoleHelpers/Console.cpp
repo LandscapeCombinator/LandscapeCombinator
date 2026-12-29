@@ -13,7 +13,7 @@
 bool Console::ExecProcess(const TCHAR* URL, const TCHAR* Params, bool bDebug, bool bDialog)
 {
 	FString StdOut, StdErr;
-	int32 ReturnCode;
+	int32 ReturnCode = -1;
 	if (bDebug) UE_LOG(LogConsoleHelpers, Log, TEXT("Running %s with parameters %s"), URL, Params);
 
 	if (!FPlatformProcess::ExecProcess(URL, Params, &ReturnCode, &StdOut, &StdErr) || ReturnCode != 0)

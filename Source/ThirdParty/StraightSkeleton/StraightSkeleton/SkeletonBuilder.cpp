@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
-namespace
+namespace StraightSkeletonDetail
 {
 	struct Point
 	{
@@ -417,6 +417,7 @@ Skeleton SkeletonBuilder::Build(const std::vector<Vector2d>& polygon)
 
 Skeleton SkeletonBuilder::Build(const std::vector<Vector2d>& polygon, const std::vector<std::vector<Vector2d>>& holes)
 {
+	using namespace StraightSkeletonDetail;
 	double extent = 0;
 	for (const Vector2d& point : polygon)
 		extent = std::max({ extent, std::fabs(point.X), std::fabs(point.Y) });
