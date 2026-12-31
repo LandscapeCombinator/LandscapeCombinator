@@ -6,6 +6,7 @@
 #include "LandscapeCombinator/SGeneratorsStatus.h"
 
 #include "DetailLayoutBuilder.h"
+#include "Editor.h"
 #include "IDetailCustomization.h"
 #include "IDetailsView.h"
 #include "PropertyEditorDelegates.h"

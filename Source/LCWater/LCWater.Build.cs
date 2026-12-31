@@ -26,6 +26,7 @@ public class LCWater : ModuleRules
 		PrivateDependencyModuleNames.AddRange(
 			new string[]
 			{
+				"ConcurrencyHelpers",
 				"Coordinates",
 				"GDALInterface",
 				"GeometryCore",
@@ -34,5 +35,10 @@ public class LCWater : ModuleRules
 				"OSMUserData"
 			}
 		);
+
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.Add("UnrealEd");
+		}
 	}
 }

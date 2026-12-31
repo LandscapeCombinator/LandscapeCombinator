@@ -33,6 +33,11 @@
 #include "Misc/ScopeExit.h"
 #include "UObject/GarbageCollection.h"
 
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Subsystems/EditorActorSubsystem.h"
+#endif
+
 #include UE_INLINE_GENERATED_CPP_BY_NAME(RoadsFromSplines)
 
 #define LOCTEXT_NAMESPACE "FBuildingsFromSplinesModule"

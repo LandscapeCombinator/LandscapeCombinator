@@ -9,14 +9,7 @@
 #include "Kismet/BlueprintAsyncActionBase.h"
 #include "Async/Async.h"
 #include <atomic>
-#include "ConcurrencyHelpers/Concurrency.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
-
-#if WITH_EDITOR
-#include "Subsystems/EditorActorSubsystem.h"
-#include "Editor/EditorEngine.h"
-#include "Editor.h"
-#endif
 
 #include "LCCommon/LogLCCommon.h"
 #include "LCPositionBasedGeneration.h"
@@ -85,27 +78,13 @@ public:
 
 	TArray<TWeakObjectPtr<AActor>> Dependencies;
 
-	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr, bool bNearestOnly = false)
-	{
-		TWeakObjectPtr<AActor> WeakThis(Cast<AActor>(this));
-		Concurrency::RunAsync([WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete, bNearestOnly]() {
-			FScopedAllocatorCaches AllocatorCaches;
-			ILCGenerator* Generator = Cast<ILCGenerator>(WeakThis.Get());
-			if (!Generator)
-			{
-				if (OnComplete) OnComplete(false);
-				return;
-			}
-			bool bSuccess = Generator->Generate(SpawnedActorsPath, bIsUserInitiated, bNearestOnly);
-			if (OnComplete) OnComplete(bSuccess);
-		});
-	}
+	void GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete = nullptr, bool bNearestOnly = false);
 
 	UFUNCTION(BlueprintNativeEvent, BlueprintCallable, CallInEditor, Category = "LCGenerator")
 	// return false if the user doesn't want to cleanup
 	bool Cleanup(bool bSkipPrompt);
 
-	void CancelGeneration() { Concurrency::SetCancelRequested(true); }
+	void CancelGeneration();
 
 	bool DeleteGeneratedObjects(bool bSkipPrompt);
 	bool DeleteGeneratedObjects_GameThread(bool bSkipPrompt);
@@ -115,10 +94,7 @@ public:
 
 	void ChangeRootPath(FName FromRootPath, FName ToRootPath);
 
-	virtual AActor* Duplicate(FName FromName, FName ToName)
-	{
-		return GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(Cast<AActor>(this));
-	}
+	virtual AActor* Duplicate(FName FromName, FName ToName);
 #endif
 
 	EGeneratorStatus GetGeneratorStatus() const { return CurrentStatus; }
@@ -134,31 +110,11 @@ protected:
 	std::atomic<uint64> LastRefreshGlobalVersion{ 0 };
 	uint32 GetDependenciesGenerationCount() const;
 	bool HasStaleOutput() const;
-	EGeneratorStatus FailedStatus() const { return Concurrency::IsCancelRequested() ? EGeneratorStatus::Idle : EGeneratorStatus::Error; }
-	void ResetCancelIfIdle() const { if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false); }
+	EGeneratorStatus FailedStatus() const;
+	void ResetCancelIfIdle() const;
 	TWeakObjectPtr<AActor> Self;
 
-	void GenerationFinished(bool bSuccess)
-	{
-		TWeakObjectPtr<AActor> WeakSelf = Self;
-		Concurrency::RunOnGameThread([this, WeakSelf, bSuccess]() {
-			if (WeakSelf.IsValid())
-			{
-				if (bSuccess)
-				{
-					UE_LOG(LogLCCommon, Log, TEXT("Generation for %s finished successfully"), *WeakSelf->GetActorNameOrLabel())
-				}
-				else
-				{
-					UE_LOG(LogLCCommon, Error, TEXT("Generation for %s failed"), *WeakSelf->GetActorNameOrLabel())
-				}
-			}
-			else
-			{
-				UE_LOG(LogLCCommon, Error, TEXT("ILCGenerator::GenerationFinished, calling actor became invalid (success: %d)"), bSuccess);
-			}
-		});
-	}
+	void GenerationFinished(bool bSuccess);
 
 	ULCPositionBasedGeneration* GetPositionBasedGeneration() const;
 

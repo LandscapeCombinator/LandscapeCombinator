@@ -18,6 +18,7 @@
 #include "Editor/EditorEngine.h"
 #include "Editor.h"
 #include "ScopedTransaction.h"
+#include "Subsystems/EditorActorSubsystem.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"

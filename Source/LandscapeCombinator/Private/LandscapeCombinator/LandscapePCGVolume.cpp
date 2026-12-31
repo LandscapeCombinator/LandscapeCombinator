@@ -11,6 +11,11 @@
 #include "PCGGraph.h"
 #include "Helpers/PCGGraphParametersHelpers.h"
 
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Subsystems/EditorActorSubsystem.h"
+#endif
+
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"
 
 void ALandscapePCGVolume::SetPositionAndBounds()

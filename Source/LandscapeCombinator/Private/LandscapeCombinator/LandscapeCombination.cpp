@@ -10,8 +10,10 @@
 #include "Modules/ModuleManager.h"
 
 #if WITH_EDITOR
+#include "Editor.h"
 #include "FileHelpers.h"
 #include "Selection.h"
+#include "Subsystems/EditorActorSubsystem.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"

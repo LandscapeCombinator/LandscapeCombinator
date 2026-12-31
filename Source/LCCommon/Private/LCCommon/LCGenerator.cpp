@@ -12,12 +12,68 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 #if WITH_EDITOR
+#include "Editor.h"
+#include "Editor/EditorEngine.h"
 #include "EditorActorFolders.h"
+#include "Subsystems/EditorActorSubsystem.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FActorGeneratorModule"
 
 std::atomic<uint64> ILCGenerator::GlobalGenerationVersion{ 1 };
+
+void ILCGenerator::GenerateFromGameThread(FName SpawnedActorsPath, bool bIsUserInitiated, TFunction<void(bool)> OnComplete, bool bNearestOnly)
+{
+	TWeakObjectPtr<AActor> WeakThis(Cast<AActor>(this));
+	Concurrency::RunAsync([WeakThis, SpawnedActorsPath, bIsUserInitiated, OnComplete, bNearestOnly]() {
+		FScopedAllocatorCaches AllocatorCaches;
+		ILCGenerator* Generator = Cast<ILCGenerator>(WeakThis.Get());
+		if (!Generator)
+		{
+			if (OnComplete) OnComplete(false);
+			return;
+		}
+		bool bSuccess = Generator->Generate(SpawnedActorsPath, bIsUserInitiated, bNearestOnly);
+		if (OnComplete) OnComplete(bSuccess);
+	});
+}
+
+void ILCGenerator::CancelGeneration()
+{
+	Concurrency::SetCancelRequested(true);
+}
+
+EGeneratorStatus ILCGenerator::FailedStatus() const
+{
+	return Concurrency::IsCancelRequested() ? EGeneratorStatus::Idle : EGeneratorStatus::Error;
+}
+
+void ILCGenerator::ResetCancelIfIdle() const
+{
+	if (CurrentStatus != EGeneratorStatus::Generating) Concurrency::SetCancelRequested(false);
+}
+
+void ILCGenerator::GenerationFinished(bool bSuccess)
+{
+	TWeakObjectPtr<AActor> WeakSelf = Self;
+	Concurrency::RunOnGameThread([this, WeakSelf, bSuccess]() {
+		if (WeakSelf.IsValid())
+		{
+			if (bSuccess)
+			{
+				UE_LOG(LogLCCommon, Log, TEXT("Generation for %s finished successfully"), *WeakSelf->GetActorNameOrLabel())
+			}
+			else
+			{
+				UE_LOG(LogLCCommon, Error, TEXT("Generation for %s failed"), *WeakSelf->GetActorNameOrLabel())
+			}
+		}
+		else
+		{
+			UE_LOG(LogLCCommon, Error, TEXT("ILCGenerator::GenerationFinished, calling actor became invalid (success: %d)"), bSuccess);
+		}
+	});
+}
 
 static bool GetPositions(const ULCPositionBasedGeneration* PBG, TArray<FLCGenerationPosition>& OutPositions, FText& OutError)
 {
@@ -727,6 +783,11 @@ void ILCGenerator::ChangeRootPath(FName FromRootPath, FName ToRootPath)
 			}
 		}
 	}
+}
+
+AActor* ILCGenerator::Duplicate(FName FromName, FName ToName)
+{
+	return GEditor->GetEditorSubsystem<UEditorActorSubsystem>()->DuplicateActor(Cast<AActor>(this));
 }
 
 #endif

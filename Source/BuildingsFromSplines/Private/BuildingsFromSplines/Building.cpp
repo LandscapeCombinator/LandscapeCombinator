@@ -43,6 +43,11 @@
 #include "UObject/GarbageCollection.h"
 #include "UObject/StrongObjectPtr.h"
 #include "Algo/Reverse.h"
+
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Subsystems/EditorActorSubsystem.h"
+#endif
 #include "Stats/Stats.h"
 #include "Kismet/KismetSystemLibrary.h"
 #include "Misc/MessageDialog.h"

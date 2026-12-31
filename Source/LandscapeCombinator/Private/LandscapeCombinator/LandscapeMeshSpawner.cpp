@@ -25,6 +25,11 @@
 #include "Materials/MaterialInterface.h"
 #include "UObject/GarbageCollection.h"
 
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Subsystems/EditorActorSubsystem.h"
+#endif
+
 #define LOCTEXT_NAMESPACE "FLandscapeCombinatorModule"
 
 ALandscapeMeshSpawner::ALandscapeMeshSpawner()
